@@ -26,6 +26,34 @@ Weight format: Per-row split Q8_0 (block size = 32, symmetric int8 in [-127, 127
 
 Header (128 bytes): u32 dimensions, u64 section offsets, layer stride and file
 size, so files larger than 4 GiB (Qwen3-4B: ~4.28 GB) need no format change.
+
+Qwen3.5 (hybrid Gated DeltaNet + gated full attention, e.g. Qwen3.5-2B) is
+detected from config.json and written as format v3 (see scripts/ASMBIN_V3.md
+for the byte-level layout): 256-byte header + per-layer descriptor table
+(layer type + 16 absolute u64 tensor offsets per layer). The engine finds
+every layer tensor through the table; layers have no uniform stride. Shards
+and row-block streaming work as for Qwen3.
+  python3 scripts/export_weights.py --model-dir models/qwen3.5-2b-bf16 --out models/qwen35-2b-q8_0-v3.asmbin
+Descriptor slots (slot i = u64 absolute file offset; unused slots are 0):
+
+  slot | all types          | type 0 FULL_ATTN                        | type 1 LINEAR_ATTN (DeltaNet)
+  -----+--------------------+-----------------------------------------+------------------------------------------
+   0   | in_norm  f32[dim]  |                                         |
+   1   | post_norm f32[dim] |                                         |
+   2   | W_proj Q8          | rows [q | k | v | gate] (gate rows are  | rows [qkv | z] (q|k|v each head-major)
+       |                    | de-interleaved from HF q_proj)          |
+   3   | W_out Q8           | o_proj [dim, n_heads*head_dim]          | out_proj [dim, Hv*Dv]
+   4   | W_gateup Q8        | rows [gate_proj | up_proj] (2*hidden rows), every type
+   5   | W_down Q8          | down_proj [dim, hidden], every type
+   6   |                    | q_norm f32[head_dim] (1+w baked)        | conv_w f32 tap-major [conv_k][2*Hk*Dk+Hv*Dv]
+   7   |                    | k_norm f32[head_dim] (1+w baked)        | negExpA f32[Hv] = -exp(A_log)
+   8   |                    |                                         | dt_bias f32[Hv]
+   9   |                    |                                         | gnorm_w f32[Dv] (plain w, not 1+w)
+   10  |                    |                                         | W_b f32 [Hv][dim] row-major (not quantized)
+   11  |                    |                                         | W_a f32 [Hv][dim] row-major (not quantized)
+  12-15 reserved (0)
+  Header field layer_type_mask, bit l, = 1 -> layer l is type 1. The token ids
+  the engines need are header fields at 176.. (zero = built-in Qwen3 ids).
 """
 
 import argparse
@@ -40,10 +68,18 @@ import numpy as np
 MAGIC = b"ASML"
 VERSION_V1 = 1
 VERSION_V2 = 2
+VERSION_V3 = 3
 FLAG_TIED_EMB = 1
 FLAG_QK_NORM = 2
 FLAG_FP16_SCALES = 4
+FLAG2_ATTN_OUT_GATE = 1
+FLAG2_NORMS_1PW_BAKED = 2
+LAYER_TYPE_FULL_ATTN = 0
+LAYER_TYPE_LINEAR_ATTN = 1
 HEADER_SIZE = 128
+HEADER_SIZE_V3 = 256
+DESC_STRIDE = 136  # u32 type, u32 reserved, 16 x u64 absolute file offsets
+N_DESC_SLOTS = 16
 TOK_HEADER_SIZE = 64
 HT_BITS = 19
 HT_SIZE = 1 << HT_BITS  # 524,288 slots for 151,387 merges (load factor ~0.289)
@@ -179,6 +215,39 @@ class ExportError(Exception):
     pass
 
 
+def load_safetensors_header(path: str):
+    """Header and data offset of one safetensors file (used by scripts/verify_export_qwen35.py)."""
+    with open(path, "rb") as f:
+        hdr_len = struct.unpack("<Q", f.read(8))[0]
+        hdr = json.loads(f.read(hdr_len))
+    data_offset = 8 + hdr_len
+    return hdr, data_offset
+
+
+def read_tensor_f32(f, hdr, data_offset: int, name: str, r0: int = 0, r1: int = None) -> np.ndarray:
+    """Read tensor `name` as float32; optional row range [r0, r1) over dim 0 (ranged file read, no full load)."""
+    meta = hdr[name]
+    dtype = meta["dtype"]
+    shape = tuple(meta["shape"])
+    start, end = meta["data_offsets"]
+    itemsize = {"BF16": 2, "F16": 2, "F32": 4}.get(dtype)
+    if itemsize is None:
+        raise ValueError(f"Unsupported dtype {dtype} for tensor {name}")
+    if r1 is not None:
+        row_bytes = (end - start) // shape[0]
+        start, end = start + r0 * row_bytes, start + r1 * row_bytes
+        shape = (r1 - r0,) + shape[1:]
+    f.seek(data_offset + start)
+    raw = f.read(end - start)
+    if dtype == "BF16":
+        u16 = np.frombuffer(raw, dtype=np.uint16)
+        f32 = (u16.astype(np.uint32) << 16).view(np.float32)
+        return f32.reshape(shape)
+    elif dtype == "F32":
+        return np.frombuffer(raw, dtype=np.float32).reshape(shape).copy()
+    return np.frombuffer(raw, dtype=np.float16).astype(np.float32).reshape(shape)
+
+
 def quantize_matrix_q8_0_row_split(w: np.ndarray, scale_dtype: str = "fp16") -> bytes:
     """Quantize [M, K] float32 matrix into per-row split Q8_0 bytes."""
     assert w.ndim == 2
@@ -209,7 +278,24 @@ def quantize_matrix_q8_0_row_split(w: np.ndarray, scale_dtype: str = "fp16") -> 
     return row_packed.tobytes()
 
 
-def build_tokenizer_blob(tok_json_path: str, vocab_size: int) -> bytes:
+def tokenizer_ids(tok_json_path: str, tok_cfg_path: str) -> dict:
+    """Special/chat token ids for the v3 header (qwen35 only) + argmax limit (= number of real token ids)."""
+    with open(tok_json_path, "r", encoding="utf-8") as f:
+        tj = json.load(f)
+    vocab = tj["model"]["vocab"]
+    added = {a["content"]: a["id"] for a in tj.get("added_tokens", [])}
+    ids = {k: added[v] for k, v in (("endoftext", "<|endoftext|>"), ("im_start", "<|im_start|>"),
+                                    ("im_end", "<|im_end|>"), ("think_start", "<think>"), ("think_end", "</think>"))}
+    ids.update(user=vocab["user"], assistant=vocab["assistant"], nl=vocab["\u010a"], nl2=vocab["\u010a\u010a"])
+    top = max(max(vocab.values()), max(added.values()))
+    if os.path.exists(tok_cfg_path):  # tokenizer_config.json declares 7 more special ids (audio/tts) past tokenizer.json
+        with open(tok_cfg_path, "r", encoding="utf-8") as f:
+            top = max([top] + [int(k) for k in json.load(f).get("added_tokens_decoder", {})])
+    ids["argmax_limit"] = top + 1
+    return ids
+
+
+def build_tokenizer_blob(tok_json_path: str, vocab_size: int, tok_cfg_path: str = "") -> bytes:
     with open(tok_json_path, "r", encoding="utf-8") as f:
         tj = json.load(f)
 
@@ -232,6 +318,11 @@ def build_tokenizer_blob(tok_json_path: str, vocab_size: int) -> bytes:
         tid = at["id"]
         if tid < vocab_size:
             tok_raw[tid] = at["content"].encode("utf-8")
+    if tok_cfg_path and os.path.exists(tok_cfg_path):  # extra specials only in tokenizer_config.json (never overrides)
+        with open(tok_cfg_path, "r", encoding="utf-8") as f:
+            for k, v in json.load(f).get("added_tokens_decoder", {}).items():
+                if int(k) < vocab_size and not tok_raw[int(k)]:
+                    tok_raw[int(k)] = v["content"].encode("utf-8")
 
     tok_offsets = np.zeros(vocab_size + 1, dtype=np.uint32)
     chunks = []
@@ -543,10 +634,308 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
     print(f"  Elapsed      : {dt:.2f} s")
 
 
+def is_qwen35(cfg: dict) -> bool:
+    tcfg = cfg.get("text_config", cfg)
+    layer_types = tcfg.get("layer_types") or []
+    return "linear_attention" in layer_types or tcfg.get("model_type", "").startswith("qwen3_5")
+
+
+# Engine limits for the Gated DeltaNet layers (model_check, v3 part)
+LIN_DIM = 128            # key and value head dim of the DeltaNet state
+LIN_MAX_HEADS = 32
+LIN_CONV_K = 4
+V3_MAX_LAYERS = 64       # layer_type_mask is one u64
+
+
+def read_config_v3(model_dir: str) -> dict:
+    """config.json of a Qwen3.5 model -> the fields the v3 header needs.
+    Refuses what the format or the engines cannot represent."""
+    with open(os.path.join(model_dir, "config.json"), "r") as f:
+        cfg = json.load(f)
+    name = os.path.basename(os.path.normpath(model_dir))
+
+    def refuse(why):
+        raise ExportError(f"{name}: {why}")
+
+    tcfg = cfg.get("text_config", cfg)
+    n_layers = int(tcfg["num_hidden_layers"])
+    layer_types = tcfg.get("layer_types") or ["full_attention"] * n_layers
+    if len(layer_types) != n_layers:
+        refuse(f"layer_types has {len(layer_types)} entries for {n_layers} layers")
+    for t in layer_types:
+        if t not in ("full_attention", "linear_attention"):
+            refuse(f"unknown layer type {t!r}")
+    if not bool(cfg.get("tie_word_embeddings", tcfg.get("tie_word_embeddings", True))):
+        refuse("tie_word_embeddings is false (untied lm_head); .asmbin stores one matrix for the "
+               "embedding and the LM head, so this model is not supported")
+    if tcfg.get("hidden_act", "silu") != "silu":
+        refuse(f"hidden_act {tcfg.get('hidden_act')!r} is not silu")
+    if tcfg.get("attention_bias", False):
+        refuse("attention_bias is true; the engines have no attention biases")
+    rp = tcfg.get("rope_parameters") or {}
+    c = dict(
+        dim=int(tcfg["hidden_size"]),
+        hidden_dim=int(tcfg["intermediate_size"]),
+        n_layers=n_layers,
+        n_heads=int(tcfg["num_attention_heads"]),
+        n_kv_heads=int(tcfg["num_key_value_heads"]),
+        head_dim=int(tcfg["head_dim"]),
+        vocab_size=int(tcfg["vocab_size"]),
+        rms_norm_eps=float(tcfg["rms_norm_eps"]),
+        rope_theta=float(rp["rope_theta"] if "rope_theta" in rp else tcfg["rope_theta"]),
+        n_lk=int(tcfg.get("linear_num_key_heads", 0)),
+        n_lv=int(tcfg.get("linear_num_value_heads", 0)),
+        lk_dim=int(tcfg.get("linear_key_head_dim", 0)),
+        lv_dim=int(tcfg.get("linear_value_head_dim", 0)),
+        conv_k=int(tcfg.get("linear_conv_kernel_dim", 0)),
+        gate=bool(tcfg.get("attn_output_gate", False)),
+        layer_types=layer_types,
+    )
+    c["rot_dim"] = int(c["head_dim"] * float(rp.get("partial_rotary_factor", 1.0)))
+    if min(c["dim"], c["hidden_dim"], n_layers, c["n_heads"], c["n_kv_heads"], c["head_dim"]) <= 0:
+        refuse("a dimension in config.json is zero")
+    if c["dim"] % 32 or c["hidden_dim"] % 32 or c["head_dim"] % 32:
+        refuse("hidden_size, intermediate_size and head_dim must be multiples of 32 (Q8_0 blocks)")
+    if c["n_heads"] % c["n_kv_heads"]:
+        refuse("num_attention_heads must be a multiple of num_key_value_heads")
+    if c["rot_dim"] <= 0 or c["rot_dim"] % 16 or c["rot_dim"] > c["head_dim"]:
+        refuse(f"rotary dims per head ({c['rot_dim']}) must be a multiple of 16 and at most head_dim")
+    if n_layers > V3_MAX_LAYERS:
+        refuse(f"more than {V3_MAX_LAYERS} layers")
+    if "linear_attention" in layer_types:
+        if c["n_lk"] != c["n_lv"] or c["lk_dim"] != c["lv_dim"]:
+            refuse("linear attention with different key and value head counts or dims is not supported by this layout")
+        if c["lk_dim"] != LIN_DIM or not 0 < c["n_lv"] <= LIN_MAX_HEADS or c["conv_k"] != LIN_CONV_K:
+            refuse(f"the engines run Gated DeltaNet layers with head dim {LIN_DIM}, at most {LIN_MAX_HEADS} heads "
+                   f"and conv kernel {LIN_CONV_K} only (got dim {c['lk_dim']}, {c['n_lv']} heads, kernel {c['conv_k']})")
+    if max(c["dim"], c["hidden_dim"], c["n_heads"] * c["head_dim"], c["n_lv"] * c["lv_dim"]) > MAX_K:
+        refuse(f"a matrix row is longer than {MAX_K} values, the engines' limit")
+    return c
+
+
+def export_model_v3(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_dtype: str = "fp16"):
+    """Qwen3.5 -> .asmbin v3 (scripts/ASMBIN_V3.md)."""
+    t0 = time.time()
+    use_fp16 = scale_dtype == "fp16"
+    version = VERSION_V3
+    c = read_config_v3(model_dir)
+    pre = "model.language_model."
+    dim, hidden_dim, n_layers = c["dim"], c["hidden_dim"], c["n_layers"]
+    n_heads, n_kv_heads, head_dim = c["n_heads"], c["n_kv_heads"], c["head_dim"]
+    vocab_size, layer_types = c["vocab_size"], c["layer_types"]
+    n_lk, n_lv, lk_dim, lv_dim, conv_k = c["n_lk"], c["n_lv"], c["lk_dim"], c["lv_dim"], c["conv_k"]
+    gate = c["gate"]
+    one_pw = 1.0  # Qwen3.5 RMSNorm is x*(1+w): bake +1.0 (all but the DeltaNet gated norm)
+    mask = sum(1 << l for l, t in enumerate(layer_types) if t == "linear_attention")
+
+    ck = Checkpoint(model_dir)
+    tok_path = os.path.join(model_dir, "tokenizer.json")
+    tok_cfg = os.path.join(model_dir, "tokenizer_config.json")
+    print("Architecture: qwen35 (hybrid DeltaNet + gated attention)")
+    print(f"Checkpoint: {len(ck.files)} file(s), {len(ck.tensors)} tensors; dim={dim} hidden={hidden_dim} "
+          f"layers={n_layers} ({bin(mask).count('1')} DeltaNet) heads={n_heads}/{n_kv_heads} head_dim={head_dim} "
+          f"vocab={vocab_size}")
+
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    tok_blob = build_tokenizer_blob(tok_path, vocab_size, tok_cfg)
+    try:
+        tids = tokenizer_ids(tok_path, tok_cfg)
+    except KeyError as e:
+        raise ExportError(f"tokenizer.json lacks the token {e} that the chat template needs")
+    if not all(0 <= v < vocab_size for k, v in tids.items() if k != "argmax_limit") or \
+            not 0 < tids["argmax_limit"] <= vocab_size:
+        raise ExportError("a special token id in tokenizer.json is outside the embedding table")
+
+    with open(out_path, "wb") as out:
+        def T(name):
+            return ck.read_f32(pre + name)
+
+        def put_f32(arr, shape, name):
+            arr = np.asarray(arr, dtype=np.float32)
+            if arr.shape != shape:
+                raise ExportError(f"{pre}{name}: got {arr.shape}, expected {shape}")
+            off = pad64(out)
+            out.write(arr.astype("<f4").tobytes())
+            return off
+
+        def put_q8(parts):
+            """Write matrices back to back as one Q8_0 matrix. parts: (tensor name,
+            expected shape, row ranges or None for all rows). Returns the start offset."""
+            off = pad64(out)
+            for name, shape, ranges in parts:
+                got = ck.shape(pre + name)
+                if got != tuple(shape):
+                    raise ExportError(f"{pre}{name}: got {got}, expected {tuple(shape)}")
+                K = shape[1]
+                step = max(1, CHUNK_ELEMS // K)
+                for a, b in (ranges or [(0, shape[0])]):
+                    for r0 in range(a, b, step):
+                        out.write(quantize_matrix_q8_0_row_split(
+                            ck.read_rows_f32(pre + name, r0, min(b, r0 + step)), scale_dtype=scale_dtype))
+            return off
+
+        # Reserve header
+        out.write(b"\x00" * HEADER_SIZE_V3)
+
+        # 0. Reserve the per-layer descriptor table (filled in once all offsets are known)
+        off_layer_table = pad64(out)
+        out.write(b"\x00" * (DESC_STRIDE * n_layers))
+
+        # 1. Tokenizer section
+        off_tokenizer = pad64(out)
+        out.write(tok_blob)
+        del tok_blob
+
+        # 2. Embeddings (tied with lm_head), streamed in row blocks
+        off_embed = pad64(out)
+        lm_head = "lm_head.weight" if "lm_head.weight" in ck else None
+        print(f"Quantizing embed_tokens ({vocab_size}, {dim}) -> Q8_0 (scale_dtype={scale_dtype}, v{version})...")
+        max_diff = write_q8_matrix(out, ck, pre + "embed_tokens.weight", (vocab_size, dim), scale_dtype,
+                                   tied_check=lm_head)
+        if lm_head:
+            if max_diff != 0.0:
+                raise ExportError(f"tie_word_embeddings=True but lm_head.weight differs from embed_tokens "
+                                  f"(max diff {max_diff})")
+            print("Verified embed_tokens == lm_head exact (max_diff=0.0)")
+
+        # 3. Transformer layers: each tensor 64-byte aligned, located only through the descriptor table
+        off_layers = pad64(out)
+        descs = []
+        qd, kvd = n_heads * head_dim, n_kv_heads * head_dim
+        for l in range(n_layers):
+            lin = layer_types[l] == "linear_attention"
+            p = f"layers.{l}."
+            s = [0] * N_DESC_SLOTS
+            # file order: small fp32 tensors first (in_norm, q_norm, k_norm | DeltaNet vectors, post_norm), then Q8
+            s[0] = put_f32(T(p + "input_layernorm.weight") + one_pw, (dim,), p + "input_layernorm.weight")
+            if not lin:
+                a = p + "self_attn."
+                s[6] = put_f32(T(a + "q_norm.weight") + one_pw, (head_dim,), a + "q_norm.weight")
+                s[7] = put_f32(T(a + "k_norm.weight") + one_pw, (head_dim,), a + "k_norm.weight")
+                ltype = LAYER_TYPE_FULL_ATTN
+            else:
+                a = p + "linear_attn."
+                C = 2 * n_lk * lk_dim + n_lv * lv_dim  # conv channels (q|k|v)
+                zdim = n_lv * lv_dim
+                cw = T(a + "conv1d.weight")
+                if cw.shape != (C, 1, conv_k):
+                    raise ExportError(f"{pre}{a}conv1d.weight: got {cw.shape}, expected {(C, 1, conv_k)}")
+                s[6] = put_f32(np.ascontiguousarray(cw[:, 0, :].T), (conv_k, C), a + "conv1d.weight")  # tap-major
+                s[7] = put_f32((-np.exp(T(a + "A_log").astype(np.float64))).astype(np.float32), (n_lv,), a + "A_log")
+                s[8] = put_f32(T(a + "dt_bias"), (n_lv,), a + "dt_bias")
+                s[9] = put_f32(T(a + "norm.weight"), (lv_dim,), a + "norm.weight")  # plain weight (gated RMSNorm), no +1
+                s[10] = put_f32(T(a + "in_proj_b.weight"), (n_lv, dim), a + "in_proj_b.weight")
+                s[11] = put_f32(T(a + "in_proj_a.weight"), (n_lv, dim), a + "in_proj_a.weight")
+                ltype = LAYER_TYPE_LINEAR_ATTN
+            s[1] = put_f32(T(p + "post_attention_layernorm.weight") + one_pw, (dim,),
+                           p + "post_attention_layernorm.weight")
+            if not lin:
+                if gate:  # HF per-head interleave [q_h | gate_h] -> [all q rows | k | v | all gate rows]
+                    qshape = (2 * qd, dim)
+                    q_rows = [(h * 2 * head_dim, h * 2 * head_dim + head_dim) for h in range(n_heads)]
+                    g_rows = [(h * 2 * head_dim + head_dim, (h + 1) * 2 * head_dim) for h in range(n_heads)]
+                else:
+                    qshape, q_rows, g_rows = (qd, dim), None, None
+                parts = [(a + "q_proj.weight", qshape, q_rows),
+                         (a + "k_proj.weight", (kvd, dim), None),
+                         (a + "v_proj.weight", (kvd, dim), None)]
+                if gate:
+                    parts.append((a + "q_proj.weight", qshape, g_rows))
+                s[2] = put_q8(parts)
+                s[3] = put_q8([(a + "o_proj.weight", (dim, qd), None)])
+            else:
+                s[2] = put_q8([(a + "in_proj_qkv.weight", (C, dim), None),
+                               (a + "in_proj_z.weight", (zdim, dim), None)])
+                s[3] = put_q8([(a + "out_proj.weight", (dim, zdim), None)])
+            s[4] = put_q8([(p + "mlp.gate_proj.weight", (hidden_dim, dim), None),
+                           (p + "mlp.up_proj.weight", (hidden_dim, dim), None)])
+            s[5] = put_q8([(p + "mlp.down_proj.weight", (dim, hidden_dim), None)])
+            pad64(out)
+            descs.append(struct.pack("<II16Q", ltype, 0, *s))
+            assert len(descs[-1]) == DESC_STRIDE
+            if (l + 1) % 7 == 0 or l == n_layers - 1:
+                print(f"  Exported layer {l + 1}/{n_layers}", flush=True)
+
+        layer_stride = 0  # hybrid layers are not uniform: readers use the table
+
+        # 4. Final RMSNorm
+        off_final_norm = pad64(out)
+        final_norm = T("norm.weight") + one_pw
+        if final_norm.shape != (dim,):
+            raise ExportError(f"{pre}norm.weight: got {final_norm.shape}, expected ({dim},)")
+        out.write(final_norm.astype("<f4").tobytes())
+        file_size = pad64(out)
+
+        out.seek(off_layer_table)
+        out.write(b"".join(descs))
+
+        flags = FLAG_TIED_EMB | FLAG_QK_NORM | (FLAG_FP16_SCALES if use_fp16 else 0)
+        eos_1, eos_2 = tids["im_end"], tids["endoftext"]
+        header = struct.pack(
+            "<4sIIIIIIIIIffIIIIQQQQQQ16s",
+            MAGIC,
+            version,
+            dim,
+            hidden_dim,
+            n_layers,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            vocab_size,
+            max_seq_len,
+            c["rms_norm_eps"],
+            c["rope_theta"],
+            eos_1,
+            eos_2,
+            HT_MASK,
+            flags,
+            off_tokenizer,
+            off_embed,
+            off_layers,
+            layer_stride,
+            off_final_norm,
+            file_size,
+            b"\x00" * 16,
+        )
+        assert len(header) == 128
+        # v3 extension (offsets 128..): layer table, type map, linear-attn dims, rotary, flags2
+        header += struct.pack(
+            "<QQIIIIIIII",
+            off_layer_table,
+            mask,  # layer_type_mask: bit l = 1 -> layer l is not type 0 (DeltaNet)
+            n_lk, n_lv, lk_dim, lv_dim,
+            conv_k,
+            c["rot_dim"],
+            (FLAG2_ATTN_OUT_GATE if gate else 0) | FLAG2_NORMS_1PW_BAKED,
+            0,
+        )
+        assert len(header) == 176  # 172..175 pad (the trailing 0 u32)
+        # tokenizer ids (header fields 176..215)
+        header += struct.pack("<10I", tids["endoftext"], tids["im_start"], tids["im_end"], tids["think_start"],
+                              tids["think_end"], tids["user"], tids["assistant"], tids["nl"], tids["nl2"],
+                              tids["argmax_limit"])
+        header += b"\x00" * (HEADER_SIZE_V3 - len(header))
+        assert len(header) == HEADER_SIZE_V3
+        out.seek(0)
+        out.write(header)
+    ck.close()
+
+    dt = time.time() - t0
+    print(f"\nExport complete: {out_path}")
+    print(f"  Format       : .asmbin v{version} (scale_dtype={scale_dtype}, flags=0x{flags:x})")
+    print(f"  Total size   : {file_size:,} bytes ({file_size / (1024**2):.2f} MiB)")
+    print(f"  off_tokenizer: {off_tokenizer:,}")
+    print(f"  off_embed    : {off_embed:,}")
+    print(f"  off_layertbl : {off_layer_table:,} ({n_layers} x {DESC_STRIDE} B)")
+    print(f"  off_layers   : {off_layers:,} (stride={layer_stride:,} x {n_layers})")
+    print(f"  off_final_nrm: {off_final_norm:,}")
+    print(f"  Elapsed      : {dt:.2f} s")
+
+
 def main():
     ap = argparse.ArgumentParser(
-        description="Export a Qwen3 dense model with tied embeddings (Qwen3-0.6B, 1.7B, 4B) from Hugging Face "
-                    "safetensors (one file or shards) to .asmbin Q8_0")
+        description="Export a Qwen3 dense model with tied embeddings (Qwen3-0.6B, 1.7B, 4B) or Qwen3.5 "
+                    "(hybrid, e.g. Qwen3.5-2B) from Hugging Face safetensors (one file or shards) to .asmbin Q8_0")
     ap.add_argument("--model-dir", default="models/qwen3-0.6b-bf16",
                     help="Directory with config.json, tokenizer.json and model.safetensors or "
                          "model-0000N-of-0000M.safetensors shards (model.safetensors.index.json optional)")
@@ -555,7 +944,12 @@ def main():
     ap.add_argument("--scale-dtype", choices=["fp16", "fp32"], default="fp16", help="Per-block Q8_0 scale dtype (fp16 -> v2 compact, fp32 -> v1 legacy)")
     args = ap.parse_args()
     try:
-        export_model(args.model_dir, args.out, args.max_seq_len, scale_dtype=args.scale_dtype)
+        with open(os.path.join(args.model_dir, "config.json"), "r") as f:
+            cfg = json.load(f)
+        if is_qwen35(cfg):  # Qwen3 keeps the v1/v2 writer
+            export_model_v3(args.model_dir, args.out, args.max_seq_len, scale_dtype=args.scale_dtype)
+        else:
+            export_model(args.model_dir, args.out, args.max_seq_len, scale_dtype=args.scale_dtype)
     except ExportError as e:
         print(f"error: {e}", file=sys.stderr)
         sys.exit(2)
