@@ -1,0 +1,54 @@
+{
+  "family": "asm-llm-server",
+  "requiresCompatibilities": ["EC2"],
+  "networkMode": "awsvpc",
+  "runtimePlatform": {
+    "cpuArchitecture": "ARM64",
+    "operatingSystemFamily": "LINUX"
+  },
+  "cpu": "<TASK_CPU_UNITS>",
+  "memory": "2048",
+  "executionRoleArn": "arn:aws:iam::<ACCOUNT_ID>:role/<ECS_TASK_EXECUTION_ROLE>",
+  "containerDefinitions": [
+    {
+      "name": "asm-llm",
+      "image": "<ACCOUNT_ID>.dkr.ecr.<REGION>.amazonaws.com/asm-llm:<TAG>-server",
+      "essential": true,
+      "user": "65532:65532",
+      "readonlyRootFilesystem": true,
+      "privileged": false,
+      "dockerSecurityOptions": ["no-new-privileges"],
+      "linuxParameters": {
+        "capabilities": { "drop": ["ALL"] }
+      },
+      "portMappings": [
+        { "name": "http", "containerPort": 8080, "protocol": "tcp" }
+      ],
+      "environment": [
+        { "name": "THREADS", "value": "<THREADS>" },
+        { "name": "CTX_LEN", "value": "2048" },
+        { "name": "QUEUE_SIZE", "value": "4" },
+        { "name": "REQUEST_TIMEOUT", "value": "5m" },
+        { "name": "SHUTDOWN_TIMEOUT", "value": "25s" },
+        { "name": "LOG_FORMAT", "value": "json" }
+      ],
+      "healthCheck": {
+        "command": ["CMD", "/server", "-healthcheck"],
+        "interval": 15,
+        "timeout": 5,
+        "retries": 3,
+        "startPeriod": 120
+      },
+      "stopTimeout": 30,
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "/ecs/asm-llm",
+          "awslogs-region": "<REGION>",
+          "awslogs-stream-prefix": "server",
+          "awslogs-create-group": "true"
+        }
+      }
+    }
+  ]
+}

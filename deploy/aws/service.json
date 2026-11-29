@@ -1,0 +1,34 @@
+{
+  "cluster": "<CLUSTER_NAME>",
+  "serviceName": "asm-llm",
+  "taskDefinition": "asm-llm-server",
+  "desiredCount": 2,
+  "capacityProviderStrategy": [
+    { "capacityProvider": "<GRAVITON_CAPACITY_PROVIDER>", "weight": 1 }
+  ],
+  "networkConfiguration": {
+    "awsvpcConfiguration": {
+      "subnets": ["<PRIVATE_SUBNET_A>", "<PRIVATE_SUBNET_B>"],
+      "securityGroups": ["<TASK_SECURITY_GROUP>"],
+      "assignPublicIp": "DISABLED"
+    }
+  },
+  "loadBalancers": [
+    {
+      "targetGroupArn": "arn:aws:elasticloadbalancing:<REGION>:<ACCOUNT_ID>:targetgroup/asm-llm/<TG_ID>",
+      "containerName": "asm-llm",
+      "containerPort": 8080
+    }
+  ],
+  "healthCheckGracePeriodSeconds": 120,
+  "deploymentConfiguration": {
+    "minimumHealthyPercent": 100,
+    "maximumPercent": 200,
+    "deploymentCircuitBreaker": { "enable": true, "rollback": true }
+  },
+  "placementStrategy": [
+    { "type": "spread", "field": "attribute:ecs.availability-zone" }
+  ],
+  "propagateTags": "SERVICE",
+  "enableExecuteCommand": false
+}

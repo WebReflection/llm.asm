@@ -186,6 +186,8 @@ type apiError struct {
 
 func (e *apiError) Error() string { return e.msg }
 
+var errShuttingDown = &apiError{http.StatusServiceUnavailable, "server_error", "shutting_down", "", "server is shutting down"}
+
 func badRequest(param, code, format string, a ...any) *apiError {
 	return &apiError{http.StatusBadRequest, "invalid_request_error", code, param, fmt.Sprintf(format, a...)}
 }
@@ -482,7 +484,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		info = &logInfo{}
 	}
 	if s.draining.Load() {
-		s.fail(w, r, &apiError{http.StatusServiceUnavailable, "server_error", "shutting_down", "", "server is shutting down"})
+		s.fail(w, r, errShuttingDown)
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, s.cfg.MaxBodyBytes)
@@ -554,7 +556,12 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		if r.Context().Err() != nil && !errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			info.errCode, info.stop = "client_closed", "cancelled"
+			info.stop = "cancelled"
+			if s.draining.Load() { // cancelled by shutdown, client still there
+				s.fail(w, r, errShuttingDown)
+				return
+			}
+			info.errCode = "client_closed"
 			s.metrics.Request(499)
 			return
 		}
@@ -627,7 +634,17 @@ func (s *Server) streamChat(ctx context.Context, w http.ResponseWriter, r *http.
 		info.promptTokens, info.genTokens = int(done.NPrompt), int(done.NGen)
 	}
 	if r.Context().Err() != nil && !errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		info.errCode, info.stop = "client_closed", "cancelled"
+		info.stop = "cancelled"
+		if s.draining.Load() { // cancelled by shutdown: tell the client if it is still there
+			info.errCode = errShuttingDown.code
+			s.metrics.Request(errShuttingDown.status)
+			b, _ := json.Marshal(map[string]any{"error": map[string]any{"message": errShuttingDown.msg,
+				"type": errShuttingDown.typ, "code": errShuttingDown.code}})
+			_ = send(append(append([]byte("data: "), b...), '\n', '\n'))
+			_ = send(sseDone)
+			return
+		}
+		info.errCode = "client_closed"
 		s.metrics.Request(499)
 		return
 	}

@@ -135,12 +135,55 @@ Full architecture, QEMU nested-SVM + VNC demo, SFT/GRPO training, and KVM verifi
 
 ---
 
+## AArch64 (ARM64) Linux Port of Project 01
+
+`aarch64/` ports `01-qwen3-inference` to pure A64 assembly: same `.asmbin` files, same CLI flags and `--chat` REPL, static zero-libc ELF. Design, kernel mapping and verification: [aarch64/DESIGN.md](aarch64/DESIGN.md).
+
+- **CPU:** ARMv8.2-A with dotprod (`asimddp`) and LSE atomics (`atomics` in `/proc/cpuinfo`), e.g. AWS Graviton2 or newer, Apple Silicon under Linux. The binary checks at startup and exits with status 4 otherwise.
+- **Build tools:** GNU `binutils` and `make` (native), or `aarch64-linux-gnu-binutils` plus `qemu-aarch64` to cross build and test on x86-64. `python3` for the tests.
+
+```bash
+# On an aarch64 host the top-level targets build the A64 engine:
+make inference                     # -> build/asm-llm
+make all                           # project 01 only; 02 and 03 are x86-64 only and are skipped
+./build/asm-llm -m models/qwen3-0.6b-q8_0.asmbin -p "Explain how a CPU cache works in 3 concise sentences." -n 128
+# Explicit targets, also for cross builds from x86-64 (A64_PREFIX, A64_RUN):
+make inference-a64                 # -> build/a64/asm-llm
+```
+
+Differences from the x86 CLI: without `-t` the thread count is the number of CPUs in the process affinity mask (x86: 32), and the usage banner names the architecture. `--worker` (A64 only) runs the engine as a long-lived worker for the HTTP front end (protocol in `aarch64/DESIGN.md`).
+
+Compile-time kernel toggles:
+
+| Toggle | Architecture | Values |
+|---|---|---|
+| `FAST_Q8` | x86-64 | `1` (default): INT8xINT8 AVX2 kernel; `0`: FP32 activations |
+| `A64_EXACT` | AArch64 | `0` (default): fast kernel, variant `Q8_VARIANT` (default 15); `1`: kernel bit-exact with the x86 `FAST_Q8=1` build |
+
+`A64_EXACT=1` produces byte-identical output to the x86 `FAST_Q8=1` binary for the same model, prompt and seed. The fast kernel sums the same integer block products in a different floating-point order, so its logits differ from x86 within a derived error bound (greedy output can differ at near ties). Both modes give identical output at every thread count.
+
+Tests (`make <target>`; on x86-64 they run the A64 binaries under `qemu-aarch64` and record the x86 references first): `test-kernels-a64` and `test-e2e-a64` (byte comparison with x86), `test-fast-a64` (fast kernel against the exact one), `test-tp-stress-a64-all` (thread pool), `test-worker-a64` (worker protocol), `test-server` (HTTP front end), `check-a64-clang`.
+
+Benchmark: `make bench-a64 MODEL=models/qwen3-0.6b-q8_0.asmbin` sweeps thread counts with the methodology above (34-token chat prompt, 64 generated tokens, greedy; the header shows the prompt token count the engine reports) and prints median and range per thread count; `LLAMA_BENCH=... GGUF=...` interleaves `llama-bench` runs, `VARIANTS="15 16 19 2 exact"` compares kernel builds. See `scripts/bench_compare.sh`.
+
+Containers and deployment: [docker/README.md](docker/README.md) (an `eval` image with the REPL, a `server` image with the OpenAI-compatible front end in [server/](server/README.md)), [deploy/aws/](deploy/aws/README.md) (ECS on Graviton).
+
+Decode throughput, `Qwen3-0.6B Q8_0` (to be filled from Graviton runs of `make bench-a64`):
+
+| Instance | Kernel | 1 thread | 16 threads | max (threads) |
+|---|---|---:|---:|---:|
+| *TBD* | fast (V15) | *TBD* | *TBD* | *TBD* |
+| *TBD* | exact | *TBD* | *TBD* | *TBD* |
+
+---
+
 ## Repository Layout
 
 ```text
 llm.asm/
 ├── LICENSE                        # MIT License
-├── Makefile                       # Single build file: inference, os, os-iso, train, all, check
+├── Makefile                       # Single build file: inference, os, os-iso, train, all, check (+ AArch64 targets)
+├── Dockerfile                     # linux/arm64 images: eval (REPL) and server (HTTP front end)
 ├── README.md                      # You are here
 ├── assets/
 │   ├── baremetal-vga.png          # QEMU KVM 80x25 VGA text-mode capture (EPYC 7642, 16 cores)
@@ -153,6 +196,10 @@ llm.asm/
 │   ├── threads.asm                # Zero-libc Linux clone() + hybrid spin/futex thread pool (matmul + GQA attn)
 │   ├── tokenizer.asm              # Fibonacci-hashed BPE encoder, UTF-8 decoder, Qwen3 chat template
 │   └── transformer.asm            # Full 28-layer Qwen3 forward pass (v1/v2 auto-detect, contiguous KV, parallel GQA)
+├── aarch64/                       # Pure A64 assembly port of project 01 (DESIGN.md, tests/)
+├── server/                        # Go HTTP front end for the A64 engine (OpenAI-compatible API)
+├── docker/                        # Container build helper and image documentation
+├── deploy/aws/                    # ECS task / service sketch for Graviton
 ├── 01-qwen3-inference/            # Phase 1: 14 KB static Linux ELF inference engine + --chat (1,251 lines)
 │   ├── README.md
 │   ├── main.asm
@@ -195,6 +242,7 @@ llm.asm/
 │   ├── demo/                      # Live curses kernel HUD, loopback listeners, 4 demo scripts
 │   └── testbed/                   # Disposable Debian trixie Linux 6.12 KVM builder, split-screen demo & 7-check verifier
 └── scripts/
+    ├── bench_compare.sh           # AArch64 decode benchmark sweep (optionally vs llama-bench)
     ├── export_weights.py          # Offline HuggingFace Qwen3-0.6B -> .asmbin (Q8_0) converter
     ├── mkiso.sh                   # Bootable BIOS+UEFI hybrid GRUB Multiboot 1 ISO builder
     ├── test_math.py               # Automated SIMD & math kernel unit test driver
@@ -207,7 +255,7 @@ llm.asm/
 
 ## System Requirements
 
-- **CPU:** x86-64 with **AVX2 + FMA + F16C** (Intel Haswell / AMD Excavator or newer).
+- **CPU:** x86-64 with **AVX2 + FMA + F16C** (Intel Haswell / AMD Excavator or newer). Project 01 also builds for ARMv8.2-A + dotprod + LSE (see the AArch64 section above).
 - **Build tools:** `nasm` and GNU `binutils` (`ld`, `objcopy`).
   ```bash
   sudo apt install nasm binutils

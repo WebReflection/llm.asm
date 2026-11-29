@@ -63,6 +63,9 @@ func integrationEnv(t *testing.T) itEnv {
 	e.engine, _ = filepath.Abs(e.engine)
 	e.model, _ = filepath.Abs(e.model)
 	run, ok := os.LookupEnv("ENGINE_RUN")
+	if !ok && runtime.GOOS != "linux" {
+		t.Skip("the engine is a Linux binary; set ENGINE_RUN to a runner that can execute it")
+	}
 	if !ok && runtime.GOARCH != "arm64" {
 		run = "qemu-aarch64 -cpu max"
 	}

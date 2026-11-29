@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -515,5 +516,45 @@ func TestConfigEnvAndFlags(t *testing.T) {
 	t.Setenv("CTX_LEN", "abc")
 	if _, _, err := parseConfig(nil, io.Discard); err == nil {
 		t.Error("bad env accepted")
+	}
+}
+
+func TestShutdownCancelsInFlight(t *testing.T) {
+	f := newFake(strings.Split(strings.Repeat("y", 100), "")...)
+	f.delay = 20 * time.Millisecond
+	s := NewServer(testConfig(), f, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	for _, stream := range []bool{true, false} {
+		base, cancelBase := context.WithCancel(context.Background())
+		ts := httptest.NewUnstartedServer(s.Handler())
+		ts.Config.BaseContext = func(net.Listener) context.Context { return base }
+		ts.Start()
+		f.started = make(chan struct{})
+		f.once = sync.Once{}
+		s.draining.Store(false)
+		go func() {
+			<-f.started
+			time.Sleep(60 * time.Millisecond)
+			s.draining.Store(true) // what main does on SIGTERM, then at the deadline:
+			cancelBase()
+		}()
+		body := `{"messages":[{"role":"user","content":"hi"}],"stream":` + map[bool]string{false: "false", true: "true"}[stream] + `}`
+		resp, err := http.Post(ts.URL+"/v1/chat/completions", "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if stream {
+			ev := readSSE(t, resp.Body)
+			if len(ev) < 2 || !strings.Contains(ev[len(ev)-2], `"shutting_down"`) || ev[len(ev)-1] != "[DONE]" {
+				t.Fatalf("stream events %q", ev)
+			}
+		} else {
+			var m map[string]any
+			json.NewDecoder(resp.Body).Decode(&m)
+			if resp.StatusCode != 503 || errCode(m) != "shutting_down" {
+				t.Fatalf("non-stream: %d %v", resp.StatusCode, m)
+			}
+		}
+		resp.Body.Close()
+		ts.Close()
 	}
 }
