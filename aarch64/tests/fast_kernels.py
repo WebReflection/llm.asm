@@ -374,12 +374,13 @@ def ranges_for(rng, M):
 
 def part_b(args, kts, exact_kt):
     rng = random.Random(args.seed)
-    Ks = [32, 64, 96, 128, 160, 224, 256, 288, 384, 416, 640, 1024, 1056, 3072]
+    Ks = [32, 64, 96, 128, 160, 224, 256, 288, 384, 416, 608, 640, 1024, 1056, 3072,
+          2560, 4096, 6144, 9728]   # Qwen3-0.6B, 1.7B and 4B row lengths
     mats = []
     for i, K in enumerate(Ks * 2):
         fp16 = i % 2 if i < len(Ks) else 1 - i % 2
-        M = rng.randint(1, 13) if K < 3072 else rng.randint(5, 9)
-        if i in (3, 17):
+        M = rng.randint(1, 13) if K < 2560 else rng.randint(5, 9)
+        if i in (3, len(Ks) + 3):
             M = 37
         W, x = gen_matrix(rng, K, M, fp16)
         mats.append(dict(K=K, M=M, fp16=fp16, W=W, x=x, ranges=ranges_for(rng, M)))

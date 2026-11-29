@@ -301,6 +301,13 @@ def mask_timing(stderr):
 # Invocation matrix
 # ----------------------------------------------------------------------------
 MODELS = [f"synth-{s}-v{v}.asmbin" for s in ("s1", "s2", "s3") for v in (1, 2)]
+# Larger-model structure at reduced size (gen_synth_model.py): s4 = Qwen3-4B
+# (36 layers, 32/8 heads, q_dim > dim, K = 160 / 608), s5 = Qwen3-1.7B
+# (head_dim 128, q_dim == dim, 28 layers).
+BIG_MODELS = [f"synth-{s}-v{v}.asmbin" for s in ("s4", "s5") for v in (1, 2)]
+SHAPE_ERRORS = ("truncated", "untied", "no_qknorm", "ht_mask", "zero_layers", "layers_256", "dim_not_32",
+                "head_dim_48", "gqa_3_2", "row_16416", "q_dim_16448", "vocab_small", "eos_past_vocab",
+                "stride_small", "norm_outside", "layers_outside")
 LONG_MODEL = "long_ctx.asmbin"   # synth-s3-v2 with max_seq 8448 (gen_synth_model.py)
 
 LONG_EN = ("The quick brown fox jumps over the lazy dog while the assistant explains how attention "
@@ -340,6 +347,19 @@ def build_matrix():
             stdin="Hello there\nWhat is 2+2?\n/clear\nCafé ünïcode 日本語 😀\n")
 
     s1, s1b, s2, s2b, s3, s3b = MODELS
+
+    # --- larger-model structure (s4, s5): core coverage, fewer cases ---
+    for m in BIG_MODELS:
+        tag = m[len("synth-"):-len(".asmbin")]
+        add(f"{tag}-greedy-default-prompt", ["-m", m, "-n", "24", "-t", "1", "--print-tokens"])
+        add(f"{tag}-sample-t0.8-p0.9-seed7", ["-m", m, "-p", "Write a short poem about the sea.", "-n", "24",
+                                              "-t", "2", "--temp", "0.8", "--topp", "0.9", "--seed", "7",
+                                              "--print-tokens"])
+        add(f"{tag}-dump-logits", ["-m", m, "-p", "The capital of France is", "-n", "4", "-t", "3",
+                                   "--dump-logits", "@DUMP@"])
+        add(f"{tag}-chat-2turns", ["-m", m, "--chat", "-n", "8", "-t", "2"], stdin="Hello there\nCafé 日本語 😀\n")
+    for name in SHAPE_ERRORS:
+        add(f"err-shape-{name}", ["-m", f"bad_{name}.asmbin", "-n", "4", "-t", "1"])
 
     # --- prompts ---
     add("s1v2-empty-prompt-template", ["-m", s1b, "-p", "", "-n", "12", "-t", "1", "--print-tokens"])
@@ -534,6 +554,17 @@ def build_matrix():
             add(f"tdet-{shape}-short-t{t}", ["-m", ma, "-p", "Hi", "-n", "2", "--dump-logits", "@DUMP@",
                                              "-t", str(t)], group=f"{shape}-short",
                 timeout_scale=4 if t == 64 else (2 if t >= 8 else 1))
+    # s4: 32 heads (attention chunks over more heads than threads), 36 layers
+    for kind, m, extra in (("greedy", "synth-s4-v2.asmbin", ["--dump-logits", "@DUMP@"]),
+                           ("sample", "synth-s4-v1.asmbin", ["--temp", "0.8", "--topp", "0.9", "--seed", "11"])):
+        for t in (1, 3, 8, 16, 33):
+            add(f"tdet-s4-{kind}-t{t}", ["-m", m, "-p", "The capital of France is", "-n", "6", "--print-tokens",
+                                         *extra, "-t", str(t)], group=f"s4-{kind}",
+                timeout_scale=2 if t >= 8 else 1)
+    for t in (1, 4, 8):
+        add(f"tdet-s5-greedy-t{t}", ["-m", "synth-s5-v2.asmbin", "-p", "Hi", "-n", "4", "--dump-logits", "@DUMP@",
+                                     "--print-tokens", "-t", str(t)], group="s5-greedy",
+            timeout_scale=2 if t >= 8 else 1)
     return cases
 
 

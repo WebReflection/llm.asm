@@ -28,6 +28,11 @@ byte-identical. Rules (see DESIGN.md "Exact and fast kernels"):
       max) and propagates. Worst observed over the dump cases: 0.0076 * max|L|
       (V2 and V5); tol_rel = 0.04 leaves ~5x headroom while every planted
       kernel bug exceeds it by orders of magnitude (test-fast-bugs-a64).
+      Deep models amplify such a step through more layers: on the random-
+      weight models with the Qwen3-1.7B / 4B structure (28 / 36 layers) the
+      observed worst is 0.047 * max|L|, so the bound is scaled by depth:
+      tol_rel * max(1, n_layers / 12) (unchanged for models up to 12 layers,
+      x2.33 for 28 layers, x3 for 36).
    c. if stdout/stderr/dump are byte-identical to the golden: pass;
    d. otherwise the difference must be explained by a near tie. Token ids come
       from --print-tokens (cases without it are rerun with it added on both
@@ -183,7 +188,7 @@ def analyse(c, r, a, models_dir, g_out, g_err, problems, notes):
     if lx is None:
         problems.append(f"could not reproduce step {j} with the exact build")
         return
-    ok, tol, md, msg = logit_check(lx, lf, a.tol_rel)
+    ok, tol, md, msg = logit_check(lx, lf, case_tol_rel(c, a))
     if not ok:
         problems.append(f"step-{j} logits out of bound: {msg}")
         return
@@ -202,6 +207,15 @@ def analyse(c, r, a, models_dir, g_out, g_err, problems, notes):
         notes.append(f"sampled token differs at step {j}; step-{j} logits within bound ({msg})")
 
 
+LAYERS = {}   # model file -> n_layers (from the manifest's models.json)
+
+
+def case_tol_rel(c, a):
+    """tol_rel for a case: scaled by depth for models over 12 layers."""
+    layers = LAYERS.get(arg_value(c["args"], "-m"), 1)
+    return a.tol_rel * max(1.0, layers / 12.0)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--fast", required=True, help="fast A64 binary under test")
@@ -214,6 +228,7 @@ def main():
     ap.add_argument("--tol-rel", type=float, default=0.04)
     a = ap.parse_args()
     man = e2e.load_manifest(a.golden)
+    LAYERS.update({m["file"]: m["layers"] for m in man["models"]["models"]})
     models_dir = os.path.join(a.golden, "models")
     cases = e2e.kernel_suite_cases(man["cases"])
     if a.filter:
@@ -260,7 +275,7 @@ def main():
                 if not numeric:
                     problems.append(f"{k} differs")
                     continue
-                ok, tol, md, msg = logit_check(g, got, a.tol_rel)
+                ok, tol, md, msg = logit_check(g, got, case_tol_rel(c, a))
                 if not ok:
                     problems.append(f"{k}: {msg}")
                 else:

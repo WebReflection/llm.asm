@@ -543,10 +543,11 @@ def k_dequant_row_q8_0(rng):
 
 def k_matmul_q8_0_range(rng):
     recs = []
-    Ks = [32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 384, 1024, 1056, 2048, 3072]
+    Ks = [32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 384, 608, 1024, 1056, 2048, 3072,
+          2560, 4096, 6144, 9728]   # Qwen3-0.6B, 1.7B and 4B row lengths
     i = 0
     for K in Ks:
-        reps = 48 if K <= 384 else 32
+        reps = 48 if K <= 384 else (32 if K <= 3072 else 12)
         for _ in range(reps):
             fp16 = int(rng.integers(0, 2))
             M = int(rng.integers(1, 25 if K <= 1056 else 9))

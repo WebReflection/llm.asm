@@ -68,6 +68,13 @@ SHAPES = {
     "s1": dict(dim=64, hidden=96, layers=2, heads=4, kv_heads=2, head_dim=32, max_seq=512, eos_boost=1.0),
     "s2": dict(dim=96, hidden=160, layers=3, heads=3, kv_heads=1, head_dim=64, max_seq=384, eos_boost=3.0),
     "s3": dict(dim=32, hidden=64, layers=1, heads=2, kv_heads=2, head_dim=32, max_seq=4096, eos_boost=1.0),
+    # Qwen3-4B structure at reduced size: 36 layers, 32 query / 8 KV heads,
+    # q_dim (1024) > dim, dim = 5 * 32 (4B: 5 * 512), hidden = 19 * 32
+    # (4B: 9728 = 19 * 512), so K is never a multiple of 128 for dim / hidden.
+    "s4": dict(dim=160, hidden=608, layers=36, heads=32, kv_heads=8, head_dim=32, max_seq=512, eos_boost=1.0),
+    # Qwen3-1.7B structure: head_dim 128, q_dim == dim, hidden = 3 * dim,
+    # 28 layers, GQA ratio 2.
+    "s5": dict(dim=512, hidden=1536, layers=28, heads=4, kv_heads=2, head_dim=128, max_seq=512, eos_boost=1.0),
 }
 # Not written by default (--shapes rss): layers large next to the embedding,
 # for the weight-page release test (tests/rss_test.py).
@@ -363,6 +370,50 @@ def write_bad_files(d):
     os.makedirs(os.path.join(d, "a_directory.asmbin"), exist_ok=True)
 
 
+# Header edits of synth-s1-v2.asmbin that model_check must reject (engines
+# print one "error: ..." line and exit 2; e2e cases err-shape-*). Offsets as
+# in the 128-byte header (gen_synth_model.write_model / export_weights.py).
+SHAPE_ERRORS = {
+    "truncated": None,                                  # file cut in half
+    "untied": [(60, "<I", FLAG_QK_NORM | FLAG_FP16_SCALES)],
+    "no_qknorm": [(60, "<I", FLAG_TIED_EMB | FLAG_FP16_SCALES)],
+    "ht_mask": [(56, "<I", 0xFFFF)],
+    "zero_layers": [(16, "<I", 0)],
+    "layers_256": [(16, "<I", 256)],
+    "dim_not_32": [(8, "<I", 80)],
+    "head_dim_48": [(28, "<I", 48)],
+    "gqa_3_2": [(20, "<I", 3), (24, "<I", 2)],
+    "row_16416": [(8, "<I", 16416)],
+    "q_dim_16448": [(20, "<I", 514)],                   # 514 heads * 32 > 16384
+    "vocab_small": [(32, "<I", 151668)],
+    "eos_past_vocab": [(48, "<I", VOCAB_SIZE)],
+    "stride_small": "stride",
+    "norm_outside": "final_norm",
+    "layers_outside": [(80, "<Q", 1 << 62)],
+}
+
+
+def write_shape_error_files(d):
+    src = os.path.join(d, "synth-s1-v2.asmbin")
+    if not os.path.exists(src):
+        return
+    with open(src, "rb") as f:
+        base = f.read()
+    for name, edits in SHAPE_ERRORS.items():
+        b = bytearray(base)
+        if edits is None:
+            b = b[:len(b) // 2]
+        elif edits == "stride":
+            struct.pack_into("<Q", b, 88, struct.unpack_from("<Q", b, 88)[0] - 64)
+        elif edits == "final_norm":
+            struct.pack_into("<Q", b, 96, len(b) - 64)
+        else:
+            for off, fmt, val in edits:
+                struct.pack_into(fmt, b, off, val)
+        with open(os.path.join(d, f"bad_{name}.asmbin"), "wb") as f:
+            f.write(b)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[1])
     ap.add_argument("--out", required=True, help="output directory")
@@ -380,6 +431,7 @@ def main():
             models.append(write_model(p, shape, fp16, tok_blob, args.seed))
             print(f"wrote {p} ({models[-1]['bytes']:,} B)", file=sys.stderr)
     write_bad_files(args.out)
+    write_shape_error_files(args.out)
     s3v2 = os.path.join(args.out, "synth-s3-v2.asmbin")
     if os.path.exists(s3v2):
         # same model with max_seq 8448 (header offset 36): room for more than
