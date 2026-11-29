@@ -24,7 +24,14 @@ default rel
 
 %define SPIN_LIMIT  200000
 
+%define DEFAULT_THREADS_MAX 32          ; ceiling of the -t default (main.asm)
+%define CPUSET_BYTES   1024             ; sched_getaffinity buffer: 8192 CPUs
+%define CG_PATH_BYTES  4096             ; cgroup quota file path buffer
+%define CG_PROC_BYTES  4096             ; /proc/self/cgroup read buffer
+
 extern sys_mmap_anon
+extern sys_openat_ro
+extern sys_close
 extern matmul_q8_0_range
 %if FAST_Q8
 extern quantize_x_q8_0
@@ -37,6 +44,11 @@ global tp_init
 global tp_shutdown
 global tp_matmul_q8_0
 global tp_n_threads                     ; read-only outside: threads in the pool (main --worker READY)
+global tp_default_threads
+global tp_usable_cpus
+global tp_set_cpus
+global tp_set_cgroup_root
+global tp_set_proc_cgroup
 %if FAST_Q8
 global tp_gqa_attn
 %endif
@@ -420,6 +432,516 @@ tp_gqa_attn:
     jmp     gqa_attn_range
 %endif
 
+; ----------------------------------------------------------------------------
+; uint64 tp_default_threads(void)
+; The -t default of main.asm: tp_usable_cpus() clamped to
+; [1, DEFAULT_THREADS_MAX].
+; ----------------------------------------------------------------------------
+tp_default_threads:
+    call    tp_usable_cpus
+    cmp     rax, DEFAULT_THREADS_MAX
+    jbe     .ok
+    mov     eax, DEFAULT_THREADS_MAX
+.ok:
+    ret
+
+; ----------------------------------------------------------------------------
+; uint64 tp_usable_cpus(void)
+; min(CPUs in the affinity mask, cgroup CPU quota), >= 1 (32 if neither is
+; known). Same rule as the AArch64 engine (aarch64/threads.s): quota files
+; cpu.max (cgroup v2: "max <period>" = no limit, "<quota> <period>" ->
+; ceil(quota / period)) and cpu.cfs_quota_us / cpu.cfs_period_us (cgroup v1
+; under cpu/ and cpu,cpuacct/, -1 = no limit), read at the mount root and in
+; the process's own cgroup directory and each parent named by
+; /proc/self/cgroup; the smallest readable limit wins, an unreadable or
+; malformed file = no limit. tp_set_cpus(n > 0) replaces the result;
+; tp_set_cgroup_root / tp_set_proc_cgroup replace /sys/fs/cgroup and
+; /proc/self/cgroup (test hooks).
+; ----------------------------------------------------------------------------
+tp_usable_cpus:
+    mov     rax, [rel tp_cpus_ovr]
+    test    rax, rax
+    jnz     .ret
+    push    rbx
+    call    tp_affinity_cpus
+    mov     rbx, rax                    ; 0 = unknown
+    call    tp_cgroup_cpus              ; 0 = no limit
+    test    rax, rax
+    jz      .no_limit
+    test    rbx, rbx
+    jz      .take
+    cmp     rax, rbx
+    jae     .no_limit
+.take:
+    mov     rbx, rax
+.no_limit:
+    test    rbx, rbx
+    jnz     .have
+    mov     ebx, 32
+.have:
+    mov     rax, rbx
+    pop     rbx
+.ret:
+    ret
+
+; void tp_set_cpus(uint64 n): n > 0 replaces tp_usable_cpus() (--cpus)
+tp_set_cpus:
+    mov     [rel tp_cpus_ovr], rdi
+    ret
+
+; void tp_set_cgroup_root(const char *dir): quota files under dir (--cgroup-root)
+tp_set_cgroup_root:
+    mov     [rel tp_cg_root], rdi
+    ret
+
+; void tp_set_proc_cgroup(const char *path): cgroup membership file (--proc-cgroup)
+tp_set_proc_cgroup:
+    mov     [rel tp_proc_cg], rdi
+    ret
+
+; uint64 tp_affinity_cpus(void): popcount of sched_getaffinity, 0 on failure
+tp_affinity_cpus:
+    xor     edi, edi                    ; pid 0 = calling thread
+    mov     esi, CPUSET_BYTES
+    lea     rdx, [rel tp_cpuset]
+    mov     eax, SYS_sched_getaffinity
+    syscall                             ; -> bytes written (multiple of 8)
+    xor     ecx, ecx
+    test    rax, rax
+    jle     .done
+    lea     rdx, [rel tp_cpuset]
+    xor     esi, esi
+.lp:
+    cmp     rsi, rax
+    jae     .done
+    popcnt  r8, [rdx + rsi]
+    add     rcx, r8
+    add     rsi, 8
+    jmp     .lp
+.done:
+    mov     rax, rcx
+    ret
+
+; uint64 tp_cgroup_cpus(void): CPU limit from the cgroup quota files (see
+; tp_usable_cpus), 0 = no limit. r12 holds the limit across the cg_* helpers.
+tp_cgroup_cpus:
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    push    rbx
+    xor     r12d, r12d
+    ; 1. mount root
+    xor     esi, esi
+    xor     edx, edx
+    call    cg_v2
+    xor     esi, esi
+    xor     edx, edx
+    call    cg_v1_both
+    ; 2. /proc/self/cgroup, at most CG_PROC_BYTES - 1 bytes
+    mov     rdi, [rel tp_proc_cg]
+    test    rdi, rdi
+    jnz     .open
+    lea     rdi, [rel s_proc_cg]
+.open:
+    call    sys_openat_ro
+    test    rax, rax
+    js      .done
+    mov     rbx, rax                    ; fd
+    xor     r13d, r13d                  ; bytes so far
+.rd:
+    mov     edx, CG_PROC_BYTES - 1
+    sub     rdx, r13
+    jz      .rd_done
+    mov     rdi, rbx
+    lea     rsi, [rel tp_cg_proc]
+    add     rsi, r13
+    mov     eax, SYS_read
+    syscall
+    test    rax, rax
+    jle     .rd_done
+    add     r13, rax
+    jmp     .rd
+.rd_done:
+    mov     rdi, rbx
+    call    sys_close
+    lea     rdi, [rel tp_cg_proc]
+    mov     byte [rdi + r13], 0
+    call    cg_parse                    ; rax, rdx = v2 path; r8, r9 = v1 path
+    mov     r14, r8
+    mov     r15, r9
+    test    rax, rax
+    jz      .v1
+    mov     rsi, rax
+    xor     edi, edi
+    call    cg_walk
+.v1:
+    test    r14, r14
+    jz      .done
+    mov     edi, 1
+    mov     rsi, r14
+    mov     rdx, r15
+    call    cg_walk
+.done:
+    mov     rax, r12
+    pop     rbx
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    ret
+
+; cg_parse(rdi = NUL-terminated /proc/self/cgroup text) -> rax = v2 path
+; (0 = none), rdx = its length, r8 = v1 "cpu" path (0 = none), r9 = its
+; length. Lines are "<id>:<controllers>:<path>"; an empty controller list is
+; the v2 line, a comma-separated list holding "cpu" the v1 cpu line; paths
+; must start with '/'; first match of each kind wins. Leaf.
+cg_parse:
+    xor     eax, eax
+    xor     edx, edx
+    xor     r8d, r8d
+    xor     r9d, r9d
+.line:
+    cmp     byte [rdi], 0
+    je      .ret
+    mov     rsi, rdi
+.f1:                                    ; hierarchy id, up to ':'
+    movzx   ecx, byte [rsi]
+    test    ecx, ecx
+    jz      .ret
+    cmp     ecx, 10
+    je      .next
+    inc     rsi
+    cmp     ecx, ':'
+    jne     .f1
+    mov     r10, rsi                    ; controllers start
+.f2:
+    movzx   ecx, byte [rsi]
+    test    ecx, ecx
+    jz      .ret
+    cmp     ecx, 10
+    je      .next
+    cmp     ecx, ':'
+    je      .f2_end
+    inc     rsi
+    jmp     .f2
+.f2_end:
+    mov     r11, rsi                    ; controllers end
+    inc     rsi
+    mov     rdi, rsi                    ; path start
+.f3:
+    movzx   ecx, byte [rsi]
+    test    ecx, ecx
+    jz      .f3_end
+    cmp     ecx, 10
+    je      .f3_end
+    inc     rsi
+    jmp     .f3
+.f3_end:
+    cmp     rsi, rdi
+    je      .next
+    cmp     byte [rdi], '/'
+    jne     .next
+    cmp     r10, r11
+    jne     .v1
+    test    rax, rax                    ; v2 line
+    jnz     .next
+    mov     rax, rdi
+    mov     rdx, rsi
+    sub     rdx, rdi
+    jmp     .next
+.v1:
+    test    r8, r8
+    jnz     .next
+.tok:                                   ; token [r10, rcx)
+    mov     rcx, r10
+.tok_end:
+    cmp     rcx, r11
+    jae     .tok_chk
+    cmp     byte [rcx], ','
+    je      .tok_chk
+    inc     rcx
+    jmp     .tok_end
+.tok_chk:
+    push    rcx
+    sub     rcx, r10
+    cmp     rcx, 3
+    pop     rcx
+    jne     .tok_next
+    cmp     word [r10], 'cp'
+    jne     .tok_next
+    cmp     byte [r10 + 2], 'u'
+    jne     .tok_next
+    mov     r8, rdi
+    mov     r9, rsi
+    sub     r9, rdi
+    jmp     .next
+.tok_next:
+    cmp     rcx, r11
+    jae     .next
+    lea     r10, [rcx + 1]
+    jmp     .tok
+.next:                                  ; rsi at '\n' or NUL
+    cmp     byte [rsi], 0
+    je      .ret
+    lea     rdi, [rsi + 1]
+    jmp     .line
+.ret:
+    ret
+
+; cg_walk(edi = 0: v2 / 1: v1, rsi = path, rdx = length): quota files of
+; <path> and each parent directory, stopping before "/" (the mount root is
+; read by tp_cgroup_cpus).
+cg_walk:
+    push    rbx
+    push    r13
+    push    r14
+    mov     ebx, edi
+    mov     r13, rsi
+    mov     r14, rdx
+.lp:
+    cmp     r14, 1
+    jbe     .done
+    mov     rsi, r13
+    mov     rdx, r14
+    test    ebx, ebx
+    jnz     .v1
+    call    cg_v2
+    jmp     .parent
+.v1:
+    call    cg_v1_both
+.parent:                                ; up to the last '/'
+    dec     r14
+    cmp     byte [r13 + r14], '/'
+    je      .lp
+    test    r14, r14
+    jnz     .parent
+.done:
+    pop     r14
+    pop     r13
+    pop     rbx
+    ret
+
+; cg_v2(rsi = dir, rdx = length): <root><dir>/cpu.max into r12 (cg_min)
+cg_v2:
+    push    rbx
+    lea     rdi, [rel s_cg_none]
+    lea     rcx, [rel s_cg_v2]
+    call    cg_read
+    test    rax, rax
+    jle     .done
+    lea     rdi, [rel tp_cg_buf]
+    cmp     byte [rdi], 'm'             ; "max": no limit
+    je      .done
+    call    cg_num
+    test    rdx, rdx
+    jz      .done
+    mov     rbx, rax                    ; quota
+    cmp     byte [rsi], ' '
+    jne     .done
+    lea     rdi, [rsi + 1]
+    call    cg_num
+    test    rdx, rdx
+    jz      .done
+    mov     rsi, rax                    ; period
+    mov     rax, rbx
+    call    cg_min_ceil
+.done:
+    pop     rbx
+    ret
+
+; cg_v1_both(rsi = dir, rdx = length): cg_v1 under <root>/cpu and
+; <root>/cpu,cpuacct
+cg_v1_both:
+    push    r13
+    push    r14
+    push    rbx
+    mov     r13, rsi
+    mov     r14, rdx
+    lea     rdi, [rel s_cg_v1a]
+    call    cg_v1
+    lea     rdi, [rel s_cg_v1b]
+    mov     rsi, r13
+    mov     rdx, r14
+    call    cg_v1
+    pop     rbx
+    pop     r14
+    pop     r13
+    ret
+
+; cg_v1(rdi = controller dir, rsi = dir, rdx = length): cpu.cfs_quota_us
+; (-1 = no limit) and cpu.cfs_period_us under <root><controller><dir> into
+; r12 (cg_min)
+cg_v1:
+    push    rbx
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 8
+    mov     r13, rdi
+    mov     r14, rsi
+    mov     r15, rdx
+    lea     rcx, [rel s_cg_v1q]
+    call    cg_read
+    test    rax, rax
+    jle     .done
+    lea     rdi, [rel tp_cg_buf]
+    call    cg_num                      ; "-1": no digits first
+    test    rdx, rdx
+    jz      .done
+    mov     rbx, rax
+    mov     rdi, r13
+    mov     rsi, r14
+    mov     rdx, r15
+    lea     rcx, [rel s_cg_v1p]
+    call    cg_read
+    test    rax, rax
+    jle     .done
+    lea     rdi, [rel tp_cg_buf]
+    call    cg_num
+    test    rdx, rdx
+    jz      .done
+    mov     rsi, rax
+    mov     rax, rbx
+    call    cg_min_ceil
+.done:
+    add     rsp, 8
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     rbx
+    ret
+
+; cg_min_ceil(rax = quota, rsi = period): r12 = smaller non-zero of r12 and
+; ceil(quota / period); a zero quota or period is no limit. Leaf.
+cg_min_ceil:
+    test    rax, rax
+    jz      .ret
+    test    rsi, rsi
+    jz      .ret
+    lea     rax, [rax + rsi - 1]
+    xor     edx, edx
+    div     rsi
+    test    rax, rax
+    jz      .ret
+    test    r12, r12
+    jz      .take
+    cmp     rax, r12
+    jae     .ret
+.take:
+    mov     r12, rax
+.ret:
+    ret
+
+; cg_num(rdi = s) -> rax = value of the leading decimal digits, rsi = first
+; non-digit, rdx = number of digits (0: not a number, also beyond 19). Leaf.
+cg_num:
+    mov     rsi, rdi
+    xor     eax, eax
+    xor     edx, edx
+.lp:
+    movzx   ecx, byte [rsi]
+    sub     ecx, '0'
+    cmp     ecx, 9
+    ja      .ret
+    imul    rax, rax, 10
+    add     rax, rcx
+    inc     rsi
+    inc     rdx
+    cmp     rdx, 19                     ; beyond u64: not a number
+    jbe     .lp
+    xor     edx, edx
+.ret:
+    ret
+
+; cg_cat: append the C string r8 to tp_cg_path (r10) at index r9; r9 =
+; CG_PATH_BYTES if it does not fit. Leaf, r11 scratch.
+cg_cat:
+    movzx   r11d, byte [r8]
+    test    r11d, r11d
+    jz      .ret
+    inc     r8
+    cmp     r9, CG_PATH_BYTES - 1       ; room for the NUL
+    jae     .full
+    mov     [r10 + r9], r11b
+    inc     r9
+    jmp     cg_cat
+.full:
+    mov     r9d, CG_PATH_BYTES
+.ret:
+    ret
+
+; int64 cg_read(rdi = C string, rsi = dir, rdx = dir length, rcx = C string):
+; read <root><rdi><dir><rcx> into tp_cg_buf (at most 63 bytes, NUL-terminated)
+; -> bytes read, <= 0 if unreadable / empty / the path is too long.
+cg_read:
+    push    rbx
+    lea     r10, [rel tp_cg_path]
+    xor     r9d, r9d
+    mov     r8, [rel tp_cg_root]
+    test    r8, r8
+    jnz     .root
+    lea     r8, [rel s_cg_root]
+.root:
+    call    cg_cat
+    mov     r8, rdi
+    call    cg_cat
+    xor     eax, eax
+.dir:
+    cmp     rax, rdx
+    jae     .dir_done
+    cmp     r9, CG_PATH_BYTES - 1
+    jae     .dir_full
+    movzx   r11d, byte [rsi + rax]
+    mov     [r10 + r9], r11b
+    inc     r9
+    inc     rax
+    jmp     .dir
+.dir_full:
+    mov     r9d, CG_PATH_BYTES
+.dir_done:
+    mov     r8, rcx
+    call    cg_cat
+    cmp     r9, CG_PATH_BYTES
+    jae     .fail
+    mov     byte [r10 + r9], 0
+    mov     rdi, r10
+    call    sys_openat_ro
+    test    rax, rax
+    js      .fail
+    mov     rbx, rax
+    mov     rdi, rax
+    lea     rsi, [rel tp_cg_buf]
+    mov     edx, 63
+    xor     eax, eax                    ; SYS_read
+    syscall
+    push    rax
+    mov     rdi, rbx
+    call    sys_close
+    pop     rax
+    test    rax, rax
+    jle     .ret
+    lea     rdi, [rel tp_cg_buf]
+    mov     byte [rdi + rax], 0
+    jmp     .ret
+.fail:
+    mov     rax, -1
+.ret:
+    pop     rbx
+    ret
+
+section .rodata
+s_cg_root:  db "/sys/fs/cgroup", 0
+s_proc_cg:  db "/proc/self/cgroup", 0
+s_cg_none:  db 0
+s_cg_v2:    db "/cpu.max", 0
+s_cg_v1a:   db "/cpu", 0
+s_cg_v1b:   db "/cpu,cpuacct", 0
+s_cg_v1q:   db "/cpu.cfs_quota_us", 0
+s_cg_v1p:   db "/cpu.cfs_period_us", 0
+
+section .text
+
 section .bss
 alignb 64
 tp_gen:       resd 1
@@ -438,3 +960,13 @@ resb 60
 alignb 64
 ; 64-byte isolated completion slot per worker (MAX_THREADS * 64 = 4096 bytes in .bss)
 tp_done_arr:  resb MAX_THREADS * 64
+
+; usable-CPU state (tp_usable_cpus)
+alignb 8
+tp_cpus_ovr:  resq 1                    ; tp_set_cpus value (0 = none)
+tp_cg_root:   resq 1                    ; tp_set_cgroup_root value (0 = default)
+tp_proc_cg:   resq 1                    ; tp_set_proc_cgroup value (0 = default)
+tp_cpuset:    resb CPUSET_BYTES
+tp_cg_path:   resb CG_PATH_BYTES
+tp_cg_buf:    resb 64
+tp_cg_proc:   resb CG_PROC_BYTES

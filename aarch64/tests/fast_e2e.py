@@ -213,7 +213,7 @@ def main():
     ap.add_argument("--timeout", type=float, default=40.0)
     ap.add_argument("--tol-rel", type=float, default=0.04)
     a = ap.parse_args()
-    man = json.load(open(os.path.join(a.golden, e2e.MANIFEST)))
+    man = e2e.load_manifest(a.golden)
     models_dir = os.path.join(a.golden, "models")
     cases = man["cases"]
     if a.filter:
@@ -232,7 +232,7 @@ def main():
         g_out = open(f"{base}.stdout", "rb").read()
         g_err = open(f"{base}.stderr", "rb").read()
         # same golden rewrites as e2e.check_case: usage text, then default -t
-        g_err = g_err.replace(e2e.X86_BANNER, e2e.A64_BANNER).replace(e2e.X86_USAGE_T, e2e.A64_USAGE_T)
+        g_err = e2e.usage_to_a64(g_err)
         gm_err, g_nm = e2e.mask_timing(g_err)
         am_err, a_nm = e2e.mask_timing(r["stderr"])
         numeric = c["timing_lines"] > 0

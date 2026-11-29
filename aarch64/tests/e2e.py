@@ -31,14 +31,17 @@ Comparison rules (the ONLY transformations applied; see DESIGN.md):
      is expected to appear as
         "asm-llm (pure AArch64 NEON Qwen3-0.6B Q8_0, zero libc)\\n"
      and the x86 usage line
-        "  -t <threads>         Thread count (default: 32)\\n"
-     as
+        "  -t <threads>         Thread count (default: usable CPUs, max 32)\\n"
+     (or "(default: 32)" in recordings of the older x86 binary) as
         "  -t <threads>         Thread count (default: usable CPUs, max 64)\\n"
      in A64 stderr (the golden side is rewritten before comparing).
-  3. Default thread count (phase 4), ONLY for cases whose argv contains no
-     "-t" element: x86 defaults -t to 32, A64 to the number of usable CPUs
-     (affinity mask and cgroup CPU quota) clamped to [1, 64]. In the golden
-     stderr, each decode statistics line's "threads=32" is rewritten to
+  3. Default thread count, ONLY for cases whose argv contains no "-t"
+     element: both binaries default -t to the number of usable CPUs (affinity
+     mask and cgroup CPU quota), x86 clamped to [1, 32], A64 to [1, 64], so
+     the value depends on the machine. The recording stores the x86 default
+     of the recording host in MANIFEST "x86_default_threads" (absent = 32,
+     the fixed default of older x86 binaries). In the golden stderr, each
+     decode statistics line's "threads=<that value>" is rewritten to
      "threads=<D>", D = a64_default_threads() of this harness process (the
      binary inherits its mask and cgroup; under qemu-user the syscall and the
      file reads are passed through to the host). The number of rewritten lines
@@ -47,7 +50,7 @@ Comparison rules (the ONLY transformations applied; see DESIGN.md):
 
 Nothing else is masked, normalised or skipped.
 
-Thread-determinism groups (phase 4): cases named "tdet-<shape>-<kind>-t<T>"
+Thread-determinism groups: cases named "tdet-<shape>-<kind>-t<T>"
 form a group per "<shape>-<kind>" that differ only in -t. When recording,
 the x86 outputs of a group must be identical (stdout, exit code, dump file,
 and stderr after the timing mask with the decode line's threads=<T> value
@@ -84,10 +87,29 @@ FORMAT = 1
 
 X86_BANNER = b"asm-llm (pure x86-64 AVX2/FMA Qwen3-0.6B Q8_0, zero libc)\n"
 A64_BANNER = b"asm-llm (pure AArch64 NEON Qwen3-0.6B Q8_0, zero libc)\n"
-X86_USAGE_T = b"  -t <threads>         Thread count (default: 32)\n"
+X86_USAGE_T = b"  -t <threads>         Thread count (default: usable CPUs, max 32)\n"
+X86_USAGE_T_FIXED = b"  -t <threads>         Thread count (default: 32)\n"   # recordings made before
 A64_USAGE_T = b"  -t <threads>         Thread count (default: usable CPUs, max 64)\n"
+# x86 default -t of the recording: MANIFEST "x86_default_threads", 32 in
+# recordings that predate the field (set by load_manifest)
 X86_DEFAULT_THREADS = 32
+X86_MAX_DEFAULT = 32
 MAX_THREADS = 64
+
+
+def load_manifest(golden):
+    """GOLDEN/MANIFEST.json; sets X86_DEFAULT_THREADS from it."""
+    global X86_DEFAULT_THREADS
+    with open(os.path.join(golden, MANIFEST)) as f:
+        man = json.load(f)
+    X86_DEFAULT_THREADS = int(man.get("x86_default_threads", 32))
+    return man
+
+
+def usage_to_a64(golden_stderr):
+    """Rule 2: the x86 usage banner and -t lines as the A64 binary prints them."""
+    return (golden_stderr.replace(X86_BANNER, A64_BANNER)
+            .replace(X86_USAGE_T, A64_USAGE_T).replace(X86_USAGE_T_FIXED, A64_USAGE_T))
 
 _NUM = rb"[0-9]+\.[0-9][0-9]"
 TIMING_RES = [
@@ -193,6 +215,11 @@ def a64_usable_cpus(root="/sys/fs/cgroup", proc="/proc/self/cgroup"):
 
 def a64_default_threads():
     return max(1, min(MAX_THREADS, a64_usable_cpus()))
+
+
+def x86_default_threads(root="/sys/fs/cgroup", proc="/proc/self/cgroup"):
+    """x86 engine default -t: the same usable-CPU rule, at most 32."""
+    return max(1, min(X86_MAX_DEFAULT, a64_usable_cpus(root, proc)))
 
 
 def passes_t(args):
@@ -594,6 +621,7 @@ def cmd_record(a):
         out_cases.append(oc)
     check_groups_identical(cases, results)
     man = dict(format=FORMAT, reference_binary=os.path.basename(a.bin),
+               x86_default_threads=x86_default_threads(),
                reference_sha256=sha(open(a.bin, "rb").read()),
                models=json.load(open(os.path.join(models_dir, "models.json"))),
                n_cases=len(out_cases), cases=out_cases)
@@ -643,7 +671,7 @@ def show(b, i):
 
 
 def cmd_compare(a):
-    man = json.load(open(os.path.join(a.golden, MANIFEST)))
+    man = load_manifest(a.golden)
     if man.get("format") != FORMAT:
         sys.exit("compare: unsupported manifest format")
     models_dir = os.path.join(a.golden, "models")
@@ -704,7 +732,7 @@ def check_case(c, r, cdir, golden_case=None, soak_threads=None):
     g_out = open(f"{base}.stdout", "rb").read()
     g_err = open(f"{base}.stderr", "rb").read()
     # rule 2: usage text
-    g_err = g_err.replace(X86_BANNER, A64_BANNER).replace(X86_USAGE_T, A64_USAGE_T)
+    g_err = usage_to_a64(g_err)
     # rule 1: timing mask
     gm_err, g_nm = mask_timing(g_err)
     am_err, a_nm = mask_timing(r["stderr"])
@@ -747,7 +775,7 @@ def check_case(c, r, cdir, golden_case=None, soak_threads=None):
 def cmd_soak(a):
     import itertools
     import random
-    man = json.load(open(os.path.join(a.golden, MANIFEST)))
+    man = load_manifest(a.golden)
     if man.get("format") != FORMAT:
         sys.exit("soak: unsupported manifest format")
     models_dir = os.path.join(a.golden, "models")
@@ -826,7 +854,7 @@ def cmd_list(a):
         for c in build_matrix():
             print(c["name"])
         return
-    man = json.load(open(os.path.join(a.golden, MANIFEST)))
+    man = load_manifest(a.golden)
     for c in man["cases"]:
         print(f"{c['name']:45s} rc={c['rc']:<3d} {shlex.join(c['args'])[:100]}")
 

@@ -7,9 +7,9 @@
 //   - the usage banner names the architecture ("pure AArch64 NEON");
 //   - a startup CPU feature check (AT_HWCAP: ASIMDDP + ATOMICS) that prints
 //     msg_err_cpu and exits 4 on CPUs lacking dotprod or LSE.
-//   - default -t (no -t flag) is the number of usable CPUs: affinity mask
-//     and cgroup CPU quota (tp_default_threads), not 32; the usage line for
-//     -t says so. --cpus <n> (replaces the usable-CPU count),
+//   - default -t (no -t flag) is the number of usable CPUs (affinity mask
+//     and cgroup CPU quota, tp_default_threads) capped at 64, where x86 caps
+//     it at 32; the usage line for -t says so. --cpus <n> (replaces the usable-CPU count),
 //     --cgroup-root <dir> (quota files under dir instead of /sys/fs/cgroup)
 //     and --proc-cgroup <file> (instead of /proc/self/cgroup) are test hooks.
 //   - fast default build only: --kernel <name> forces a Q8 kernel and the

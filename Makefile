@@ -1035,6 +1035,14 @@ test-worker-x86: $(TARGET) $(WORKER_DEP)
 	$(PYTHON) $(A64_DIR)/tests/worker_test.py --bin $(TARGET) --models $(WORKER_MODELS) \
 		--run "$(X86_RUN)" $(WORKER_ARGS)
 
+# Default thread count of the x86 engine (aarch64/tests/x86_threads_test.py):
+# fake cgroup trees, --cpus and taskset against the harness rule.
+.PHONY: test-threads-x86
+test-threads-x86: $(TARGET) $(WORKER_DEP)
+	@test "$(HOST_ARCH)" = x86_64 || { echo "$@ tests the x86 binary: x86_64 host only"; exit 1; }
+	$(PYTHON) $(A64_DIR)/tests/x86_threads_test.py --bin $(TARGET) \
+		--model $(WORKER_MODELS)/synth-s1-v2.asmbin --run "$(X86_RUN)"
+
 # Decode benchmark (scripts/bench_compare.sh; sh + awk only, see its header).
 #   make bench-a64 MODEL=models/qwen3-0.6b-q8_0.asmbin [BENCH_THREADS="1 2 4 8 16 32 64"]
 #        [BENCH_ROUNDS=5] [BENCH_NGEN=64] [VARIANTS="15 16 19 2 exact"]

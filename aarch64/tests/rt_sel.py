@@ -54,7 +54,7 @@ strip_kernel = e2e.strip_kernel_suffix
 
 
 def cmd_e2e(a):
-    man = json.load(open(os.path.join(a.golden, e2e.MANIFEST)))
+    man = e2e.load_manifest(a.golden)
     models_dir = os.path.join(a.golden, "models")
     cases = man["cases"]
     if a.filter:

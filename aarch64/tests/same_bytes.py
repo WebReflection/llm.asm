@@ -29,7 +29,7 @@ def main():
     ap.add_argument("--jobs", "-j", type=int, default=os.cpu_count() or 1)
     ap.add_argument("--timeout", type=float, default=60.0)
     a = ap.parse_args()
-    man = json.load(open(os.path.join(a.golden, e2e.MANIFEST)))
+    man = e2e.load_manifest(a.golden)
     models_dir = os.path.join(a.golden, "models")
     cases = man["cases"]
     if a.filter:

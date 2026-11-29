@@ -3,6 +3,12 @@
 ;
 ; Zero libc, zero libm, zero dynamic libraries.
 ; Build: nasm -f elf64 + ld --gc-sections -s
+;
+; Without -t the thread count is the number of usable CPUs (affinity mask and
+; cgroup CPU quota, tp_default_threads in threads.asm), at most 32. Test hooks,
+; not in the usage text: --cpus <n> replaces the usable-CPU count,
+; --cgroup-root <dir> reads the quota files under dir instead of
+; /sys/fs/cgroup, --proc-cgroup <file> replaces /proc/self/cgroup.
 ; ============================================================================
 
 bits 64
@@ -75,6 +81,10 @@ extern sample_top_p
 extern tp_init
 extern tp_shutdown
 extern tp_n_threads
+extern tp_default_threads
+extern tp_set_cpus
+extern tp_set_cgroup_root
+extern tp_set_proc_cgroup
 extern tok_build_chat_prompt
 extern tok_encode_bpe
 extern tok_write_stdout
@@ -118,7 +128,8 @@ _start:
     lea     rax, [rel def_prompt]
     mov     [rel opt_prompt], rax
     mov     qword [rel opt_max_tok], 128
-    mov     qword [rel opt_threads], 32
+    mov     qword [rel opt_threads], 0
+    mov     dword [rel opt_t_given], 0
     mov     qword [rel opt_ctx_len], 2048
     mov     dword [rel opt_think], 0
     mov     dword [rel opt_raw], 0
@@ -195,6 +206,7 @@ _start:
     mov     rdi, [r13 + rbx*8]
     call    parse_u64
     mov     [rel opt_threads], rax
+    mov     dword [rel opt_t_given], 1
     jmp     .arg_next
 
 .chk_c:
@@ -324,8 +336,49 @@ _start:
     lea     rsi, [rel flg_worker]
     call    str_eq
     test    eax, eax
-    jz      .chk_help
+    jz      .chk_cpus
     mov     dword [rel opt_worker], 1
+    jmp     .arg_next
+
+.chk_cpus:
+    mov     rdi, r14
+    lea     rsi, [rel flg_cpus]
+    call    str_eq
+    test    eax, eax
+    jz      .chk_cg_root
+    inc     rbx
+    cmp     rbx, r12
+    jae     .usage
+    mov     rdi, [r13 + rbx*8]
+    call    parse_u64
+    mov     rdi, rax
+    call    tp_set_cpus
+    jmp     .arg_next
+
+.chk_cg_root:
+    mov     rdi, r14
+    lea     rsi, [rel flg_cg_root]
+    call    str_eq
+    test    eax, eax
+    jz      .chk_proc_cg
+    inc     rbx
+    cmp     rbx, r12
+    jae     .usage
+    mov     rdi, [r13 + rbx*8]
+    call    tp_set_cgroup_root
+    jmp     .arg_next
+
+.chk_proc_cg:
+    mov     rdi, r14
+    lea     rsi, [rel flg_proc_cg]
+    call    str_eq
+    test    eax, eax
+    jz      .chk_help
+    inc     rbx
+    cmp     rbx, r12
+    jae     .usage
+    mov     rdi, [r13 + rbx*8]
+    call    tp_set_proc_cgroup
     jmp     .arg_next
 
 .chk_help:
@@ -348,6 +401,14 @@ _start:
     mov     rdi, [rel opt_model]
     test    rdi, rdi
     jz      .usage
+
+    ; Default -t: usable CPUs (affinity mask, cgroup CPU quota), at most 32
+    cmp     dword [rel opt_t_given], 0
+    jne     .threads_set
+    call    tp_default_threads
+    mov     [rel opt_threads], rax
+.threads_set:
+    mov     rdi, [rel opt_model]
 
     ; Load & mmap model
     mov     rsi, [rel opt_ctx_len]
@@ -1599,6 +1660,9 @@ flg_chat:       db "--chat", 0
 flg_worker:     db "--worker", 0
 flg_h:          db "-h", 0
 flg_help:       db "--help", 0
+flg_cpus:       db "--cpus", 0
+flg_cg_root:    db "--cgroup-root", 0
+flg_proc_cg:    db "--proc-cgroup", 0
 
 cmd_quit:       db "/quit", 0
 cmd_exit_slash: db "/exit", 0
@@ -1638,7 +1702,7 @@ msg_usage:
     db "  -m <path>            Path to .asmbin model (required)", 10
     db "  -p <prompt>          Prompt text (default: Hello!)", 10
     db "  -n <max_tokens>      Max generated tokens (default: 128)", 10
-    db "  -t <threads>         Thread count (default: 32)", 10
+    db "  -t <threads>         Thread count (default: usable CPUs, max 32)", 10
     db "  -c <ctx_len>         Max context / KV cache length (default: 2048)", 10
     db "  --chat               Interactive multi-turn chat (preserves KV-cache)", 10
     db "  --think              Enable Qwen3 <think> reasoning mode", 10
@@ -1669,6 +1733,7 @@ opt_chat:         resd 1
 opt_has_prompt:   resd 1
 opt_print_toks:   resd 1
 opt_worker:       resd 1
+opt_t_given:      resd 1
 alignb 8
 tm_prefill_start: resq 1
 tm_prefill_end:   resq 1

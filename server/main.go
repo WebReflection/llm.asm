@@ -174,9 +174,9 @@ func engineArgv(c Config) []string {
 	argv = append(argv, c.EnginePath, "-m", c.ModelPath, "-c", strconv.Itoa(c.CtxLen))
 	n := c.Threads
 	if n == 0 {
-		// The AArch64 engine defaults to its usable CPUs (affinity mask and
-		// cgroup CPU quota), the x86-64 engine to a fixed 32: pass the same
-		// count to both.
+		// Both engines default to the usable CPUs (affinity mask and cgroup
+		// CPU quota), the x86-64 engine capped at 32, the AArch64 engine at
+		// 64: pass the count explicitly so both get the same one.
 		n = min(cpuCount(), 64)
 	}
 	argv = append(argv, "-t", strconv.Itoa(n))
