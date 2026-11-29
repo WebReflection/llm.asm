@@ -685,3 +685,132 @@ check and counted. Observed worst case: 0.15 of the bound (A2), 0.20 (A5).
   grouping-dependent reduction order, activation scale pointer not rewound
   per row, V1 hi/lo mix-up); each must fail the kernel tests and, where the
   bug is numeric, the e2e test.
+
+## Worker mode (`--worker`)
+
+`asm-llm -m MODEL [-t N] [-c CTX] --worker` turns the binary into a
+long-lived worker that a front end (`server/`) drives over stdin/stdout with
+binary frames, one request at a time. The flag is additive: without it the
+CLI and REPL are unchanged (all e2e cases byte-identical; the usage text does
+not mention the flag, because changing it would change the usage cases).
+In worker mode `-p`, `-n`, `--chat`, `--think`, `--raw`, `--tokens`,
+`--temp`, `--topp`, `--seed`, `--dump-logits` and `--print-tokens` are
+ignored; every request carries its own settings. Nothing is written to
+stderr and nothing is written to disk.
+
+### Framing
+
+All integers little-endian. Every frame is an 8-byte header plus payload:
+
+| off | type | field |
+|---|---|---|
+| 0 | u32 | payload length (bytes after the header), at most 65536 |
+| 4 | u8 | protocol version, 1 |
+| 5 | u8 | frame type |
+| 6 | u16 | reserved, 0 |
+
+Front end -> engine: `0x01` GENERATE, `0x02` CANCEL (empty payload).
+Engine -> front end: `0x81` READY, `0x82` TOKEN, `0x83` DONE, `0x84` ERROR.
+
+**READY** (sent once after the model is loaded and the pool started;
+36 bytes): u32 protocol version, vocab size, context length (`max_seq`
+after `-c`), max prompt tokens (8192), max generated tokens (8192), EOS id 1,
+EOS id 2, `-t` value as given, threads in the pool.
+
+**GENERATE** payload: 32 fixed bytes, then `n_segments` segments.
+
+| off | type | field |
+|---|---|---|
+| 0 | u32 | flags: bit 0 RESET (new conversation: KV position 0), bit 1 THINK (for CHAT segments), bit 2 SEED (reseed the sampler); other bits must be 0 |
+| 4 | u32 | max_tokens, 0..8192 |
+| 8 | f32 | temperature, 0..100 (0 = greedy) |
+| 12 | f32 | top_p, (0, 1] |
+| 16 | u64 | seed (used with SEED; 0 is treated as 1, like `--seed`) |
+| 24 | u32 | n_segments, 1..4096 |
+| 28 | u32 | reserved, 0 |
+
+Segment: u32 kind, u32 n, then data (no padding).
+Kind 1 TOKENS: n token ids (u32 each, each < vocab size).
+Kind 2 TEXT: n bytes of UTF-8 (any bytes), encoded with the built-in BPE, no
+template (as `--raw`). Kind 3 CHAT: n bytes, no NUL, wrapped exactly like a
+CLI prompt (`tok_build_chat_prompt`: user turn, assistant header, empty think
+block unless THINK). Segments are concatenated into the prompt.
+
+Validation, in order; a failure answers with ERROR and the worker keeps
+serving: fixed part present, flags, max_tokens, temperature, top_p (NaN is
+rejected), reserved, segment count; every segment header and its data must
+lie inside the payload; token ids < vocab; the prompt buffer (8192 tokens)
+must hold every segment without truncation (TEXT: n bytes <= free slots,
+since BPE starts from one token per byte; CHAT: n + 16 <= free slots, the
+template's reserve); no bytes after the last segment; total tokens >= 1 and
+<= context length.
+
+A valid request runs through the CLI's own `run_tokens` with `opt_chat = 1`,
+so without RESET the KV cache continues from the previous request exactly as
+in the `--chat` REPL, including the REPL's automatic reset when
+`pos + n_prompt + 64 >= max_seq` (reported in DONE flags) and the closing
+`<|im_end|>\n` it feeds after each reply. The sampler state persists between
+requests unless SEED is set (as in the REPL).
+
+**TOKEN** (one per generated token, written as soon as it is sampled):
+u32 token id, u32 n, n raw token bytes (a token can hold part of a UTF-8
+sequence; the front end must buffer). EOS tokens are not sent.
+
+**DONE** (40 bytes, ends every request that started generating):
+
+| off | type | field |
+|---|---|---|
+| 0 | u32 | stop reason: 1 EOS, 2 max_tokens, 3 context full, 4 cancelled, 5 error |
+| 4 | u32 | flags: bit 0 KV cache was reset before prefill (context full), bit 1 KV cache discarded (cancel during prefill) |
+| 8 | u32 | prompt tokens processed |
+| 12 | u32 | generated tokens (= number of TOKEN frames) |
+| 16 | u64 | prefill nanoseconds |
+| 24 | u64 | decode nanoseconds |
+| 32 | u32 | KV position after the request |
+| 36 | u32 | context length |
+
+**ERROR**: u32 code, u32 n, n bytes of ASCII message. Codes: 1 bad frame
+header (reserved bits, CANCEL with payload), 2 unsupported version, 3 frame
+too large, 4 unknown frame type, 5 invalid request field, 6 malformed
+segment list, 7 token id out of range, 8 prompt too long, 9 empty prompt,
+10 unexpected frame during generation, 11 truncated frame. Codes 2, 3, 10
+and 11 are fatal: the worker sends ERROR and exits with status 5 (after a
+bad length or version it cannot find the next frame boundary). All others
+reject one request.
+
+### Cancellation and end of input
+
+Between tokens (after each TOKEN frame) and before each prefill token the
+worker polls stdin with `ppoll` and a zero timeout (one syscall per token).
+If a frame is pending it reads its header: CANCEL stops the request with
+reason 4. During decode the last emitted token is fed and `<|im_end|>\n`
+closed into the KV cache exactly as when max_tokens is reached, so the
+conversation can continue; during prefill the partial prompt is dropped (KV
+position 0, DONE flag bit 1). EOF stops the request with reason 4, sends
+DONE and exits 0. Any other frame stops it with reason 5, then ERROR 10 and
+exit 5. A CANCEL that arrives while idle is ignored (the race where the
+request ended just before the cancel was sent). EOF at a frame boundary
+exits 0 (`tp_shutdown`, `model_free`). A write error on stdout exits 5.
+
+### Implementation notes
+
+- `main.s` only: `worker_main` (frame loop, validation, prompt assembly with
+  `tok_encode_bpe` / `tok_build_chat_prompt`), `w_read_exact`, `w_send_tx`,
+  `w_send_error`, `w_emit_token`, `w_poll_cancel`. Static buffers in `.bss`
+  (64 KiB receive buffer, chat text copy, 256-byte transmit buffer).
+- `run_tokens` changes, all inert without `--worker`: stop reasons stored in
+  `w_stop` at each decode exit; TOKEN frame instead of `tok_write_stdout`;
+  cancel poll in prefill and decode; no trailing newline, no statistics and
+  no `[chat] context full` line in worker mode; counts and KV position
+  stored for DONE.
+- Tests: `aarch64/tests/worker_test.py` (`make test-worker-a64`): READY;
+  CHAT segment == CLI `-p` (greedy, seeded sampling, think, UTF-8), TOKENS ==
+  `--tokens`, TEXT == `--raw`, the front end's template == CHAT; several
+  requests per process; continue == REPL multi-turn per turn (incl. the
+  automatic KV reset with a small `-c`); limits (0 / 8192 / 8193 tokens,
+  context full == CLI `-c`, prompt length bounds, token range, NUL, sampling
+  ranges); cancel between tokens, during prefill, idle, EOF and unexpected
+  frames during generation; every error code; and a seeded fuzz pass of
+  mutated, truncated, oversized and garbage frames that fails on any exit
+  other than 0 or 5 (a signal shows as a negative status, also under qemu)
+  or on a malformed response frame.

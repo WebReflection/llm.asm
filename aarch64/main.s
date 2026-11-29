@@ -23,6 +23,47 @@
         .equ    HWCAP_ASIMDDP_BIT, 20
         .equ    EXIT_CPU,       4
 
+        // ---- Worker mode (--worker): framed protocol on stdin/stdout ----
+        // Specified in aarch64/DESIGN.md, "Worker mode". All integers are
+        // little-endian. Frame = 8-byte header {u32 payload_len, u8 version,
+        // u8 type, u16 reserved = 0} + payload.
+        .equ    SYS_ppoll,      73              // asm-generic
+        .equ    W_VERSION,      1
+        .equ    W_MAX_PAYLOAD,  65536
+        .equ    W_MAX_SEGMENTS, 4096
+        .equ    W_REQ_FIXED,    32              // fixed part of a GENERATE payload
+        .equ    WT_GENERATE,    0x01            // front end -> engine
+        .equ    WT_CANCEL,      0x02
+        .equ    WT_READY,       0x81            // engine -> front end
+        .equ    WT_TOKEN,       0x82
+        .equ    WT_DONE,        0x83
+        .equ    WT_ERROR,       0x84
+        .equ    WF_RESET,       1               // GENERATE flags
+        .equ    WF_THINK,       2
+        .equ    WF_SEED,        4
+        .equ    SEG_TOKENS,     1               // segment kinds
+        .equ    SEG_TEXT,       2
+        .equ    SEG_CHAT,       3
+        .equ    WS_EOS,         1               // DONE stop reasons
+        .equ    WS_MAX_TOKENS,  2
+        .equ    WS_CTX_FULL,    3
+        .equ    WS_CANCELLED,   4
+        .equ    WS_ERROR,       5
+        .equ    WD_CTX_RESET,   1               // DONE flags
+        .equ    WD_KV_DISCARDED, 2
+        .equ    WE_FRAME,       1               // ERROR codes (index into w_err_tab)
+        .equ    WE_VERSION,     2
+        .equ    WE_TOO_LARGE,   3
+        .equ    WE_TYPE,        4
+        .equ    WE_FIELD,       5
+        .equ    WE_SEGMENT,     6
+        .equ    WE_TOKEN,       7
+        .equ    WE_PROMPT_LEN,  8
+        .equ    WE_EMPTY,       9
+        .equ    WE_PROTOCOL,    10
+        .equ    WE_TRUNCATED,   11
+        .equ    EXIT_WORKER,    5               // exit code after a fatal protocol error
+
         .text
         .global _start
 
@@ -104,6 +145,7 @@ _start:
         STQ     wzr, opt_chat
         STQ     wzr, opt_has_prompt
         STQ     wzr, opt_print_toks
+        STQ     wzr, opt_worker
         STQ     xzr, g_chat_pos
         STQ     xzr, opt_tokens_csv
         STQ     xzr, opt_dump_logits
@@ -197,9 +239,14 @@ _start:
         STQ     w10, opt_print_toks
         b       .Larg_next
 .Lchk_chat:
-        FLAG    flg_chat, .Lchk_help
+        FLAG    flg_chat, .Lchk_worker
         mov     w10, #1
         STQ     w10, opt_chat
+        b       .Larg_next
+.Lchk_worker:
+        FLAG    flg_worker, .Lchk_help
+        mov     w10, #1
+        STQ     w10, opt_worker
         b       .Larg_next
 .Lchk_help:
         mov     x0, x22
@@ -228,6 +275,8 @@ _start:
         bl      tp_init
 
         ADDR    x23, g_ctx
+        LDQ     w10, opt_worker
+        cbnz    w10, worker_main
         LDQ     w10, opt_chat
         cbnz    w10, .Lenter_chat
 
@@ -450,6 +499,10 @@ run_tokens:
         cmp     x11, x12
         b.lo    1f
         STQ     xzr, g_chat_pos
+        mov     w10, #WD_CTX_RESET
+        STQ     w10, w_flags
+        LDQ     w10, opt_worker
+        cbnz    w10, 1f
         PUTS    2, msg_ctx_full
 1:
         ldr     x10, [x24, #CTX_MAX_SEQ]
@@ -475,6 +528,11 @@ run_tokens:
 4:
         cmp     x19, x20
         b.hs    5f
+        LDQ     w10, opt_worker
+        cbz     w10, .Lpf_tok
+        bl      w_poll_cancel
+        cbnz    x0, .Lrt_prefill_cancel
+.Lpf_tok:
         ldr     w0, [x22, x19, lsl #2]          // token_id (zero-extended)
         mov     x1, x21
         add     x10, x19, #1
@@ -514,27 +572,34 @@ run_tokens:
         LDQ     x19, opt_max_tok
 .Ldec_lp:
         cmp     x23, x19
-        b.hs    .Ldec_done
+        b.hs    .Lstop_max
         // Stop on EOS (<|im_end|> or <|endoftext|>)
         ldr     x10, [x24, #CTX_EOS_1]
         cmp     x22, x10
-        b.eq    .Ldec_done
+        b.eq    .Lstop_eos
         ldr     x10, [x24, #CTX_EOS_2]
         cmp     x22, x10
-        b.eq    .Ldec_done
+        b.eq    .Lstop_eos
 
-        // Record & stream token to stdout
+        // Record & stream token to stdout (worker: TOKEN frame, then cancel poll)
         ldr     x10, [x24, #CTX_BUF_GEN]
         str     w22, [x10, x23, lsl #2]
         add     x23, x23, #1
         mov     x0, x22
+        LDQ     w10, opt_worker
+        cbnz    w10, .Ldec_emit_w
         bl      tok_write_stdout
+        b       .Ldec_emitted
+.Ldec_emit_w:
+        bl      w_emit_token
+        cbnz    x0, .Ldec_done_unfed            // cancelled; w_stop already set
+.Ldec_emitted:
 
         cmp     x23, x19
-        b.hs    .Ldec_done_unfed
+        b.hs    .Lstop_max_unfed
         ldr     x10, [x24, #CTX_MAX_SEQ]
         cmp     x21, x10
-        b.hs    .Ldec_done
+        b.hs    .Lstop_ctx
 
         mov     x0, x22
         mov     x1, x21
@@ -546,17 +611,36 @@ run_tokens:
         mov     x22, x0
         b       .Ldec_lp
 
+.Lstop_max_unfed:
+        mov     w10, #WS_MAX_TOKENS
+        STQ     w10, w_stop
+        b       .Ldec_done_unfed
+.Lstop_max:
+        mov     w10, #WS_MAX_TOKENS
+        STQ     w10, w_stop
+        b       .Ldec_done
+.Lstop_eos:
+        mov     w10, #WS_EOS
+        STQ     w10, w_stop
+        b       .Ldec_done
+.Lstop_ctx:
+        mov     w10, #WS_CTX_FULL
+        STQ     w10, w_stop
+        b       .Ldec_done
 .Ldec_done_unfed:
         mov     x25, #1
 .Ldec_done:
         bl      sys_clock_ns
         STQ     x0, tm_decode_end
 
-        // Trailing newline on stdout
+        // Trailing newline on stdout (not in worker mode)
+        LDQ     w10, opt_worker
+        cbnz    w10, .Lnl_done
         mov     x0, #1
         ADDR    x1, msg_nl
         mov     x2, #1
         bl      sys_write_all
+.Lnl_done:
 
         // --chat: close assistant turn in KV-cache with <|im_end|> + \n
         LDQ     w10, opt_chat
@@ -591,6 +675,8 @@ run_tokens:
 .Lsave_chat_pos:
         STQ     x21, g_chat_pos
 .Lafter_kv_close:
+        LDQ     w10, opt_worker
+        cbnz    w10, .Lrt_worker_ret
 
         // GEN_TOKENS if requested
         LDQ     w10, opt_print_toks
@@ -688,12 +774,34 @@ run_tokens:
 11:
         PUTS    2, msg_close_nl
 12:
+.Lrt_ret:
         ldp     x19, x20, [sp, #16]
         ldp     x21, x22, [sp, #32]
         ldp     x23, x24, [sp, #48]
         ldp     x25, x26, [sp, #64]
         ldp     x29, x30, [sp], #96
         ret
+
+        // Worker mode: cancel (or EOF on stdin) during prefill. The KV cache
+        // holds a partial prompt, so it is discarded (g_chat_pos = 0).
+.Lrt_prefill_cancel:
+        bl      sys_clock_ns
+        STQ     x0, tm_prefill_end
+        STQ     x0, tm_decode_start
+        STQ     x0, tm_decode_end
+        mov     x20, x19                        // prompt tokens processed
+        mov     x23, #0
+        mov     x21, #0
+        STQ     xzr, g_chat_pos
+        LDQ     w10, w_flags
+        orr     w10, w10, #WD_KV_DISCARDED
+        STQ     w10, w_flags
+        // fall through
+.Lrt_worker_ret:
+        STQ     x20, w_n_prompt
+        STQ     x23, w_n_gen
+        STQ     x21, w_pos
+        b       .Lrt_ret
         .size run_tokens, . - run_tokens
 
 // ----------------------------------------------------------------------------
@@ -799,11 +907,528 @@ write_tok_csv_stderr:
         ret
         .size write_tok_csv_stderr, . - write_tok_csv_stderr
 
+
+// ============================================================================
+// Worker mode (--worker). Entered from _start after model_init + tp_init with
+// x23 = g_ctx; never returns. Serves one GENERATE request at a time through
+// run_tokens (opt_chat = 1, so the KV cache persists between requests unless
+// the request sets WF_RESET, exactly like the --chat REPL). Clean EOF on
+// stdin between frames -> .Lshutdown (exit 0). Fatal protocol errors -> ERROR
+// frame, exit EXIT_WORKER. See DESIGN.md "Worker mode".
+// Registers: x19 = payload length, x24 = w_rx, x25 = payload offset,
+// x26 = prompt token count, x27 = segments left, x28 = prompt buffer.
+// ============================================================================
+worker_main:
+        mov     w10, #1
+        STQ     w10, opt_chat
+        STQ     wzr, opt_print_toks
+        STQ     xzr, opt_dump_logits
+        STQ     xzr, g_chat_pos
+
+        // READY: {u32 version, vocab, max_seq, max_prompt, max_gen, eos1,
+        //         eos2, threads (raw -t), pool threads}
+        ADDR    x24, w_tx
+        mov     w10, #W_VERSION
+        str     w10, [x24, #8]
+        ldr     x10, [x23, #CTX_VOCAB_SIZE]
+        str     w10, [x24, #12]
+        ldr     x10, [x23, #CTX_MAX_SEQ]
+        str     w10, [x24, #16]
+        mov     w10, #MAX_PROMPT_TOKENS
+        str     w10, [x24, #20]
+        mov     w10, #MAX_GEN_TOKENS
+        str     w10, [x24, #24]
+        ldr     x10, [x23, #CTX_EOS_1]
+        str     w10, [x24, #28]
+        ldr     x10, [x23, #CTX_EOS_2]
+        str     w10, [x24, #32]
+        LDQ     x10, opt_threads
+        str     w10, [x24, #36]
+        bl      tp_get_nthreads
+        str     w0, [x24, #40]
+        mov     w0, #WT_READY
+        mov     x1, #36
+        bl      w_send_tx
+
+.Lw_loop:
+        ADDR    x0, w_rx_hdr
+        mov     x1, #8
+        bl      w_read_exact
+        cbz     x0, 1f
+        cmp     x0, #1
+        b.eq    .Lshutdown                      // EOF at a frame boundary
+        mov     w0, #WE_TRUNCATED
+        b       .Lw_fatal
+1:
+        ADDR    x9, w_rx_hdr
+        ldr     w19, [x9]                       // payload length
+        ldrb    w20, [x9, #4]                   // version
+        ldrb    w21, [x9, #5]                   // type
+        ldrh    w22, [x9, #6]                   // reserved
+        cmp     w20, #W_VERSION
+        b.eq    2f
+        mov     w0, #WE_VERSION
+        b       .Lw_fatal
+2:
+        mov     w10, #W_MAX_PAYLOAD
+        cmp     w19, w10
+        b.ls    3f
+        mov     w0, #WE_TOO_LARGE
+        b       .Lw_fatal
+3:
+        cbz     w19, 4f
+        ADDR    x0, w_rx
+        mov     x1, x19
+        bl      w_read_exact
+        cbz     x0, 4f
+        mov     w0, #WE_TRUNCATED
+        b       .Lw_fatal
+4:
+        mov     w0, #WE_FRAME
+        cbnz    w22, .Lw_err
+        cmp     w21, #WT_CANCEL
+        b.ne    5f
+        cbnz    w19, .Lw_err                    // CANCEL carries no payload
+        b       .Lw_loop                        // idle: nothing to cancel
+5:
+        mov     w0, #WE_TYPE
+        cmp     w21, #WT_GENERATE
+        b.ne    .Lw_err
+
+        // ---- GENERATE: validate the fixed part ----
+        mov     w0, #WE_FIELD
+        cmp     x19, #W_REQ_FIXED
+        b.lo    .Lw_err
+        ADDR    x24, w_rx
+        ldr     w10, [x24, #0]                  // flags
+        tst     w10, #0xFFFFFFF8
+        b.ne    .Lw_err
+        ldr     w10, [x24, #4]                  // max_tokens
+        cmp     w10, #MAX_GEN_TOKENS
+        b.hi    .Lw_err
+        ldr     s0, [x24, #8]                   // temperature: 0 <= t <= 100 (NaN rejected)
+        fcmp    s0, #0.0
+        b.lt    .Lw_err
+        ADDR    x10, w_fconsts
+        ldr     s1, [x10]
+        fcmp    s0, s1
+        b.gt    .Lw_err
+        ldr     s0, [x24, #12]                  // top_p: 0 < p <= 1 (NaN rejected)
+        fcmp    s0, #0.0
+        b.le    .Lw_err
+        fmov    s1, #1.0
+        fcmp    s0, s1
+        b.gt    .Lw_err
+        ldr     w10, [x24, #28]                 // reserved
+        cbnz    w10, .Lw_err
+        mov     w0, #WE_SEGMENT
+        ldr     w27, [x24, #24]                 // n_segments
+        cbz     w27, .Lw_err
+        cmp     w27, #W_MAX_SEGMENTS
+        b.hi    .Lw_err
+
+        // ---- segments -> prompt tokens in CTX_BUF_PROMPT ----
+        mov     x25, #W_REQ_FIXED
+        mov     x26, #0
+        ldr     x28, [x23, #CTX_BUF_PROMPT]
+.Lw_seg:
+        cbz     x27, .Lw_seg_done
+        mov     w0, #WE_SEGMENT
+        add     x10, x25, #8
+        cmp     x10, x19
+        b.hi    .Lw_err
+        add     x9, x24, x25
+        ldr     w20, [x9]                       // kind
+        ldr     w21, [x9, #4]                   // count (tokens) or length (bytes)
+        mov     x25, x10                        // -> segment data
+        mov     x10, #W_MAX_PAYLOAD
+        cmp     x21, x10
+        b.hi    .Lw_err
+        cmp     w20, #SEG_TOKENS
+        b.ne    .Lw_seg_text
+        add     x12, x25, x21, lsl #2           // end of data
+        cmp     x12, x19
+        b.hi    .Lw_err
+        mov     w0, #WE_PROMPT_LEN
+        mov     x13, #MAX_PROMPT_TOKENS
+        sub     x13, x13, x26
+        cmp     x21, x13
+        b.hi    .Lw_err
+        mov     w0, #WE_TOKEN
+        ldr     x14, [x23, #CTX_VOCAB_SIZE]
+        add     x9, x24, x25
+        mov     x16, #0
+6:
+        cmp     x16, x21
+        b.hs    7f
+        ldr     w15, [x9, x16, lsl #2]
+        cmp     x15, x14
+        b.hs    .Lw_err
+        str     w15, [x28, x26, lsl #2]
+        add     x26, x26, #1
+        add     x16, x16, #1
+        b       6b
+7:
+        mov     x25, x12
+        b       .Lw_seg_next
+.Lw_seg_text:
+        add     x12, x25, x21                   // end of data
+        cmp     x12, x19
+        b.hi    .Lw_err
+        cmp     w20, #SEG_TEXT
+        b.ne    .Lw_seg_chat
+        // raw text: BPE without template; base tokens need len <= free slots
+        mov     w0, #WE_PROMPT_LEN
+        mov     x13, #MAX_PROMPT_TOKENS
+        sub     x13, x13, x26
+        cmp     x21, x13
+        b.hi    .Lw_err
+        add     x0, x24, x25
+        mov     x1, x21
+        add     x2, x28, x26, lsl #2
+        mov     x3, x13
+        mov     x25, x12
+        bl      tok_encode_bpe
+        add     x26, x26, x0
+        b       .Lw_seg_next
+.Lw_seg_chat:
+        cmp     w20, #SEG_CHAT
+        b.ne    .Lw_err
+        // user turn through the CLI chat template (tok_build_chat_prompt):
+        // it reserves 16 slots and would silently truncate longer text.
+        mov     w0, #WE_PROMPT_LEN
+        add     x13, x21, x26
+        add     x13, x13, #16
+        cmp     x13, #MAX_PROMPT_TOKENS
+        b.hi    .Lw_err
+        mov     w0, #WE_FIELD                   // NUL bytes are not allowed
+        add     x9, x24, x25
+        ADDR    x10, w_text
+        mov     x16, #0
+8:
+        cmp     x16, x21
+        b.hs    9f
+        ldrb    w15, [x9, x16]
+        cbz     w15, .Lw_err
+        strb    w15, [x10, x16]
+        add     x16, x16, #1
+        b       8b
+9:
+        strb    wzr, [x10, x16]
+        mov     x25, x12
+        mov     x0, x10
+        add     x1, x28, x26, lsl #2
+        mov     x2, #MAX_PROMPT_TOKENS
+        sub     x2, x2, x26
+        mov     x3, #0                          // raw = 0
+        ldr     w4, [x24, #0]
+        and     x4, x4, #WF_THINK
+        bl      tok_build_chat_prompt
+        add     x26, x26, x0
+.Lw_seg_next:
+        sub     x27, x27, #1
+        b       .Lw_seg
+.Lw_seg_done:
+        mov     w0, #WE_SEGMENT
+        cmp     x25, x19                        // no trailing bytes
+        b.ne    .Lw_err
+        mov     w0, #WE_EMPTY
+        cbz     x26, .Lw_err
+        mov     w0, #WE_PROMPT_LEN
+        ldr     x10, [x23, #CTX_MAX_SEQ]
+        cmp     x26, x10
+        b.hi    .Lw_err
+
+        // ---- apply the request and run it ----
+        ldr     w20, [x24, #0]                  // flags
+        ldr     w10, [x24, #4]
+        STQ     x10, opt_max_tok
+        ldr     w10, [x24, #8]
+        STQ     w10, opt_temp
+        ldr     w10, [x24, #12]
+        STQ     w10, opt_topp
+        tbz     w20, #2, 10f                    // WF_SEED: reseed (0 -> 1, as --seed)
+        ldr     x10, [x24, #16]
+        cbnz    x10, 11f
+        mov     x10, #1
+11:
+        STQ     x10, opt_rng
+10:
+        tbz     w20, #0, 12f                    // WF_RESET: new conversation
+        STQ     xzr, g_chat_pos
+12:
+        STQ     wzr, w_stop
+        STQ     wzr, w_flags
+        STQ     wzr, w_exit
+        mov     x0, x26
+        bl      run_tokens
+
+        // DONE: {u32 stop, flags, n_prompt, n_gen, u64 prefill_ns, decode_ns,
+        //        u32 ctx_pos, max_seq}
+        ADDR    x24, w_tx
+        LDQ     w10, w_stop
+        str     w10, [x24, #8]
+        LDQ     w10, w_flags
+        str     w10, [x24, #12]
+        LDQ     x10, w_n_prompt
+        str     w10, [x24, #16]
+        LDQ     x10, w_n_gen
+        str     w10, [x24, #20]
+        LDQ     x10, tm_prefill_end
+        LDQ     x11, tm_prefill_start
+        sub     x10, x10, x11
+        str     x10, [x24, #24]
+        LDQ     x10, tm_decode_end
+        LDQ     x11, tm_decode_start
+        sub     x10, x10, x11
+        str     x10, [x24, #32]
+        LDQ     x10, w_pos
+        str     w10, [x24, #40]
+        ldr     x10, [x23, #CTX_MAX_SEQ]
+        str     w10, [x24, #44]
+        mov     w0, #WT_DONE
+        mov     x1, #40
+        bl      w_send_tx
+        LDQ     w10, w_exit
+        cbz     w10, .Lw_loop
+        cmp     w10, #1
+        b.eq    .Lshutdown                      // stdin closed during generation
+        mov     w0, #WE_PROTOCOL
+        b       .Lw_fatal
+
+.Lw_err:                                        // w0 = code; request rejected
+        bl      w_send_error
+        b       .Lw_loop
+.Lw_fatal:                                      // w0 = code; cannot resync
+        bl      w_send_error
+        mov     x0, #EXIT_WORKER
+        bl      sys_exit_group
+
+// ----------------------------------------------------------------------------
+// int64 w_read_exact(void *buf in x0, uint64 n in x1) -> x0
+// Reads exactly n bytes from fd 0 (retries short reads and EINTR).
+// 0 = done, 1 = EOF/error before the first byte, 2 = EOF/error after it.
+// ----------------------------------------------------------------------------
+        .type w_read_exact, %function
+w_read_exact:
+        mov     x9, x0
+        mov     x10, x1
+        mov     x11, #0                         // got
+1:
+        cmp     x11, x10
+        b.hs    3f
+        mov     x0, #0
+        add     x1, x9, x11
+        sub     x2, x10, x11
+        mov     x8, #SYS_read
+        svc     #0
+        cmn     x0, #4                          // EINTR
+        b.eq    1b
+        cmp     x0, #0
+        b.le    2f
+        add     x11, x11, x0
+        b       1b
+2:
+        cmp     x11, #0
+        mov     x0, #1
+        cinc    x0, x0, ne                      // 2 if some bytes were read
+        ret
+3:
+        mov     x0, #0
+        ret
+        .size w_read_exact, . - w_read_exact
+
+// ----------------------------------------------------------------------------
+// void w_send_tx(uint32 type in w0, uint64 payload_len in x1)
+// Sends the frame whose payload the caller put at w_tx + 8. Exits on a
+// write error (front end gone).
+// ----------------------------------------------------------------------------
+        .type w_send_tx, %function
+w_send_tx:
+        stp     x29, x30, [sp, #-16]!
+        mov     x29, sp
+        ADDR    x9, w_tx
+        str     w1, [x9]
+        lsl     w0, w0, #8
+        orr     w0, w0, #W_VERSION              // u8 version, u8 type, u16 0
+        str     w0, [x9, #4]
+        add     x2, x1, #8
+        mov     x1, x9
+        mov     x0, #1
+        bl      sys_write_all
+        cbnz    x0, w_write_failed
+        ldp     x29, x30, [sp], #16
+        ret
+        .size w_send_tx, . - w_send_tx
+
+w_write_failed:
+        mov     x0, #EXIT_WORKER
+        bl      sys_exit_group
+
+// ----------------------------------------------------------------------------
+// void w_send_error(uint32 code in w0): ERROR {u32 code, u32 len, msg}
+// ----------------------------------------------------------------------------
+        .type w_send_error, %function
+w_send_error:
+        stp     x29, x30, [sp, #-32]!
+        mov     x29, sp
+        str     x19, [sp, #16]
+        ADDR    x9, w_tx
+        str     w0, [x9, #8]
+        ADDR    x10, w_err_tab
+        ldr     x19, [x10, x0, lsl #3]          // message (code < table size)
+        mov     x0, x19
+        bl      str_len
+        ADDR    x9, w_tx
+        str     w0, [x9, #12]
+        mov     x10, #0                         // copy message after the code
+1:
+        cmp     x10, x0
+        b.hs    2f
+        ldrb    w11, [x19, x10]
+        add     x12, x9, x10
+        strb    w11, [x12, #16]
+        add     x10, x10, #1
+        b       1b
+2:
+        add     x1, x0, #8
+        mov     w0, #WT_ERROR
+        bl      w_send_tx
+        ldr     x19, [sp, #16]
+        ldp     x29, x30, [sp], #32
+        ret
+        .size w_send_error, . - w_send_error
+
+// ----------------------------------------------------------------------------
+// uint64 w_emit_token(uint64 token in x0) -> x0 = 1 to stop generation
+// TOKEN frame {u32 id, u32 nbytes, bytes}, then w_poll_cancel.
+// ----------------------------------------------------------------------------
+        .type w_emit_token, %function
+w_emit_token:
+        stp     x29, x30, [sp, #-48]!
+        mov     x29, sp
+        stp     x19, x20, [sp, #16]
+        str     x21, [sp, #32]
+        mov     x19, x0
+        mov     x20, #0                         // byte offset
+        mov     x21, #0                         // byte count
+        ADDR    x9, g_ctx
+        ldr     x10, [x9, #CTX_VOCAB_SIZE]
+        cmp     x19, x10
+        b.hs    1f
+        ldr     x10, [x9, #CTX_TOK_OFFS_PTR]
+        add     x10, x10, x19, lsl #2
+        ldp     w11, w12, [x10]
+        cmp     w12, w11
+        b.ls    1f
+        mov     x20, x11
+        sub     x21, x12, x11
+1:
+        ADDR    x1, w_tx
+        add     w10, w21, #8
+        str     w10, [x1]
+        mov     w10, #(W_VERSION | (WT_TOKEN << 8))
+        str     w10, [x1, #4]
+        str     w19, [x1, #8]
+        str     w21, [x1, #12]
+        mov     x0, #1
+        mov     x2, #16
+        bl      sys_write_all
+        cbnz    x0, w_write_failed
+        cbz     x21, 2f
+        ADDR    x9, g_ctx
+        ldr     x1, [x9, #CTX_TOK_BYTES_PTR]
+        add     x1, x1, x20
+        mov     x2, x21
+        mov     x0, #1
+        bl      sys_write_all
+        cbnz    x0, w_write_failed
+2:
+        bl      w_poll_cancel
+        ldp     x19, x20, [sp, #16]
+        ldr     x21, [sp, #32]
+        ldp     x29, x30, [sp], #48
+        ret
+        .size w_emit_token, . - w_emit_token
+
+// ----------------------------------------------------------------------------
+// uint64 w_poll_cancel(void) -> x0 = 1 to stop generation
+// Non-blocking check of stdin between tokens (ppoll, zero timeout). A CANCEL
+// frame stops with WS_CANCELLED; EOF stops with WS_CANCELLED and w_exit = 1
+// (shut down after DONE); any other frame stops with WS_ERROR and w_exit = 2
+// (DONE, then ERROR WE_PROTOCOL, then exit). Frame: [sp+16] timespec {0, 0},
+// [sp+32] struct pollfd {fd 0, POLLIN}.
+// ----------------------------------------------------------------------------
+        .type w_poll_cancel, %function
+w_poll_cancel:
+        stp     x29, x30, [sp, #-48]!
+        mov     x29, sp
+        stp     xzr, xzr, [sp, #16]
+        mov     x10, #1
+        lsl     x10, x10, #32                   // fd = 0, events = POLLIN, revents = 0
+        str     x10, [sp, #32]
+        add     x0, sp, #32
+        mov     x1, #1
+        add     x2, sp, #16
+        mov     x3, #0
+        mov     x4, #0
+        mov     x8, #SYS_ppoll
+        svc     #0
+        cmp     x0, #0
+        b.le    .Lpc_none                       // nothing pending (or EINTR / error)
+        ADDR    x0, w_rx_hdr
+        mov     x1, #8
+        bl      w_read_exact
+        cbz     x0, 1f
+        mov     w10, #1                         // EOF: front end gone
+        STQ     w10, w_exit
+        mov     w10, #WS_CANCELLED
+        b       .Lpc_stop
+1:
+        ADDR    x9, w_rx_hdr
+        ldr     x10, [x9]
+        movz    x11, #(W_VERSION | (WT_CANCEL << 8)), lsl #32
+        cmp     x10, x11                        // len 0, version 1, CANCEL, reserved 0
+        mov     w10, #WS_CANCELLED
+        b.eq    .Lpc_stop
+        mov     w10, #2
+        STQ     w10, w_exit
+        mov     w10, #WS_ERROR
+.Lpc_stop:
+        STQ     w10, w_stop
+        mov     x0, #1
+        ldp     x29, x30, [sp], #48
+        ret
+.Lpc_none:
+        mov     x0, #0
+        ldp     x29, x30, [sp], #48
+        ret
+        .size w_poll_cancel, . - w_poll_cancel
+
         .section .rodata
         .balign 8
 d_consts:
         .quad   0x412E848000000000              // +0 d_1e6 = 1000000.0
         .quad   0x41CDCD6500000000              // +8 d_1e9 = 1000000000.0
+
+        .balign 4
+w_fconsts:
+        .word   0x42C80000                      // 100.0f, max temperature
+        .balign 8
+w_err_tab:
+        .quad   w_e0, w_e1, w_e2, w_e3, w_e4, w_e5, w_e6, w_e7, w_e8, w_e9, w_e10, w_e11
+w_e0:           .asciz "ok"
+w_e1:           .asciz "bad frame header"
+w_e2:           .asciz "unsupported protocol version"
+w_e3:           .asciz "frame too large"
+w_e4:           .asciz "unknown frame type"
+w_e5:           .asciz "invalid request field"
+w_e6:           .asciz "malformed segment list"
+w_e7:           .asciz "token id out of range"
+w_e8:           .asciz "prompt too long"
+w_e9:           .asciz "empty prompt"
+w_e10:          .asciz "unexpected frame during generation"
+w_e11:          .asciz "truncated frame"
 
 flg_m:          .asciz "-m"
 flg_p:          .asciz "-p"
@@ -819,6 +1444,7 @@ flg_seed:       .asciz "--seed"
 flg_dump:       .asciz "--dump-logits"
 flg_ptoks:      .asciz "--print-tokens"
 flg_chat:       .asciz "--chat"
+flg_worker:     .asciz "--worker"
 flg_h:          .asciz "-h"
 flg_help:       .asciz "--help"
 
@@ -890,10 +1516,22 @@ opt_raw:          .skip 4
 opt_chat:         .skip 4
 opt_has_prompt:   .skip 4
 opt_print_toks:   .skip 4
+opt_worker:       .skip 4
         .balign 8
 tm_prefill_start: .skip 8
 tm_prefill_end:   .skip 8
 tm_decode_start:  .skip 8
 tm_decode_end:    .skip 8
 tm_tmp:           .skip 8
+w_n_prompt:       .skip 8
+w_n_gen:          .skip 8
+w_pos:            .skip 8
+w_stop:           .skip 4
+w_flags:          .skip 4
+w_exit:           .skip 4
+        .balign 16
+w_rx_hdr:         .skip 16
+w_tx:             .skip 256
+w_rx:             .skip W_MAX_PAYLOAD
+w_text:           .skip MAX_PROMPT_TOKENS + 16
 g_line_buf:       .skip 4096
