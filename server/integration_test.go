@@ -1,18 +1,22 @@
 package main
 
 // Integration test against the real asm-llm engine and a synthetic model
-// (aarch64/tests/gen_synth_model.py). Skipped when the engine binary, the
-// model or (on non-arm64 hosts) qemu-aarch64 is missing.
+// (aarch64/tests/gen_synth_model.py). Either engine works: the AArch64 port
+// or the x86-64 build. Skipped when the engine binary, the model or the
+// needed qemu runner is missing.
 //
 //   ASMLLM_ENGINE  engine binary   (default ../build/a64/asm-llm)
 //   ASMLLM_MODEL   synthetic model (default ../build/golden-e2e/models/synth-s1-v2.asmbin,
 //                  then ../build/synth/synth-s1-v2.asmbin)
-//   ENGINE_RUN     runner prefix   (default "qemu-aarch64 -cpu max" unless the host is arm64)
+//   ENGINE_RUN     runner prefix   (default: none when the engine's ELF machine
+//                  matches the host, else "qemu-aarch64 -cpu max" or
+//                  "qemu-x86_64 -cpu max")
 
 import (
 	"bufio"
 	"bytes"
 	"context"
+	"debug/elf"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -66,8 +70,8 @@ func integrationEnv(t *testing.T) itEnv {
 	if !ok && runtime.GOOS != "linux" {
 		t.Skip("the engine is a Linux binary; set ENGINE_RUN to a runner that can execute it")
 	}
-	if !ok && runtime.GOARCH != "arm64" {
-		run = "qemu-aarch64 -cpu max"
+	if !ok {
+		run = defaultRunner(t, e.engine)
 	}
 	e.run = strings.Fields(run)
 	if len(e.run) > 0 {
@@ -76,6 +80,24 @@ func integrationEnv(t *testing.T) itEnv {
 		}
 	}
 	return e
+}
+
+// defaultRunner picks a qemu user-mode runner when the engine binary is for
+// another architecture than the host.
+func defaultRunner(t *testing.T, engine string) string {
+	t.Helper()
+	f, err := elf.Open(engine)
+	if err != nil {
+		t.Fatalf("%s: %v", engine, err)
+	}
+	defer f.Close()
+	switch {
+	case f.Machine == elf.EM_AARCH64 && runtime.GOARCH != "arm64":
+		return "qemu-aarch64 -cpu max"
+	case f.Machine == elf.EM_X86_64 && runtime.GOARCH != "amd64":
+		return "qemu-x86_64 -cpu max"
+	}
+	return ""
 }
 
 var genTokensRe = regexp.MustCompile(`(?m)^GEN_TOKENS:([0-9,]*)$`)

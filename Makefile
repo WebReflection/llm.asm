@@ -937,7 +937,8 @@ WORKER_BIN    ?= $(A64_TARGET)
 WORKER_ARGS   ?=
 WORKER_DEP    := $(if $(filter $(SYNTH_DIR),$(WORKER_MODELS)),$(SYNTH_DIR)/models.json)
 
-.PHONY: synth-models test-worker-a64 bench-a64 server test-server image-eval image-server image-test
+.PHONY: synth-models test-worker-a64 test-worker-x86 bench-a64 server test-server test-server-x86 \
+        image-eval image-server image-test
 
 $(SYNTH_DIR)/models.json: $(SYNTH_PY)
 	$(PYTHON) $(SYNTH_PY) --out $(SYNTH_DIR)
@@ -949,6 +950,12 @@ synth-models: $(SYNTH_DIR)/models.json
 test-worker-a64: $(WORKER_BIN) $(WORKER_DEP)
 	$(PYTHON) $(A64_DIR)/tests/worker_test.py --bin $(WORKER_BIN) --models $(WORKER_MODELS) \
 		--run "$(A64_RUN)" $(WORKER_ARGS)
+
+# Same tests against the x86 engine (build/asm-llm; x86_64 host).
+test-worker-x86: $(TARGET) $(WORKER_DEP)
+	@test "$(HOST_ARCH)" = x86_64 || { echo "$@ tests the x86 binary: x86_64 host only"; exit 1; }
+	$(PYTHON) $(A64_DIR)/tests/worker_test.py --bin $(TARGET) --models $(WORKER_MODELS) \
+		--run "$(X86_RUN)" $(WORKER_ARGS)
 
 # Decode benchmark (scripts/bench_compare.sh; sh + awk only, see its header).
 #   make bench-a64 MODEL=models/qwen3-0.6b-q8_0.asmbin [BENCH_THREADS="1 2 4 8 16 32 64"]
@@ -973,23 +980,31 @@ bench-a64: $(BENCH_BINS)
 
 # HTTP front end (server/, Go standard library only).
 #   build/server/server              host build
-#   build/server/server-linux-arm64  static linux/arm64 build (what the image ships)
+#   build/server/server-linux-arm64  static linux/arm64 build
+#   build/server/server-linux-amd64  static linux/amd64 build
 # test-server: go vet + unit tests + an integration test that drives the real
-# engine (under A64_RUN when cross) with a synthetic model.
+# A64 engine (under A64_RUN when cross) with a synthetic model; test-server-x86
+# the same with the x86 engine (x86_64 host).
 SERVER_SRC := $(wildcard server/*.go) server/go.mod
 
-server: $(BUILD)/server/server $(BUILD)/server/server-linux-arm64
+server: $(BUILD)/server/server $(BUILD)/server/server-linux-arm64 $(BUILD)/server/server-linux-amd64
 
 $(BUILD)/server/server: $(SERVER_SRC)
 	cd server && CGO_ENABLED=0 $(GO) build -trimpath -o ../$@ .
 
-$(BUILD)/server/server-linux-arm64: $(SERVER_SRC)
-	cd server && CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GO) build -trimpath -ldflags="-s -w" -o ../$@ .
+$(BUILD)/server/server-linux-%: $(SERVER_SRC)
+	cd server && CGO_ENABLED=0 GOOS=linux GOARCH=$* $(GO) build -trimpath -ldflags="-s -w" -o ../$@ .
 
 test-server: $(A64_TARGET) $(WORKER_DEP)
 	cd server && $(GO) vet ./...
 	cd server && ASMLLM_ENGINE=$(abspath $(A64_TARGET)) ASMLLM_MODEL=$(abspath $(WORKER_MODELS))/synth-s1-v2.asmbin \
 		ENGINE_RUN="$(A64_RUN)" $(GO) test -count=1 ./...
+
+test-server-x86: $(TARGET) $(WORKER_DEP)
+	@test "$(HOST_ARCH)" = x86_64 || { echo "$@ tests the x86 binary: x86_64 host only"; exit 1; }
+	cd server && $(GO) vet ./...
+	cd server && ASMLLM_ENGINE=$(abspath $(TARGET)) ASMLLM_MODEL=$(abspath $(WORKER_MODELS))/synth-s1-v2.asmbin \
+		ENGINE_RUN="$(X86_RUN)" $(GO) test -count=1 ./...
 
 # Container images (Dockerfile; linux/arm64). WEIGHTS: directory with the
 # Qwen3-0.6B Hugging Face files or one pre-exported .asmbin. HF_DOWNLOAD=1

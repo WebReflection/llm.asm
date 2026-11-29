@@ -3,9 +3,10 @@
 worker_test.py -- tests for asm-llm --worker (framed stdin/stdout protocol,
 specified in aarch64/DESIGN.md "Worker mode"). Python 3 stdlib only.
 
-Runs the A64 binary (natively, or under --run "qemu-aarch64 -cpu max") on the
-synthetic models of gen_synth_model.py and checks the worker against the
-binary's own CLI and --chat REPL:
+Runs either engine, the A64 port or the x86-64 build (natively, or under
+--run "qemu-aarch64 -cpu max" / "qemu-x86_64 -cpu max"), on the synthetic
+models of gen_synth_model.py and checks the worker against the binary's own
+CLI and --chat REPL (make test-worker-a64, make test-worker-x86):
 
   ready      READY frame fields
   single     reset + chat segment == single-shot `-p` (greedy and seeded
@@ -28,7 +29,7 @@ binary's own CLI and --chat REPL:
              never die by a signal or hang
 
 Usage:
-  worker_test.py --bin build/a64/asm-llm --models DIR [--run "qemu-aarch64 -cpu max"]
+  worker_test.py --bin build/a64/asm-llm|build/asm-llm --models DIR [--run RUNNER]
                  [--group NAME[,NAME]] [--fuzz-iters N] [--seed N] [-t N]
 """
 
