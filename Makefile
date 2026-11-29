@@ -176,5 +176,122 @@ train-check: $(TRAIN_TARGET)
 
 check-all: check os-check train-check
 
+# --- AArch64 port (phase 1-2: scaffold + SIMD kernels, see aarch64/DESIGN.md) ---
+# Cross build on x86 (default) or native build on aarch64 with A64_PREFIX= A64_RUN=
+A64_PREFIX  ?= aarch64-linux-gnu-
+HOST_ARCH   := $(shell uname -m)
+ifeq ($(HOST_ARCH),aarch64)
+A64_RUN     ?=
+else
+A64_RUN     ?= qemu-aarch64 -cpu max
+endif
+X86_RUN     ?=
+A64_AS      := $(A64_PREFIX)as
+A64_LD      := $(A64_PREFIX)ld
+A64_OBJCOPY := $(A64_PREFIX)objcopy
+A64_MARCH   ?= -march=armv8.2-a+dotprod+lse
+A64_CLANG   ?= clang
+PYTHON      ?= python3
+A64_DIR     := aarch64
+A64_BUILD   := $(BUILD)/a64
+A64_ASFLAGS := $(A64_MARCH) -I$(A64_DIR)
+A64_LDFLAGS := -static -z noexecstack
+GOLDEN      ?= $(BUILD)/golden
+KERNEL      ?=
+KT_X86      := $(BUILD)/kt/x86
+# objcopy makes matmul's file-local shared state visible to the test drivers only
+KT_GLOBALS  := --globalize-symbol=q8_xq --globalize-symbol=q8_xs --globalize-symbol=g_fp16_scales
+
+A64_OBJS     := $(A64_BUILD)/syscalls.o $(A64_BUILD)/math.o $(A64_BUILD)/matmul.o
+A64_KT       := $(A64_BUILD)/kt_a64
+A64_TESTMATH := $(A64_BUILD)/test_math
+
+.PHONY: a64-objs check-a64-clang golden-x86 golden-pack test-kernels-a64 test-kernels-a64-list test-math-a64
+
+$(A64_BUILD):
+	mkdir -p $(A64_BUILD)
+
+$(A64_BUILD)/%.o: $(A64_DIR)/%.s $(A64_DIR)/constants.inc | $(A64_BUILD)
+	$(A64_AS) $(A64_ASFLAGS) $< -o $@
+
+$(A64_BUILD)/kt_a64.o: $(A64_DIR)/tests/kt_a64.s $(A64_DIR)/constants.inc | $(A64_BUILD)
+	$(A64_AS) $(A64_ASFLAGS) $< -o $@
+
+$(A64_BUILD)/matmul_t.o: $(A64_BUILD)/matmul.o
+	$(A64_OBJCOPY) $(KT_GLOBALS) $< $@
+
+a64-objs: $(A64_OBJS)
+
+$(A64_KT): $(A64_BUILD)/kt_a64.o $(A64_BUILD)/syscalls.o $(A64_BUILD)/math.o $(A64_BUILD)/matmul_t.o
+	$(A64_LD) $(A64_LDFLAGS) $^ -o $@
+
+$(A64_TESTMATH): $(A64_BUILD)/test_math.o $(A64_OBJS)
+	$(A64_LD) $(A64_LDFLAGS) $^ -o $@
+
+# Every A64 source must also assemble with clang's integrated assembler.
+check-a64-clang: | $(A64_BUILD)
+	mkdir -p $(A64_BUILD)/clang
+	@set -e; for f in $(A64_DIR)/*.s $(A64_DIR)/tests/*.s; do \
+		echo "clang -c $$f"; \
+		$(A64_CLANG) --target=aarch64-linux-gnu -march=armv8.2-a+dotprod -I$(A64_DIR) -c $$f \
+			-o $(A64_BUILD)/clang/$$(basename $$f .s).o; \
+	done
+	@echo "check-a64-clang: all A64 sources assemble with clang"
+
+# x86 reference side (needs nasm + an x86-64 CPU with AVX2/FMA/F16C, or X86_RUN)
+$(KT_X86):
+	mkdir -p $(KT_X86)
+
+$(KT_X86)/%.o: $(SHARED_DIR)/%.asm $(SHARED_DIR)/constants.inc | $(KT_X86)
+	$(NASM) -f elf64 -DFAST_Q8=1 -I$(SHARED_DIR)/ $< -o $@
+
+$(KT_X86)/matmul_t.o: $(KT_X86)/matmul.o
+	$(OBJCOPY) $(KT_GLOBALS) $< $@
+
+$(KT_X86)/kt_x86.o: $(A64_DIR)/tests/kt_x86.asm $(SHARED_DIR)/constants.inc | $(KT_X86)
+	$(NASM) -f elf64 -I$(SHARED_DIR)/ $< -o $@
+
+$(KT_X86)/test_math.o: $(P1_DIR)/test_math.asm $(SHARED_DIR)/constants.inc | $(KT_X86)
+	$(NASM) -f elf64 -DFAST_Q8=1 -I$(SHARED_DIR)/ $< -o $@
+
+$(KT_X86)/kt_x86: $(KT_X86)/kt_x86.o $(KT_X86)/syscalls.o $(KT_X86)/math.o $(KT_X86)/matmul_t.o
+	$(LD) -z noexecstack $^ -o $@
+
+$(KT_X86)/test_math: $(KT_X86)/test_math.o $(KT_X86)/syscalls.o $(KT_X86)/math.o $(KT_X86)/matmul.o
+	$(LD) -z noexecstack $^ -o $@
+
+$(GOLDEN)/MANIFEST.json: $(KT_X86)/kt_x86 $(KT_X86)/test_math $(A64_DIR)/tests/gen_golden.py
+	rm -rf $(GOLDEN)
+	$(PYTHON) -W ignore $(A64_DIR)/tests/gen_golden.py --x86 $(KT_X86)/kt_x86 \
+		--test-math $(KT_X86)/test_math --x86-run "$(X86_RUN)" --out $(GOLDEN)
+
+# Step 1 (x86 host): run the x86 kernels and write portable golden vectors.
+golden-x86: $(GOLDEN)/MANIFEST.json
+
+golden-pack: $(GOLDEN)/MANIFEST.json
+	tar czf $(BUILD)/golden.tar.gz -C $(dir $(GOLDEN)) $(notdir $(GOLDEN))
+	@ls -la $(BUILD)/golden.tar.gz
+
+# Step 2 (any host): compare A64 kernels byte-for-byte against the golden set.
+# On an x86 host the golden set is (re)generated automatically; elsewhere it
+# must already exist in $(GOLDEN). KERNEL=name[,name] selects groups.
+ifeq ($(HOST_ARCH),x86_64)
+GOLDEN_DEP := $(GOLDEN)/MANIFEST.json
+endif
+
+test-kernels-a64: $(A64_KT) $(A64_TESTMATH) $(GOLDEN_DEP)
+	$(PYTHON) $(A64_DIR)/tests/cmp_golden.py --a64 $(A64_KT) --test-math $(A64_TESTMATH) \
+		--a64-run "$(A64_RUN)" --golden $(GOLDEN) --kernel "$(KERNEL)"
+
+test-kernels-a64-list:
+	$(PYTHON) $(A64_DIR)/tests/cmp_golden.py --a64 $(A64_KT) --golden $(GOLDEN) --list
+
+# Accuracy check of the A64 kernels against the NumPy references in
+# scripts/test_math.py (byte equality with x86 test_math is in test-kernels-a64).
+test-math-a64: $(A64_TESTMATH)
+	printf '#!/bin/sh\nexec $(A64_RUN) "%s" "$$@"\n' "$(abspath $(A64_TESTMATH))" > $(A64_BUILD)/test_math.run
+	chmod +x $(A64_BUILD)/test_math.run
+	$(PYTHON) scripts/test_math.py $(A64_BUILD)/test_math.run
+
 clean:
 	rm -rf $(BUILD)
