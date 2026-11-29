@@ -96,6 +96,12 @@
 %define TOK_NL              198
 %define TOK_NL2             271
 
+; --- Model shape limits (model_check in transformer.asm) ---
+%define MODEL_MAX_K         16384       ; = Q8_MAX_K in matmul.asm (q8_xq size)
+%define MODEL_MAX_LAYERS    255         ; aarch64 copy table: 4 matrices per layer + LM head <= 1024
+%define MODEL_HT_MASK       0x7FFFF     ; 2^19 - 1 (HT_SHIFT)
+%define TOK_HEADER_BYTES    64          ; tokenizer section header
+
 ; --- Limits ---
 %define MAX_THREADS         64
 %define WORKER_STACK_SIZE   65536

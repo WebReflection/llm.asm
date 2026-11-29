@@ -25,6 +25,7 @@
 
         .text
         .global g_ctx
+        .global g_model_err
         .global model_init
         .global model_free
         .global transformer_forward
@@ -105,6 +106,12 @@ model_init:
         cmp     w9, #ASMBIN_VERSION_V2
         b.ne    .Lmi_err_bad_hdr
 1:
+        // Shape / layout checks (same order and messages as shared/transformer.asm)
+        mov     x0, x23
+        mov     x1, x22
+        bl      model_check
+        cbnz    x0, .Lmi_err_shape
+        ldr     w9, [x23, #HDR_VERSION]
         ldr     w10, [x23, #HDR_FLAGS]
         tst     w10, #HDR_FLAG_FP16_SCALES
         cset    w0, ne
@@ -296,6 +303,14 @@ model_init:
         bl      sys_munmap
         mov     x0, #-4
         b       .Lmi_ret
+.Lmi_err_shape:
+        adrp    x9, g_model_err
+        str     x0, [x9, :lo12:g_model_err]
+        mov     x0, x23
+        mov     x1, x22
+        bl      sys_munmap
+        mov     x0, #-5
+        b       .Lmi_ret
 .Lmi_err_bad_hdr:
         mov     x0, x23
         mov     x1, x22
@@ -319,6 +334,172 @@ model_init:
         ldp     x29, x30, [sp], #MI_FRAME
         ret
         .size model_init, . - model_init
+
+// ----------------------------------------------------------------------------
+// const char *model_check(x0 base, x1 size): 0 if the header's shape is
+// supported and every tensor lies inside the file, else a NUL-terminated
+// "error: ...\n" line (model_init returns -5, main prints it). Same checks,
+// order and text as shared/transformer.asm model_check. 64-bit arithmetic.
+// Leaf; clobbers x0-x17.
+// ----------------------------------------------------------------------------
+.macro  MC_FAIL cond, msg
+        adr     x0, \msg
+        b.\cond .Lmc_ret
+.endm
+
+// fail unless off <= size && len <= size - off (x14 = size)
+.macro  MC_IN_FILE off, len
+        cmp     \off, x14
+        b.hi    .Lmc_range
+        sub     x17, x14, \off
+        cmp     \len, x17
+        b.hi    .Lmc_range
+.endm
+
+        .type model_check, %function
+model_check:
+        mov     x15, x0                         // base
+        mov     x14, x1                         // file size
+        ldr     x9, [x15, #HDR_FILE_SIZE]
+        cmp     x9, x14
+        MC_FAIL hi, me_trunc
+        ldr     w16, [x15, #HDR_FLAGS]
+        tst     w16, #HDR_FLAG_TIED_EMB
+        MC_FAIL eq, me_untied
+        tst     w16, #HDR_FLAG_QK_NORM
+        MC_FAIL eq, me_qknorm
+        ldr     w9, [x15, #HDR_HT_MASK]
+        movz    w10, #(MODEL_HT_MASK & 0xFFFF)
+        movk    w10, #(MODEL_HT_MASK >> 16), lsl #16
+        cmp     w9, w10
+        MC_FAIL ne, me_ht
+        // dim, hidden_dim, n_layers, n_heads, n_kv_heads, head_dim, vocab, max_seq
+        add     x10, x15, #HDR_DIM
+        mov     x11, #8
+1:
+        ldr     w9, [x10], #4
+        cmp     w9, #0
+        MC_FAIL eq, me_zero
+        subs    x11, x11, #1
+        b.ne    1b
+
+        ldr     w9, [x15, #HDR_DIM]
+        ldr     w10, [x15, #HDR_HIDDEN_DIM]
+        ldr     w11, [x15, #HDR_HEAD_DIM]
+        ldr     w12, [x15, #HDR_N_LAYERS]
+        cmp     x12, #MODEL_MAX_LAYERS
+        MC_FAIL hi, me_layers
+        orr     w13, w9, w10
+        tst     w13, #31
+        MC_FAIL ne, me_mul32
+        tst     w11, #31
+        MC_FAIL ne, me_hd
+        ldr     w13, [x15, #HDR_N_HEADS]
+        ldr     w16, [x15, #HDR_N_KV_HEADS]
+        udiv    w17, w13, w16
+        msub    w17, w17, w16, w13
+        cmp     w17, #0
+        MC_FAIL ne, me_gqa
+        mul     x13, x13, x11                   // q_dim (64-bit)
+        mul     x16, x16, x11                   // kv_dim
+        mov     x17, #MODEL_MAX_K
+        cmp     x9, x17
+        MC_FAIL hi, me_maxk
+        cmp     x10, x17
+        MC_FAIL hi, me_maxk
+        cmp     x13, x17
+        MC_FAIL hi, me_maxk
+        ldr     w17, [x15, #HDR_VOCAB_SIZE]
+        movz    w8, #(TOK_THINK_END & 0xFFFF)
+        movk    w8, #(TOK_THINK_END >> 16), lsl #16
+        cmp     w17, w8
+        MC_FAIL ls, me_vocab
+        ldr     w8, [x15, #HDR_EOS_1]
+        cmp     w8, w17
+        MC_FAIL hs, me_vocab
+        ldr     w8, [x15, #HDR_EOS_2]
+        cmp     w8, w17
+        MC_FAIL hs, me_vocab
+
+        // scale shift: v2 or the fp16 flag -> 4, else 3 (as model_init)
+        ldr     w8, [x15, #HDR_VERSION]
+        ldr     w7, [x15, #HDR_FLAGS]
+        mov     x6, #3
+        cmp     w8, #ASMBIN_VERSION_V2
+        b.eq    2f
+        tst     w7, #HDR_FLAG_FP16_SCALES
+        b.eq    3f
+2:
+        mov     x6, #4
+3:
+        // one layer, same pointer walk as transformer_forward
+        lsr     x8, x9, x6
+        add     x8, x8, x9                      // x8 = row_stride(dim)
+        add     x0, x9, x11
+        lsl     x0, x0, #3                      // 4 norms: (2*dim + 2*head_dim) * 4
+        ALIGN64 x0
+        madd    x0, x13, x8, x0                 // q_proj
+        ALIGN64 x0
+        mul     x7, x16, x8
+        add     x0, x0, x7                      // k_proj
+        ALIGN64 x0
+        add     x0, x0, x7                      // v_proj
+        ALIGN64 x0
+        lsr     x7, x13, x6
+        add     x7, x7, x13
+        madd    x0, x7, x9, x0                  // o_proj [dim, q_dim]
+        ALIGN64 x0
+        mul     x7, x10, x8
+        add     x0, x0, x7                      // gate_proj
+        ALIGN64 x0
+        add     x0, x0, x7                      // up_proj
+        ALIGN64 x0
+        lsr     x7, x10, x6
+        add     x7, x7, x10
+        madd    x0, x7, x9, x0                  // down_proj [dim, hidden_dim]
+        ldr     x1, [x15, #HDR_LAYER_STRIDE]
+        cmp     x0, x1
+        MC_FAIL hi, me_stride
+
+        // every section inside the file
+        cmp     x1, x14
+        b.hi    .Lmc_range
+        mul     x1, x1, x12                     // n_layers * layer_stride (<= 255 * size)
+        ldr     x0, [x15, #HDR_OFF_LAYERS]
+        MC_IN_FILE x0, x1
+        ldr     w1, [x15, #HDR_VOCAB_SIZE]
+        mul     x1, x1, x8                      // vocab * row_stride(dim)
+        ldr     x0, [x15, #HDR_OFF_EMBED]
+        MC_IN_FILE x0, x1
+        lsl     x1, x9, #2
+        ldr     x0, [x15, #HDR_OFF_FINAL_NORM]
+        MC_IN_FILE x0, x1
+        mov     x1, #TOK_HEADER_BYTES
+        ldr     x0, [x15, #HDR_OFF_TOKENIZER]
+        MC_IN_FILE x0, x1
+        mov     x0, #0
+        ret
+.Lmc_range:
+        adr     x0, me_range
+.Lmc_ret:
+        ret
+        .size model_check, . - model_check
+
+// model_check messages (byte-identical in shared/transformer.asm)
+me_trunc:  .asciz "error: model file is shorter than its header says (truncated or incomplete copy)\n"
+me_untied: .asciz "error: model has an untied lm_head (tie_word_embeddings false), which is not supported\n"
+me_qknorm: .asciz "error: model header lacks the QK-norm flag: not a Qwen3 .asmbin\n"
+me_ht:     .asciz "error: tokenizer merge table is not 2^19 slots\n"
+me_zero:   .asciz "error: model header has a zero dimension\n"
+me_layers: .asciz "error: model has more than 255 layers\n"
+me_mul32:  .asciz "error: dim and hidden_dim must be multiples of 32\n"
+me_hd:     .asciz "error: head_dim must be a multiple of 32\n"
+me_gqa:    .asciz "error: n_heads must be a multiple of n_kv_heads\n"
+me_maxk:   .asciz "error: dim, hidden_dim and n_heads*head_dim must be at most 16384\n"
+me_vocab:  .asciz "error: vocab_size is too small for the Qwen3 special tokens\n"
+me_stride: .asciz "error: layer_stride is smaller than one layer's tensors\n"
+me_range:  .asciz "error: a tensor in the model header lies outside the file\n"
+        .balign 4
 
 // ----------------------------------------------------------------------------
 // void model_free(void)            Unmaps arena and .asmbin file.
@@ -813,3 +994,5 @@ gqa_attn_range:
         .balign 64
 g_ctx:
         .skip   CTX_SIZE
+g_model_err:                                    // message of the last model_init -5
+        .skip   8

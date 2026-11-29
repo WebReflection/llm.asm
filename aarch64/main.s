@@ -587,7 +587,16 @@ _start:
         bl      sys_exit_group
 
 .Lerr_model:
+        cmn     x0, #5                          // -5: model_check's own line
+        b.ne    1f
+        adrp    x1, g_model_err
+        ldr     x1, [x1, :lo12:g_model_err]
+        mov     x0, #2
+        bl      write_cstr
+        b       2f
+1:
         PUTS    2, msg_err_model
+2:
         mov     x0, #2
         bl      sys_exit_group
 

@@ -48,6 +48,7 @@ extern tp_gqa_attn
 section .text
 
 global g_ctx
+global g_model_err
 global model_init
 global model_free
 global transformer_forward
@@ -120,6 +121,13 @@ model_init:
     cmp     eax, ASMBIN_VERSION_V2
     jne     .err_bad_hdr
 .ver_ok:
+    ; Shape / layout checks (same order and messages as aarch64/transformer.s)
+    mov     rdi, r15
+    mov     rsi, r14
+    call    model_check
+    test    rax, rax
+    jnz     .err_shape
+    mov     eax, [r15 + HDR_VERSION]
     xor     ecx, ecx
     test    dword [r15 + HDR_FLAGS], HDR_FLAG_FP16_SCALES
     setnz   cl
@@ -318,6 +326,13 @@ model_init:
     call    sys_munmap
     mov     rax, -4
     jmp     .ret
+.err_shape:
+    mov     [rel g_model_err], rax
+    mov     rdi, r15
+    mov     rsi, r14
+    call    sys_munmap
+    mov     rax, -5
+    jmp     .ret
 .err_bad_hdr:
     mov     rdi, r15
     mov     rsi, r14
@@ -343,6 +358,175 @@ model_init:
     pop     rbp
     pop     rbx
     ret
+
+; ----------------------------------------------------------------------------
+; const char *model_check(const void *base, uint64 size)
+; rdi = mapped .asmbin (magic and version already checked), rsi = file size.
+; Returns 0 if the engine supports the header's shape and every tensor lies
+; inside the file, else a NUL-terminated "error: ...\n" line (model_init then
+; returns -5 and main prints it). Same checks, order and text as
+; aarch64/transformer.s model_check. All arithmetic is 64-bit.
+; ----------------------------------------------------------------------------
+model_check:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    mov     r14, rsi                    ; file size
+
+    lea     rax, [rel me_trunc]
+    cmp     [rdi + HDR_FILE_SIZE], r14
+    ja      .mc_ret
+    mov     edx, [rdi + HDR_FLAGS]
+    lea     rax, [rel me_untied]
+    test    edx, HDR_FLAG_TIED_EMB
+    jz      .mc_ret
+    lea     rax, [rel me_qknorm]
+    test    edx, HDR_FLAG_QK_NORM
+    jz      .mc_ret
+    lea     rax, [rel me_ht]
+    cmp     dword [rdi + HDR_HT_MASK], MODEL_HT_MASK
+    jne     .mc_ret
+    ; dim, hidden_dim, n_layers, n_heads, n_kv_heads, head_dim, vocab, max_seq
+    lea     rax, [rel me_zero]
+    xor     ecx, ecx
+.mc_zero:
+    cmp     dword [rdi + HDR_DIM + rcx*4], 0
+    je      .mc_ret
+    inc     ecx
+    cmp     ecx, 8
+    jb      .mc_zero
+
+    mov     r9d, [rdi + HDR_DIM]
+    mov     r10d, [rdi + HDR_HIDDEN_DIM]
+    mov     r11d, [rdi + HDR_HEAD_DIM]
+    mov     r12d, [rdi + HDR_N_LAYERS]
+    lea     rax, [rel me_layers]
+    cmp     r12, MODEL_MAX_LAYERS
+    ja      .mc_ret
+    lea     rax, [rel me_mul32]
+    test    r9d, 31
+    jnz     .mc_ret
+    test    r10d, 31
+    jnz     .mc_ret
+    lea     rax, [rel me_hd]
+    test    r11d, 31
+    jnz     .mc_ret
+    mov     eax, [rdi + HDR_N_HEADS]
+    xor     edx, edx
+    div     dword [rdi + HDR_N_KV_HEADS]
+    lea     rax, [rel me_gqa]
+    test    edx, edx
+    jnz     .mc_ret
+    mov     ebx, [rdi + HDR_N_HEADS]
+    imul    rbx, r11                    ; q_dim (64-bit)
+    mov     r13d, [rdi + HDR_N_KV_HEADS]
+    imul    r13, r11                    ; kv_dim
+    lea     rax, [rel me_maxk]
+    cmp     r9, MODEL_MAX_K
+    ja      .mc_ret
+    cmp     r10, MODEL_MAX_K
+    ja      .mc_ret
+    cmp     rbx, MODEL_MAX_K
+    ja      .mc_ret
+    lea     rax, [rel me_vocab]
+    mov     edx, [rdi + HDR_VOCAB_SIZE]
+    cmp     edx, TOK_THINK_END
+    jbe     .mc_ret
+    cmp     [rdi + HDR_EOS_1], edx
+    jae     .mc_ret
+    cmp     [rdi + HDR_EOS_2], edx
+    jae     .mc_ret
+
+    ; scale shift: v2 or the fp16 flag -> 4, else 3 (as model_init)
+    mov     ecx, 3
+    cmp     dword [rdi + HDR_VERSION], ASMBIN_VERSION_V2
+    je      .mc_sh4
+    test    dword [rdi + HDR_FLAGS], HDR_FLAG_FP16_SCALES
+    jz      .mc_sh
+.mc_sh4:
+    mov     ecx, 4
+.mc_sh:
+    ; one layer, same pointer walk as transformer_forward
+    mov     r8, r9
+    shr     r8, cl
+    add     r8, r9                      ; r8 = row_stride(dim)
+    lea     rax, [r9 + r11]
+    shl     rax, 3                      ; 4 norms: (2*dim + 2*head_dim) * 4
+    ALIGN64 rax
+    mov     rdx, rbx
+    imul    rdx, r8
+    add     rax, rdx                    ; q_proj
+    ALIGN64 rax
+    mov     rdx, r13
+    imul    rdx, r8
+    add     rax, rdx                    ; k_proj
+    ALIGN64 rax
+    add     rax, rdx                    ; v_proj
+    ALIGN64 rax
+    mov     rdx, rbx
+    shr     rdx, cl
+    add     rdx, rbx
+    imul    rdx, r9
+    add     rax, rdx                    ; o_proj [dim, q_dim]
+    ALIGN64 rax
+    mov     rdx, r10
+    imul    rdx, r8
+    add     rax, rdx                    ; gate_proj
+    ALIGN64 rax
+    add     rax, rdx                    ; up_proj
+    ALIGN64 rax
+    mov     rdx, r10
+    shr     rdx, cl
+    add     rdx, r10
+    imul    rdx, r9
+    add     rax, rdx                    ; down_proj [dim, hidden_dim]
+    mov     rsi, [rdi + HDR_LAYER_STRIDE]
+    cmp     rax, rsi
+    lea     rax, [rel me_stride]
+    ja      .mc_ret
+
+    ; every section inside the file: off <= size && len <= size - off
+    lea     rax, [rel me_range]
+    cmp     rsi, r14
+    ja      .mc_ret
+    imul    rsi, r12                    ; n_layers * layer_stride (<= 255 * size)
+    mov     rdx, [rdi + HDR_OFF_LAYERS]
+    call    .mc_in_file
+    mov     esi, [rdi + HDR_VOCAB_SIZE]
+    imul    rsi, r8                     ; vocab * row_stride(dim)
+    mov     rdx, [rdi + HDR_OFF_EMBED]
+    call    .mc_in_file
+    lea     rsi, [r9 * 4]
+    mov     rdx, [rdi + HDR_OFF_FINAL_NORM]
+    call    .mc_in_file
+    mov     esi, TOK_HEADER_BYTES
+    mov     rdx, [rdi + HDR_OFF_TOKENIZER]
+    call    .mc_in_file
+    xor     eax, eax
+.mc_ret:
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; rdx = offset, rsi = length, r14 = file size, rax = me_range. Returns if the
+; range lies inside the file; otherwise drops its return address and leaves
+; model_check through .mc_ret with rax = me_range.
+.mc_in_file:
+    cmp     rdx, r14
+    ja      .mc_out
+    mov     rcx, r14
+    sub     rcx, rdx
+    cmp     rsi, rcx
+    ja      .mc_out
+    ret
+.mc_out:
+    add     rsp, 8
+    jmp     .mc_ret
 
 ; ----------------------------------------------------------------------------
 ; void model_free(void)
@@ -980,6 +1164,22 @@ section .rodata
 align 4
 t_one: dd 1.0
 
+; model_check messages (byte-identical in aarch64/transformer.s)
+me_trunc:  db "error: model file is shorter than its header says (truncated or incomplete copy)", 10, 0
+me_untied: db "error: model has an untied lm_head (tie_word_embeddings false), which is not supported", 10, 0
+me_qknorm: db "error: model header lacks the QK-norm flag: not a Qwen3 .asmbin", 10, 0
+me_ht:     db "error: tokenizer merge table is not 2^19 slots", 10, 0
+me_zero:   db "error: model header has a zero dimension", 10, 0
+me_layers: db "error: model has more than 255 layers", 10, 0
+me_mul32:  db "error: dim and hidden_dim must be multiples of 32", 10, 0
+me_hd:     db "error: head_dim must be a multiple of 32", 10, 0
+me_gqa:    db "error: n_heads must be a multiple of n_kv_heads", 10, 0
+me_maxk:   db "error: dim, hidden_dim and n_heads*head_dim must be at most 16384", 10, 0
+me_vocab:  db "error: vocab_size is too small for the Qwen3 special tokens", 10, 0
+me_stride: db "error: layer_stride is smaller than one layer's tensors", 10, 0
+me_range:  db "error: a tensor in the model header lies outside the file", 10, 0
+
 section .bss
 alignb 64
 g_ctx: resb CTX_SIZE
+g_model_err: resq 1                    ; message of the last model_init -5
