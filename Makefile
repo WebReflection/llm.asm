@@ -883,6 +883,40 @@ test-rt-plant-a64: $(A64_BUILD)/kt_a64.o $(A64_COMMON_OBJS) $(A64_KT) $(A64_VDIR
 	test "$$(grep -c '^FAIL' $$d/e2e.log)" = 1; grep -q '^FAIL  --kernel il16sdot' $$d/e2e.log; \
 	echo "test-rt-plant-a64: the planted il16sdot bug is caught by both tests, the other kernels pass"
 
+# NUMA weight copy (q8sel.inc q8_numa_init, q8il.inc q8_register): forced on
+# under qemu (set_mempolicy fails there with ENOSYS; the copy is still made).
+# rt_sel.py numa: copy made or not per option / node list, set_mempolicy calls,
+# rejection by other builds; then the e2e matrix with --numa-interleave=1 for
+# every kernel against V19.
+.PHONY: test-numa-a64 test-numa-plant-a64
+test-numa-a64: $(A64_RDIR)/asm-llm $(A64_VDIR)/asm-llm-v19 $(A64_EXACT_TARGET) $(GOLDEN_E2E_DEP)
+	$(PYTHON) $(RT_SEL_PY) numa --rt $(A64_RDIR)/asm-llm --exact $(A64_EXACT_TARGET) \
+		--model $(GOLDEN_E2E)/models/synth-s1-v2.asmbin --run "$(A64_RUN)"
+	$(PYTHON) $(RT_SEL_PY) e2e --rt $(A64_RDIR)/asm-llm --v19 $(A64_VDIR)/asm-llm-v19 --rt-args="--numa-interleave=1" \
+		--kernels "$(RT_KERNELS)" --run "$(A64_RUN)" --golden $(GOLDEN_E2E) --filter "$(E2E)" \
+		--timeout $(E2E_TIMEOUT) $(if $(E2E_JOBS),-j $(E2E_JOBS))
+
+# The plain kernels must read the NUMA copy: a planted bug in q8_copy_plain
+# (the second 32 bytes of every 64 copied from the first) must change the
+# output with --numa-interleave=1 and only then.
+NUMA_PLANT_OLD := ldp     q2, q3, \[x0, \#32\]
+NUMA_PLANT_NEW := ldp     q2, q3, [x0]
+test-numa-plant-a64: $(A64_COMMON_OBJS) $(A64_VDIR)/asm-llm-v19 $(GOLDEN_E2E_DEP)
+	@set -e; d=$(A64_BUILD)/numaplant; rm -rf $$d; mkdir -p $$d; \
+	cp $(A64_DIR)/matmul.s $(A64_DIR)/q8sel.inc $$d/; \
+	test "$$(grep -c '$(NUMA_PLANT_OLD)' $(A64_DIR)/q8il.inc)" = 1; \
+	sed 's/$(NUMA_PLANT_OLD)/$(NUMA_PLANT_NEW)/' $(A64_DIR)/q8il.inc > $$d/q8il.inc; \
+	$(A64_AS) $(A64_MARCH) -I$$d -I$(A64_DIR) --defsym A64_EXACT=0 --defsym Q8_RTSEL=1 $$d/matmul.s -o $$d/matmul.o; \
+	$(A64_LD) $(A64_P1_LDFLAGS) $(subst @MM@,$$d/matmul.o,$(A64_P1_TMPL)) -o $$d/asm-llm; \
+	for n in 0 1; do \
+		if $(PYTHON) $(RT_SEL_PY) e2e --rt $$d/asm-llm --v19 $(A64_VDIR)/asm-llm-v19 --rt-args="--numa-interleave=$$n" \
+			--kernels "r1legacy r1none r2pf512" --run "$(A64_RUN)" --golden $(GOLDEN_E2E) \
+			--filter '$(if $(E2E),$(E2E),^tdet-s[12]-greedy)' --timeout $(E2E_TIMEOUT) > $$d/e2e-$$n.log 2>&1; \
+		then r=pass; else r=fail; fi; sed 's/^/   /' $$d/e2e-$$n.log | grep 'PASS\|FAIL'; \
+		if [ $$n = 0 ]; then [ $$r = pass ]; else [ $$r = fail ]; \
+			test "$$(grep -c '^FAIL  --numa-interleave=1 --kernel' $$d/e2e-$$n.log)" = 3; fi; done; \
+	echo "test-numa-plant-a64: a broken NUMA copy changes the output of every plain kernel, only when the copy is on"
+
 # Each mutant of matmul.s must make the fast tests fail.
 test-fast-bugs-a64: $(A64_KT) $(A64_EXACT_TARGET) $(A64_BUILD)/kt_a64.o $(A64_COMMON_OBJS) $(GOLDEN_DEP) $(GOLDEN_E2E_DEP)
 	$(PYTHON) $(BUGS_PY) --src $(A64_DIR)/matmul.s --out $(A64_BUILD)/bugs --as "$(A64_AS) $(A64_ASFLAGS)" \

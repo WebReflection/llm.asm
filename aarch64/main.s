@@ -13,7 +13,10 @@
 //     decode statistics line ends with ", kernel=<name>" (q8sel.inc); other
 //     builds reject --kernel and print no kernel name. --midr <hex> replaces
 //     the MIDR_EL1 value read from sysfs (test hook for the selection table).
-//     Neither option is in the usage text (the usage cases compare it).
+//     --numa-interleave=0|1 turns the interleaved weight copy off / on
+//     (default: on when more than one NUMA node is online; --numa-online
+//     <list> replaces the sysfs node list, a test hook).
+//     None of these options is in the usage text (the usage cases compare it).
 // ============================================================================
 
         .arch   armv8.2-a+dotprod
@@ -162,6 +165,9 @@ _start:
         STQ     xzr, opt_dump_logits
         STQ     xzr, opt_kernel
         STQ     xzr, opt_midr
+        STQ     xzr, opt_numa_online
+        mov     x10, #-1
+        STQ     x10, opt_numa                   // -1: by NUMA node count
         STQ     wzr, opt_temp                   // 0.0f = greedy argmax
         movz    w10, #0x3333
         movk    w10, #0x3F73, lsl #16           // 0.95f
@@ -267,9 +273,23 @@ _start:
         STQ     x0, opt_kernel
         b       .Larg_next
 .Lchk_midr:
-        FLAG    flg_midr, .Lchk_help
+        FLAG    flg_midr, .Lchk_numa0
         NEXTARG
         STQ     x0, opt_midr
+        b       .Larg_next
+.Lchk_numa0:
+        FLAG    flg_numa0, .Lchk_numa1
+        STQ     xzr, opt_numa
+        b       .Larg_next
+.Lchk_numa1:
+        FLAG    flg_numa1, .Lchk_numa_online
+        mov     x10, #1
+        STQ     x10, opt_numa
+        b       .Larg_next
+.Lchk_numa_online:
+        FLAG    flg_numa_online, .Lchk_help
+        NEXTARG
+        STQ     x0, opt_numa_online
         b       .Larg_next
 .Lchk_help:
         mov     x0, x22
@@ -314,6 +334,10 @@ _start:
         LDQ     x3, opt_midr
         bl      q8_rt_init
         cbnz    x0, .Lerr_kernel_cpu
+        LDQ     x0, opt_numa                    // NUMA weight copy (fast default build)
+        LDQ     x1, opt_numa_online
+        bl      q8_numa_init
+        cbnz    x0, .Lerr_numa_build
         LDQ     x0, opt_model
 
         // Load & mmap model
@@ -522,6 +546,11 @@ _start:
 
 .Lerr_kernel_build:
         PUTS    2, msg_err_kbuild
+        mov     x0, #1
+        bl      sys_exit_group
+
+.Lerr_numa_build:
+        PUTS    2, msg_err_nbuild
         mov     x0, #1
         bl      sys_exit_group
 
@@ -1535,6 +1564,9 @@ flg_chat:       .asciz "--chat"
 flg_worker:     .asciz "--worker"
 flg_kernel:     .asciz "--kernel"
 flg_midr:       .asciz "--midr"
+flg_numa0:      .asciz "--numa-interleave=0"
+flg_numa1:      .asciz "--numa-interleave=1"
+flg_numa_online: .asciz "--numa-online"
 flg_h:          .asciz "-h"
 flg_help:       .asciz "--help"
 
@@ -1573,6 +1605,7 @@ msg_kernel_lbl: .asciz ", kernel="
 msg_space:      .asciz " "
 msg_nl_z:       .asciz "\n"
 msg_err_kbuild: .asciz "error: --kernel needs the default fast build (run-time kernel selection)\n"
+msg_err_nbuild: .asciz "error: --numa-interleave needs the default fast build (run-time kernel selection)\n"
 msg_err_kname:  .asciz "error: unknown --kernel name; one of:"
 msg_err_kcpu:   .asciz "error: --kernel il8mmla needs the i8mm extension (HWCAP2_I8MM), which this CPU lacks\n"
 msg_err_cpu:    .asciz "error: this CPU lacks AArch64 dotprod (asimddp) and/or LSE atomics, required by asm-llm\n"
@@ -1605,6 +1638,8 @@ opt_tokens_csv:   .skip 8
 opt_dump_logits:  .skip 8
 opt_kernel:       .skip 8
 opt_midr:         .skip 8
+opt_numa:         .skip 8
+opt_numa_online:  .skip 8
 g_hwcap2:         .skip 8
 opt_rng:          .skip 8
 g_chat_pos:       .skip 8

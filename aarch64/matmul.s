@@ -1429,6 +1429,7 @@ q8_register:
         .global q8_kernel_name_of
         .global q8_rt_init
         .global q8_kernel_name
+        .global q8_numa_init
         .type q8_kernel_lookup, %function
 q8_kernel_lookup:                               // -2: no run-time selection here
         mov     x0, #-2
@@ -1447,6 +1448,14 @@ q8_rt_init:
         mov     x0, #0
         ret
         .size q8_rt_init, . - q8_rt_init
+        .type q8_numa_init, %function
+q8_numa_init:                                   // x0 mode: -1 (auto) -> 0, else 2
+        cmn     x0, #1
+        mov     x0, #0
+        mov     x9, #2
+        csel    x0, x0, x9, eq
+        ret
+        .size q8_numa_init, . - q8_numa_init
         .endif
 
 // ----------------------------------------------------------------------------

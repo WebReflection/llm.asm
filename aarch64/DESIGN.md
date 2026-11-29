@@ -763,6 +763,55 @@ exit code, dump files and stderr identical after removing the kernel suffix).
 `test-rt-plant-a64` plants a bug in `il16sdot` only and requires both tests
 to fail for it and pass for the other kernels.
 
+### NUMA weight copy (run-time selection build)
+
+Reported measurement (not reproduced here): on a 2-node Graviton5 with kernel
+`r1none`, `numactl --interleave=all` raised peak decode throughput from 228
+to 303 tok/s; without it the weights sat on one node (page cache of the
+model file). The engine now does the equivalent itself:
+
+- `q8_numa_init(mode, list)` (main.s, before `model_init`): counts the nodes
+  in `/sys/devices/system/node/online` ("0", "0-1", "0,2-3"; unreadable =
+  none) and keeps a mask of nodes 0..63. On by default only when more than
+  one node is online; `--numa-interleave=0` / `=1` override. `--numa-online
+  <list>` replaces the sysfs text (test hook). Other builds reject
+  `--numa-interleave` (exit 1).
+- `q8_prepare_model` (end of `model_init`, single-threaded, before
+  `tp_init`): when on, `set_mempolicy(MPOL_INTERLEAVE = 3, mask, 65)`
+  (aarch64 syscall 237; maxnode 65 = 64 mask bits), then every matrix that
+  goes to `tp_matmul_q8_0` (the same list as the repack) is copied into a new
+  anonymous mapping by `q8_register` and entered in `q8_tab`, then
+  `set_mempolicy(MPOL_DEFAULT, NULL, 0)`. The policy is the calling thread's;
+  pages are placed when the copy first touches them, so the copy is
+  interleaved and later allocations (KV cache, worker stacks, activations)
+  are not. A failing call (ENOSYS, EPERM, EINVAL: qemu-user, restricted
+  containers) is ignored: the copies are still made, with the default policy.
+- Plain kernels: a plain byte copy (same layout), no `madvise` (the measured
+  case was 4 KiB page-cache pages). The dispatcher finds W in `q8_tab` and
+  runs the selected plain kernel on the copy. Interleaved kernels: their
+  repacked copy is the only copy, made under the same policy (and
+  `MADV_HUGEPAGE`, as before).
+- `q8_tab` is now kept sorted by W and the dispatcher does a binary search
+  (113 entries for Qwen3-0.6B: 7 steps instead of a scan of up to 113 on
+  every call; the plain kernels are called per chunk, often with few rows).
+  The tunable repack build still scans it linearly, which works on a sorted
+  table too.
+- Single node, option not forced: no copy, no syscall, table empty: the plain
+  kernels run exactly as before. Memory cost when on: the Q8 weights once
+  more (tied embedding included).
+
+Tests: `make test-numa-a64` (`rt_sel.py numa`: copy made or not, seen as
+peak RSS growth of about the weight size, for the auto rule through
+`--numa-online` and for the overrides; under qemu `-strace` that
+set_mempolicy is called as interleave then default exactly when on; the
+exact build's refusal; then the e2e matrix with `--numa-interleave=1` for
+every kernel and without `--kernel`, byte-identical with V19).
+`make test-numa-plant-a64`: a broken plain copy changes the output of every
+plain kernel with `--numa-interleave=1` and not without, so the kernels do
+read the copy. Not tested here: real placement across nodes (qemu-user has
+no set_mempolicy; the host has one node), and the mask bits themselves
+beyond the node count.
+
 ### Row independence (hard rule for every fast variant)
 
 The float result of a row depends only on that row's bytes and on

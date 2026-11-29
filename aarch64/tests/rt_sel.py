@@ -13,11 +13,24 @@ Q8_RTSEL=1, q8sel.inc). Python 3 stdlib only.
       That suffix must be present on exactly as many lines as the V19 stderr
       has decode lines, and name K (or one single name for the startup choice).
 
+      --rt-args "..." adds arguments to every rt engine run (e.g.
+      "--numa-interleave=1": the same comparison with the NUMA weight copy).
+
   rt_sel.py sel --rt BIN --model M [--run R] [--run-noi8mm R] [--exact BIN]
       The selection table through the --midr test hook (MIDR_EL1 value given
       on the command line instead of sysfs) at several thread counts, the
       i8mm fallback and the error paths (unknown name, il8mmla without i8mm,
       --kernel on a build without run-time selection).
+
+  rt_sel.py numa --rt BIN --model M [--run R] [--exact BIN]
+      The NUMA weight copy: whether it is made (peak RSS of the process grows
+      by about the size of the matmul weights; the synthetic models are mostly
+      their 151936-row LM head) for the auto rule through the --numa-online
+      test hook ("0" off, "0-1" and "0,2-3" on, unreadable/empty off) and for
+      --numa-interleave=0/1; under qemu-user (-strace) that set_mempolicy is
+      called exactly twice (interleave, then default) when on and never when
+      off; that il16sdot makes no second copy; and that builds without
+      run-time selection reject --numa-interleave.
 """
 
 import argparse
@@ -56,7 +69,7 @@ def cmd_e2e(a):
         out = []
         for k in kernels:
             ck = dict(c)
-            ck["args"] = (["--kernel", k] if k else []) + list(c["args"])
+            ck["args"] = a.rt_args.split() + (["--kernel", k] if k else []) + list(c["args"])
             rb = e2e.run_case(ck, a.rt, a.run, models_dir, a.timeout)
             bad = []
             if ra["rc"] != rb["rc"]:
@@ -96,6 +109,8 @@ def cmd_e2e(a):
     rc = 0
     for k in fails:
         what = f"--kernel {k}" if k != "auto" else f"no --kernel (chose {', '.join(sorted(auto_names)) or '-'})"
+        if a.rt_args:
+            what = a.rt_args + " " + what
         st = "PASS" if not fails[k] else "FAIL"
         print(f"{st}  {what}: {len(cases) - len(fails[k])} of {len(cases)} cases identical to V19 "
               f"({numeric} ran the model)")
@@ -186,6 +201,84 @@ def cmd_sel(a):
     return 1 if fails else 0
 
 
+def cmd_numa(a):
+    fails = []
+    model = os.path.abspath(a.model)
+    fsize = os.path.getsize(model)
+    qemu = shlex.split(a.run)[:1] and "qemu" in os.path.basename(shlex.split(a.run)[0])
+
+    def check(desc, ok, detail=b""):
+        print(f"{'PASS' if ok else 'FAIL'}  {desc}")
+        if not ok:
+            fails.append(desc)
+            if detail:
+                print("    " + detail.decode(errors="replace").strip()[-2000:].replace("\n", "\n    "))
+
+    def peak(extra):
+        cmd = shlex.split(a.run) + [os.path.abspath(a.rt), "-m", model, "-p", "a", "-n", "2", "-t", "1"] + extra
+        p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        err = p.stderr.read()
+        _, st, ru = os.wait4(p.pid, 0)
+        return ru.ru_maxrss * 1024, os.waitstatus_to_exitcode(st), err
+
+    base, rc, err = peak(["--numa-interleave=0"])
+    check(f"baseline run (--numa-interleave=0) rc {rc}", rc == 0, err)
+    # (args, copy expected) for a plain kernel
+    cases = [([], None), (["--numa-online", "0"], False), (["--numa-online", "0-1"], True),
+             (["--numa-online", "0,2-3"], True), (["--numa-online", "1"], False),
+             (["--numa-online", ""], False), (["--numa-online", "x"], False),
+             (["--numa-online", "0-1", "--numa-interleave=0"], False),
+             (["--numa-online", "0", "--numa-interleave=1"], True),
+             (["--numa-interleave=1"], True)]
+    sysnodes = "/sys/devices/system/node/online"
+    for extra, want in cases:
+        if want is None:            # no hook: the real node list of this host
+            try:
+                n = open(sysnodes).read().strip()
+            except OSError:
+                n = ""
+            nn = 0
+            for part in filter(None, n.split(",")):
+                lo, _, hi = part.partition("-")
+                nn += int(hi or lo) - int(lo) + 1
+            want = nn > 1
+            desc_extra = f"(no options; host node list {n!r})"
+        else:
+            desc_extra = " ".join(repr(x) if x == "" else x for x in extra)
+        for k in ("r1none", "r2pf512"):
+            r, rc, err = peak(["--kernel", k] + extra)
+            grew = r - base
+            ok = rc == 0 and (grew > 0.3 * fsize if want else abs(grew) < 0.1 * fsize)
+            check(f"{k} {desc_extra}: copy {'made' if want else 'not made'} "
+                  f"(peak RSS {grew / 1e6:+.1f} MB vs off; model {fsize / 1e6:.1f} MB)", ok, err if rc else b"")
+    r16, rc1, _ = peak(["--kernel", "il16sdot", "--numa-interleave=0"])
+    r16n, rc2, _ = peak(["--kernel", "il16sdot", "--numa-interleave=1"])
+    check(f"il16sdot: one copy with or without NUMA (peak RSS {r16 / 1e6:.1f} / {r16n / 1e6:.1f} MB)",
+          rc1 == 0 and rc2 == 0 and abs(r16n - r16) < 0.1 * fsize and r16 - base > 0.3 * fsize)
+    if qemu:
+        runner = shlex.split(a.run)
+        for extra, n_exp in ((["--numa-interleave=1"], 2), (["--numa-interleave=0"], 0),
+                             (["--numa-online", "0-3"], 2), (["--numa-online", "0"], 0),
+                             (["--kernel", "il8mmla", "--numa-interleave=1"], 2)):
+            cmd = runner[:1] + ["-strace"] + runner[1:] + [os.path.abspath(a.rt), "-m", model, "-p", "a",
+                                                           "-n", "1", "-t", "1"] + extra
+            p = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            calls = [l for l in (p.stdout + p.stderr).split(b"\n") if b"set_mempolicy(" in l]
+            pol = [l.split(b"set_mempolicy(")[1].split(b",")[0] for l in calls]
+            exp = [b"3", b"0"] if n_exp else []
+            check(f"strace {' '.join(extra)}: set_mempolicy modes {[x.decode() for x in pol]} == "
+                  f"{[x.decode() for x in exp]}, rc {p.returncode}", p.returncode == 0 and pol == exp)
+    else:
+        print("INFO  not under qemu: set_mempolicy calls not traced")
+    if a.exact:
+        for opt in ("--numa-interleave=1", "--numa-interleave=0"):
+            rc, out, err = run(a.run, a.exact, ["-m", model, "-n", "1", opt])
+            check(f"exact build rejects {opt}: exit 1, message",
+                  rc == 1 and not out and b"--numa-interleave needs the default fast build" in err, err)
+    print(f"rt_sel numa: {len(fails)} failure(s)")
+    return 1 if fails else 0
+
+
 def main():
     ap = argparse.ArgumentParser()
     sp = ap.add_subparsers(dest="cmd", required=True)
@@ -198,6 +291,7 @@ def main():
     e.add_argument("--filter", default="")
     e.add_argument("--jobs", "-j", type=int, default=os.cpu_count() or 1)
     e.add_argument("--timeout", type=float, default=60.0)
+    e.add_argument("--rt-args", default="")
     s = sp.add_parser("sel")
     s.add_argument("--rt", required=True)
     s.add_argument("--model", required=True)
@@ -206,8 +300,13 @@ def main():
                    help="runner for a CPU without i8mm (e.g. 'qemu-aarch64 -cpu neoverse-n1'); "
                         "omit to skip those checks")
     s.add_argument("--exact", default="")
+    n = sp.add_parser("numa")
+    n.add_argument("--rt", required=True)
+    n.add_argument("--model", required=True)
+    n.add_argument("--run", default="")
+    n.add_argument("--exact", default="")
     a = ap.parse_args()
-    return cmd_e2e(a) if a.cmd == "e2e" else cmd_sel(a)
+    return {"e2e": cmd_e2e, "sel": cmd_sel, "numa": cmd_numa}[a.cmd](a)
 
 
 if __name__ == "__main__":

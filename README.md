@@ -160,7 +160,7 @@ Compile-time kernel toggles:
 | `FAST_Q8` | x86-64 | `1` (default): INT8xINT8 AVX2 kernel; `0`: FP32 activations |
 | `A64_EXACT` | AArch64 | `0` (default): fast kernel, `Q8_VARIANT` (default `rt`: kernel chosen at startup; a number builds one fixed variant); `1`: kernel bit-exact with the x86 `FAST_Q8=1` build |
 
-The default fast build picks its matmul kernel at startup from the CPU (MIDR_EL1) and the thread count; `--kernel <name>` forces one (`r1legacy`, `r1none`, `r2pf512`, `il16sdot`, `il8mmla`), and the decode statistics line ends with `kernel=<name>`. All of them give the same output bytes. Table and measurements: `aarch64/DESIGN.md`, "Run-time kernel selection".
+The default fast build picks its matmul kernel at startup from the CPU (MIDR_EL1) and the thread count; `--kernel <name>` forces one (`r1legacy`, `r1none`, `r2pf512`, `il16sdot`, `il8mmla`), and the decode statistics line ends with `kernel=<name>`. All of them give the same output bytes. Table and measurements: `aarch64/DESIGN.md`, "Run-time kernel selection". On machines with more than one NUMA node online the same build copies the matmul weights into memory interleaved across the nodes (`--numa-interleave=0|1` overrides; costs the weight size once more).
 
 `A64_EXACT=1` produces byte-identical output to the x86 `FAST_Q8=1` binary for the same model, prompt and seed. The fast kernel sums the same integer block products in a different floating-point order, so its logits differ from x86 within a derived error bound (greedy output can differ at near ties). Both modes give identical output at every thread count.
 

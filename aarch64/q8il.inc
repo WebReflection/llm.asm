@@ -339,17 +339,19 @@ q8_repack_rows\sfx:
 // ----------------------------------------------------------------------------
 // void *q8_register(x0 W, x1 M, x2 K): interleaved copy of W (anonymous mmap,
 // MADV_HUGEPAGE when Q8T_THP=1 and always in the Q8_RTSEL build), entered in
-// the lookup table. Returns the copy
-// or 0 (no memory / table full: matmul then uses W directly, same bytes).
+// the lookup table. In the Q8_RTSEL build with a plain kernel selected (no
+// repack function: the NUMA copy) it is a plain byte copy of the matrix
+// instead, without madvise. Returns the copy or 0 (no memory / table full:
+// matmul then uses W directly, same bytes). The table is kept sorted by W.
 // Must run before any thread calls matmul_q8_0_range (single-threaded).
 // ----------------------------------------------------------------------------
         .type q8_register, %function
 q8_register:
-        stp     x29, x30, [sp, #-48]!
+        stp     x29, x30, [sp, #-64]!
         mov     x29, sp
         stp     x19, x20, [sp, #16]
         stp     x21, x22, [sp, #32]
-        str     x23, [sp, #-16]!
+        stp     x23, x24, [sp, #48]
         mov     x19, x0                         // W
         mov     x20, x1                         // M
         mov     x21, x2                         // K
@@ -357,19 +359,39 @@ q8_register:
         ldr     x9, [x9, :lo12:q8_tab_n]
         cmp     x9, #Q8_TAB_MAX
         b.hs    8f
+        .if     Q8_RTSEL
+        adrp    x9, q8_rp_fn
+        ldr     x24, [x9, :lo12:q8_rp_fn]       // 0: plain copy
+        cbnz    x24, 30f
+        adrp    x9, g_fp16_scales
+        ldr     w9, [x9, :lo12:g_fp16_scales]
+        cmp     w9, #0
+        lsr     x10, x21, #3
+        lsr     x11, x21, #4
+        csel    x10, x11, x10, ne
+        add     x10, x10, x21                   // row stride
+        mul     x22, x10, x20                   // size
+        b       31f
+30:
+        .endif
         QGSTRIDE x21
         add     x1, x20, #3
         lsr     x1, x1, #2
         mul     x22, x0, x1                     // size
+31:
         mov     x0, x22
         bl      sys_mmap_anon
         tbnz    x0, #63, 8f
         mov     x23, x0                         // copy
         .if     Q8_THP
+        .if     Q8_RTSEL
+        cbz     x24, 32f
+        .endif
         mov     x1, x22
         mov     x2, #Q8_MADV_HUGEPAGE
         mov     x8, #Q8_SYS_MADVISE
         svc     #0                              // advisory: result ignored
+32:
         .endif
         mov     x0, x19
         mov     x1, #0
@@ -378,31 +400,82 @@ q8_register:
         mov     x4, x23
         mov     x5, #0
         .if     Q8_RTSEL
-        adrp    x9, q8_rp_fn                    // the selected kernel's layout
-        ldr     x9, [x9, :lo12:q8_rp_fn]
-        blr     x9
+        cbz     x24, 33f
+        blr     x24                             // the selected kernel's layout
+        b       34f
+33:
+        bl      q8_copy_plain
+34:
         .else
         bl      q8_repack_rows_t
         .endif
-        adrp    x9, q8_tab_n
+        adrp    x9, q8_tab_n                    // insert {W, copy}, sorted by W
         ldr     x10, [x9, :lo12:q8_tab_n]
         adrp    x11, q8_tab
         add     x11, x11, :lo12:q8_tab
-        add     x11, x11, x10, lsl #4
-        stp     x19, x23, [x11]
-        add     x10, x10, #1
-        str     x10, [x9, :lo12:q8_tab_n]
+        add     x15, x10, #1
+35:
+        cbz     x10, 36f
+        sub     x12, x10, #1
+        add     x13, x11, x12, lsl #4
+        ldp     x14, x16, [x13]
+        cmp     x14, x19
+        b.ls    36f
+        stp     x14, x16, [x13, #16]
+        mov     x10, x12
+        b       35b
+36:
+        add     x13, x11, x10, lsl #4
+        stp     x19, x23, [x13]
+        str     x15, [x9, :lo12:q8_tab_n]
         mov     x0, x23
         b       9f
 8:
         mov     x0, #0
 9:
-        ldr     x23, [sp], #16
+        ldp     x23, x24, [sp, #48]
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
-        ldp     x29, x30, [sp], #48
+        ldp     x29, x30, [sp], #64
         ret
         .size q8_register, . - q8_register
+
+        .if     Q8_RTSEL
+// ----------------------------------------------------------------------------
+// q8_copy_plain(x0 W, x1 -, x2 M, x3 K, x4 dst): copy the M rows of W as they
+// are (same layout, same row stride). Leaf; clobbers x0, x4, x9-x11, v0-v3.
+// ----------------------------------------------------------------------------
+        .type q8_copy_plain, %function
+q8_copy_plain:
+        adrp    x9, g_fp16_scales
+        ldr     w9, [x9, :lo12:g_fp16_scales]
+        cmp     w9, #0
+        lsr     x10, x3, #3
+        lsr     x11, x3, #4
+        csel    x10, x11, x10, ne
+        add     x10, x10, x3
+        mul     x10, x10, x2                    // bytes
+1:
+        cmp     x10, #64
+        b.lo    2f
+        ldp     q0, q1, [x0]
+        ldp     q2, q3, [x0, #32]
+        add     x0, x0, #64
+        stp     q0, q1, [x4]
+        stp     q2, q3, [x4, #32]
+        add     x4, x4, #64
+        sub     x10, x10, #64
+        b       1b
+2:
+        cbz     x10, 3f
+        ldrb    w11, [x0], #1
+        strb    w11, [x4], #1
+        sub     x10, x10, #1
+        b       2b
+3:
+        ret
+        .size q8_copy_plain, . - q8_copy_plain
+        .endif
 
 // ----------------------------------------------------------------------------
 // void q8_prepare_model(x0 ctx): q8_register every matrix the transformer
@@ -433,9 +506,16 @@ q8_prepare_model:
         stp     x27, x28, [sp, #80]
         mov     x19, x0
         .if     Q8_RTSEL
-        adrp    x9, q8_rp_fn                    // copies only for il16sdot / il8mmla
-        ldr     x9, [x9, :lo12:q8_rp_fn]
+        adrp    x9, q8_numa_on                  // NUMA: copies under an interleave
+        ldr     x0, [x9, :lo12:q8_numa_on]      // policy, for every kernel
+        cbz     x0, 4f
+        bl      q8_mempolicy
+        b       5f
+4:
+        adrp    x9, q8_rp_fn                    // otherwise copies only for
+        ldr     x9, [x9, :lo12:q8_rp_fn]        // il16sdot / il8mmla
         cbz     x9, 3f
+5:
         .endif
         mov     x20, #0                         // layer
         ldr     w9, [x19, #CTX_SCALE_SHIFT]
@@ -487,6 +567,13 @@ q8_prepare_model:
         ldr     x23, [x19, #CTX_EMB_PTR]
         ldr     x26, [x19, #CTX_VOCAB_SIZE]
         QREG    x23, x26, x21
+        .if     Q8_RTSEL
+        mov     x0, #0                          // back to the default policy
+        adrp    x9, q8_numa_on
+        ldr     x9, [x9, :lo12:q8_numa_on]
+        cbz     x9, 3f
+        bl      q8_mempolicy
+        .endif
 3:
         ldp     x27, x28, [sp, #80]
         ldp     x25, x26, [sp, #64]

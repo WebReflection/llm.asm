@@ -15,6 +15,12 @@
 // --kernel. q8_prepare_model (q8il.inc) then makes the interleaved copies, only
 // for kernels 3 and 4. After that the state below is read-only; worker threads
 // are created later, which orders these writes before their first read.
+//
+// NUMA (q8_numa_init, before model_init): with more than one NUMA node online
+// (or --numa-interleave=1) q8_prepare_model copies every matmul weight matrix
+// into anonymous memory allocated under set_mempolicy(MPOL_INTERLEAVE, online
+// nodes) and registers the copies in q8_tab, so the plain kernels read the
+// copies; the interleaved kernels' copies are made under the same policy.
 // ============================================================================
 
         .equ    Q8K_R1LEGACY, 0
@@ -26,6 +32,10 @@
         .equ    Q8K_DEFAULT, Q8K_R2PF512        // unknown CPU, MIDR unreadable, Apple
         .equ    Q8_HWCAP2_I8MM_BIT, 13          // arch/arm64/include/uapi/asm/hwcap.h
         .equ    Q8_SEL_ANY, 0xFFFF
+        .equ    Q8_SYS_SET_MEMPOLICY, 237       // include/uapi/asm-generic/unistd.h
+        .equ    Q8_MPOL_DEFAULT, 0              // include/uapi/linux/mempolicy.h
+        .equ    Q8_MPOL_INTERLEAVE, 3
+        .equ    Q8_MAXNODE, 65                  // the kernel reads maxnode - 1 = 64 bits
 
         .global matmul_q8_0_range
         .global q8_kernel_lookup
@@ -34,6 +44,7 @@
         .global q8_kernel_set
         .global q8_kernel_test
         .global q8_rt_init
+        .global q8_numa_init
 
 // ----------------------------------------------------------------------------
 // Selection table: THE place where the kernel choice per CPU lives.
@@ -79,6 +90,8 @@ q8_kn3: .asciz  "il16sdot"
 q8_kn4: .asciz  "il8mmla"
 q8_midr_path:
         .asciz  "/sys/devices/system/cpu/cpu0/regs/identification/midr_el1"
+q8_node_path:
+        .asciz  "/sys/devices/system/node/online"
 
         .data
         .balign 8
@@ -88,34 +101,47 @@ q8_rp_fn:       .quad   0                       // repack for q8_register (0: no
 q8_sel_id:      .quad   Q8K_DEFAULT
 q8_hwcap2:      .quad   0
 q8_test_mode:   .quad   0                       // kernel-test drivers: repack misses on the fly
+q8_numa_on:     .quad   0                       // copy weights under an interleave policy
+q8_numa_mask:   .quad   0                       // online nodes 0..63
         .text
 
 // ----------------------------------------------------------------------------
 // matmul_q8_0_range (x0 W, x1 x, x2 out, x3 K, x4 r0, x5 r1): W in the copy
-// table -> q8_hit_fn on the copy, otherwise q8_miss_fn on W. Clobbers x6, x7,
-// x16, x17 before the kernel runs (all caller-saved).
+// table -> q8_hit_fn on the copy, otherwise q8_miss_fn on W. The table is
+// sorted by W (q8_register), so this is a binary search. Clobbers x1 (the
+// unused x argument), x6-x8, x16, x17 before the kernel runs.
 // ----------------------------------------------------------------------------
         .type matmul_q8_0_range, %function
 matmul_q8_0_range:
         subs    x6, x5, x4
         b.le    9f
         adrp    x16, q8_tab_n
-        ldr     x17, [x16, :lo12:q8_tab_n]
-        cbz     x17, 91f
+        ldr     x7, [x16, :lo12:q8_tab_n]       // hi
+        cbz     x7, 91f
         adrp    x16, q8_tab
         add     x16, x16, :lo12:q8_tab
+        mov     x6, #0                          // lo
 90:
-        ldp     x6, x7, [x16], #16
-        cmp     x6, x0
+        cmp     x6, x7
+        b.hs    91f
+        add     x17, x6, x7
+        lsr     x17, x17, #1                    // mid
+        add     x8, x16, x17, lsl #4
+        ldr     x1, [x8]
+        cmp     x1, x0
         b.eq    92f
-        subs    x17, x17, #1
-        b.ne    90b
+        b.hi    93f
+        add     x6, x17, #1
+        b       90b
+93:
+        mov     x7, x17
+        b       90b
 91:
         adrp    x16, q8_miss_fn
         ldr     x16, [x16, :lo12:q8_miss_fn]
         br      x16
 92:
-        mov     x0, x7
+        ldr     x0, [x8, #8]
         adrp    x16, q8_hit_fn
         ldr     x16, [x16, :lo12:q8_hit_fn]
         br      x16
@@ -367,3 +393,151 @@ q8_rt_init:
         ldp     x29, x30, [sp], #112
         ret
         .size q8_rt_init, . - q8_rt_init
+
+// ----------------------------------------------------------------------------
+// q8_parse_nodes(x0 str) -> x0 mask of nodes 0..63, x1 number of nodes, from
+// a sysfs node list ("0", "0-1", "0,2-3", newline-terminated). Stops at the
+// first malformed byte. Leaf; clobbers x9-x14.
+// ----------------------------------------------------------------------------
+        .type q8_parse_nodes, %function
+q8_parse_nodes:
+        mov     x9, x0
+        mov     x0, #0
+        mov     x1, #0
+1:
+        mov     x10, #0                         // a
+        mov     x13, #0                         // digits
+2:
+        ldrb    w11, [x9]
+        sub     w11, w11, #'0'
+        cmp     w11, #9
+        b.hi    3f
+        mov     x12, #10
+        madd    x10, x10, x12, x11
+        add     x9, x9, #1
+        add     x13, x13, #1
+        b       2b
+3:
+        cbz     x13, 9f
+        mov     x14, x10                        // b = a
+        ldrb    w11, [x9]
+        cmp     w11, #'-'
+        b.ne    5f
+        add     x9, x9, #1
+        mov     x14, #0
+        mov     x13, #0
+4:
+        ldrb    w11, [x9]
+        sub     w11, w11, #'0'
+        cmp     w11, #9
+        b.hi    41f
+        mov     x12, #10
+        madd    x14, x14, x12, x11
+        add     x9, x9, #1
+        add     x13, x13, #1
+        b       4b
+41:
+        cbz     x13, 9f
+5:
+        mov     x12, #4095                      // sanity bound on node ids
+        cmp     x14, x12
+        csel    x14, x12, x14, hi
+6:
+        cmp     x10, x14
+        b.hi    7f
+        add     x1, x1, #1
+        cmp     x10, #64
+        b.hs    61f
+        mov     x12, #1
+        lsl     x12, x12, x10
+        orr     x0, x0, x12
+61:
+        add     x10, x10, #1
+        b       6b
+7:
+        ldrb    w11, [x9]
+        cmp     w11, #','
+        b.ne    9f
+        add     x9, x9, #1
+        b       1b
+9:
+        ret
+        .size q8_parse_nodes, . - q8_parse_nodes
+
+// ----------------------------------------------------------------------------
+// int64 q8_numa_init(x0 mode, x1 node list override or 0): mode -1 = auto
+// (on when more than one node is online), 0 = off, 1 = on. The node list is
+// /sys/devices/system/node/online (unreadable: no node, so auto is off) unless
+// x1 gives one (test hook --numa-online). Returns 0. Must run before
+// model_init (q8_prepare_model makes the copies).
+// ----------------------------------------------------------------------------
+        .type q8_numa_init, %function
+q8_numa_init:
+        stp     x29, x30, [sp, #-112]!
+        mov     x29, sp
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]             // buffer at sp+48 .. sp+111
+        mov     x19, x0
+        mov     x0, x1
+        cbnz    x1, 2f
+        add     x9, sp, #48
+        strb    wzr, [x9]
+        adrp    x0, q8_node_path
+        add     x0, x0, :lo12:q8_node_path
+        bl      sys_openat_ro
+        mov     x21, x0
+        add     x0, sp, #48
+        tbnz    x21, #63, 2f                    // unreadable: empty list
+        mov     x0, x21
+        add     x1, sp, #48
+        mov     x2, #63
+        mov     x8, #SYS_read
+        svc     #0
+        mov     x22, x0
+        mov     x0, x21
+        bl      sys_close
+        add     x0, sp, #48
+        tbnz    x22, #63, 2f
+        strb    wzr, [x0, x22]
+2:
+        bl      q8_parse_nodes
+        adrp    x9, q8_numa_mask
+        str     x0, [x9, :lo12:q8_numa_mask]
+        cmp     x1, #1
+        cset    x10, hi                         // auto: more than one node
+        cmp     x19, #0
+        cset    x11, gt                         // forced on
+        csel    x10, x10, x11, lt
+        adrp    x9, q8_numa_on
+        str     x10, [x9, :lo12:q8_numa_on]
+        mov     x0, #0
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #112
+        ret
+        .size q8_numa_init, . - q8_numa_init
+
+// ----------------------------------------------------------------------------
+// q8_mempolicy(x0 on): on != 0 -> set_mempolicy(MPOL_INTERLEAVE, q8_numa_mask,
+// 65), else set_mempolicy(MPOL_DEFAULT, NULL, 0). The result is ignored: when
+// the call fails (ENOSYS / EPERM / EINVAL, e.g. under qemu-user or in a
+// restricted container) the copies are still made, with the default policy.
+// Leaf; clobbers x0-x2, x8, x9.
+// ----------------------------------------------------------------------------
+        .type q8_mempolicy, %function
+q8_mempolicy:
+        cbz     x0, 1f
+        mov     x0, #Q8_MPOL_INTERLEAVE
+        adrp    x1, q8_numa_mask
+        add     x1, x1, :lo12:q8_numa_mask
+        mov     x2, #Q8_MAXNODE
+        b       2f
+1:
+        mov     x0, #Q8_MPOL_DEFAULT
+        mov     x1, #0
+        mov     x2, #0
+2:
+        mov     x8, #Q8_SYS_SET_MEMPOLICY
+        svc     #0
+        ret
+        .size q8_mempolicy, . - q8_mempolicy
