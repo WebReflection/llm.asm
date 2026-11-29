@@ -202,7 +202,42 @@ KT_X86      := $(BUILD)/kt/x86
 # objcopy makes matmul's file-local shared state visible to the test drivers only
 KT_GLOBALS  := --globalize-symbol=q8_xq --globalize-symbol=q8_xs --globalize-symbol=g_fp16_scales
 
-A64_OBJS     := $(A64_BUILD)/syscalls.o $(A64_BUILD)/math.o $(A64_BUILD)/matmul.o
+# >>> a64-tune: exact / fast Q8 kernel modes (see aarch64/DESIGN.md "Exact and fast kernels")
+# A64_EXACT=1: kernel bit-exact with x86 for any input; A64_EXACT=0 (default): fast
+# kernel, Q8_VARIANT=n (default 15). The mode-dependent object (matmul.o) is built
+# per mode: $(A64_BUILD)/exact/, $(A64_BUILD)/fast/, $(A64_BUILD)/var/ (one per
+# variant). The golden tests (test-kernels-a64, test-e2e-a64) always use exact.
+A64_EXACT   ?= 0
+Q8_VARIANT  ?= 15
+Q8_VARIANTS := 1 2 15 16 19
+A64_MODE    := $(if $(filter 1,$(A64_EXACT)),exact,fast)
+A64_XDIR    := $(A64_BUILD)/exact
+A64_FDIR    := $(A64_BUILD)/fast
+A64_VDIR    := $(A64_BUILD)/var
+A64_MM_DEPS := $(A64_DIR)/matmul.s $(A64_DIR)/constants.inc
+A64_EXACT_TARGET := $(A64_XDIR)/asm-llm
+A64_FAST_TARGET  := $(A64_FDIR)/asm-llm
+
+$(A64_XDIR) $(A64_FDIR) $(A64_VDIR):
+	mkdir -p $@
+
+$(A64_XDIR)/matmul.o: $(A64_MM_DEPS) | $(A64_XDIR)
+	$(A64_AS) $(A64_ASFLAGS) --defsym A64_EXACT=1 $< -o $@
+
+$(A64_FDIR)/.variant_$(Q8_VARIANT): | $(A64_FDIR)
+	rm -f $(A64_FDIR)/.variant_* && touch $@
+
+$(A64_FDIR)/matmul.o: $(A64_MM_DEPS) $(A64_FDIR)/.variant_$(Q8_VARIANT) | $(A64_FDIR)
+	$(A64_AS) $(A64_ASFLAGS) --defsym A64_EXACT=0 --defsym Q8_VARIANT=$(Q8_VARIANT) $< -o $@
+
+$(A64_VDIR)/matmul-v%.o: $(A64_MM_DEPS) | $(A64_VDIR)
+	$(A64_AS) $(A64_ASFLAGS) --defsym A64_EXACT=0 --defsym Q8_VARIANT=$* $< -o $@
+
+$(A64_VDIR)/matmul_t-v%.o: $(A64_VDIR)/matmul-v%.o
+	$(A64_OBJCOPY) $(KT_GLOBALS) $< $@
+# <<< a64-tune
+
+A64_OBJS     := $(A64_BUILD)/syscalls.o $(A64_BUILD)/math.o $(A64_XDIR)/matmul.o
 A64_KT       := $(A64_BUILD)/kt_a64
 A64_TESTMATH := $(A64_BUILD)/test_math
 
@@ -217,12 +252,12 @@ $(A64_BUILD)/%.o: $(A64_DIR)/%.s $(A64_DIR)/constants.inc | $(A64_BUILD)
 $(A64_BUILD)/kt_a64.o: $(A64_DIR)/tests/kt_a64.s $(A64_DIR)/constants.inc | $(A64_BUILD)
 	$(A64_AS) $(A64_ASFLAGS) $< -o $@
 
-$(A64_BUILD)/matmul_t.o: $(A64_BUILD)/matmul.o
+$(A64_XDIR)/matmul_t.o: $(A64_XDIR)/matmul.o
 	$(A64_OBJCOPY) $(KT_GLOBALS) $< $@
 
 a64-objs: $(A64_OBJS)
 
-$(A64_KT): $(A64_BUILD)/kt_a64.o $(A64_BUILD)/syscalls.o $(A64_BUILD)/math.o $(A64_BUILD)/matmul_t.o
+$(A64_KT): $(A64_BUILD)/kt_a64.o $(A64_BUILD)/syscalls.o $(A64_BUILD)/math.o $(A64_XDIR)/matmul_t.o
 	$(A64_LD) $(A64_LDFLAGS) $^ -o $@
 
 $(A64_TESTMATH): $(A64_BUILD)/test_math.o $(A64_OBJS)
@@ -295,7 +330,7 @@ test-math-a64: $(A64_TESTMATH)
 
 # --- AArch64 port, phase 3: full single-threaded inference binary ---
 A64_TARGET     := $(A64_BUILD)/asm-llm
-A64_P1_OBJS    := $(A64_BUILD)/syscalls.o $(A64_BUILD)/math.o $(A64_BUILD)/matmul.o \
+A64_P1_OBJS    := $(A64_BUILD)/syscalls.o $(A64_BUILD)/math.o $(A64_BUILD)/$(A64_MODE)/matmul.o \
                   $(A64_BUILD)/threads.o $(A64_BUILD)/tokenizer.o $(A64_BUILD)/transformer.o \
                   $(A64_BUILD)/main.o
 A64_P1_LDFLAGS := -static $(LDFLAGS)
@@ -347,8 +382,8 @@ ifeq ($(HOST_ARCH),x86_64)
 GOLDEN_E2E_DEP := $(GOLDEN_E2E)/MANIFEST.json
 endif
 
-test-e2e-a64: $(A64_TARGET) $(GOLDEN_E2E_DEP)
-	$(PYTHON) $(E2E_PY) compare --bin $(A64_TARGET) --run "$(A64_RUN)" --golden $(GOLDEN_E2E) \
+test-e2e-a64: $(A64_EXACT_TARGET) $(GOLDEN_E2E_DEP)
+	$(PYTHON) $(E2E_PY) compare --bin $(A64_EXACT_TARGET) --run "$(A64_RUN)" --golden $(GOLDEN_E2E) \
 		--filter "$(E2E)" --timeout $(E2E_TIMEOUT) $(if $(E2E_JOBS),-j $(E2E_JOBS))
 
 test-e2e-a64-list:
@@ -391,7 +426,7 @@ $(A64_TINY)/spin.stamp: FORCE | $(A64_TINY)
 $(A64_TINY)/threads.o: $(A64_DIR)/threads.s $(A64_DIR)/constants.inc $(A64_TINY)/spin.stamp | $(A64_TINY)
 	$(A64_AS) $(A64_ASFLAGS) --defsym A64_SPIN_LIMIT=$(A64_TINY_SPIN) $< -o $@
 
-A64_P1_TINY_OBJS := $(filter-out $(A64_BUILD)/threads.o,$(A64_P1_OBJS)) $(A64_TINY)/threads.o
+A64_P1_TINY_OBJS := $(filter-out $(A64_BUILD)/threads.o %/matmul.o,$(A64_P1_OBJS)) $(A64_XDIR)/matmul.o $(A64_TINY)/threads.o
 
 $(A64_TINY)/asm-llm: $(A64_P1_TINY_OBJS)
 	$(A64_LD) $(A64_P1_LDFLAGS) $(A64_P1_TINY_OBJS) -o $@
@@ -422,7 +457,7 @@ TP_REINIT      ?= 0
 TP_SEED        ?= 1
 TP_SPIN        ?= normal
 TP_ARGS        ?=
-TP_STRESS_OBJS := $(A64_BUILD)/syscalls.o $(A64_BUILD)/math.o $(A64_BUILD)/matmul.o \
+TP_STRESS_OBJS := $(A64_BUILD)/syscalls.o $(A64_BUILD)/math.o $(A64_XDIR)/matmul.o \
                   $(A64_BUILD)/transformer.o
 TP_STRESS_BIN  := $(if $(filter tiny,$(TP_SPIN)),$(A64_TINY),$(A64_BUILD))/tp_stress
 
@@ -468,12 +503,99 @@ SOAK_FILTER  ?=
 SOAK_SEED    ?= 1
 SOAK_JOBS    ?= 1
 SOAK_SPIN    ?= normal
-SOAK_BIN     := $(if $(filter tiny,$(SOAK_SPIN)),$(A64_TINY),$(A64_BUILD))/asm-llm
+SOAK_BIN     := $(if $(filter tiny,$(SOAK_SPIN)),$(A64_TINY)/asm-llm,$(A64_EXACT_TARGET))
 
 soak-a64: $(SOAK_BIN) $(GOLDEN_E2E_DEP)
 	$(PYTHON) $(E2E_PY) soak --bin $(SOAK_BIN) --run "$(A64_RUN)" --golden $(GOLDEN_E2E) \
 		--seconds $(SOAK_SECONDS) --threads "$(SOAK_THREADS)" --filter "$(SOAK_FILTER)" \
 		--seed $(SOAK_SEED) -j $(SOAK_JOBS) --timeout $(E2E_TIMEOUT)
+# >>> a64-tune: exact / fast builds, kernel variants, q8_bench, fast-mode tests
+# build/a64/asm-llm is the A64_EXACT-selected binary (relinked when the mode
+# changes); build/a64/exact/asm-llm and build/a64/fast/asm-llm always exist side
+# by side; build/a64/var/{asm-llm,q8_bench,kt_a64}-vN for every Q8_VARIANTS entry.
+A64_COMMON_OBJS  := $(filter-out %/matmul.o,$(A64_P1_OBJS))
+# same link order as A64_P1_OBJS, so build/a64/asm-llm equals the per-mode binary
+A64_P1_TMPL      := $(foreach o,$(A64_P1_OBJS),$(if $(filter %/matmul.o,$(o)),@MM@,$(o)))
+A64_VAR_LLM      := $(foreach v,$(Q8_VARIANTS),$(A64_VDIR)/asm-llm-v$(v))
+A64_VAR_BENCH    := $(foreach v,$(Q8_VARIANTS),$(A64_VDIR)/q8_bench-v$(v)) $(A64_VDIR)/q8_bench-exact
+A64_VAR_KT       := $(foreach v,$(Q8_VARIANTS),$(A64_VDIR)/kt_a64-v$(v))
+FAST_PY          := $(A64_DIR)/tests/fast_kernels.py
+FAST_E2E_PY      := $(A64_DIR)/tests/fast_e2e.py
+BUGS_PY          := $(A64_DIR)/tests/plant_bugs.py
+FAST_VARIANTS    ?= $(Q8_VARIANTS)
+
+.PHONY: inference-a64-exact inference-a64-fast a64-variants q8-bench-a64 check-a64-clang-fast \
+        test-fast-a64 test-fast-kernels-a64 test-fast-e2e-a64 test-fast-bugs-a64 test-a64-modes
+
+$(A64_BUILD)/.mode_$(A64_MODE): | $(A64_BUILD)
+	rm -f $(A64_BUILD)/.mode_* && touch $@
+
+$(A64_TARGET): $(A64_BUILD)/.mode_$(A64_MODE)
+
+inference-a64-exact: $(A64_EXACT_TARGET)
+inference-a64-fast: $(A64_FAST_TARGET)
+
+$(A64_EXACT_TARGET): $(subst @MM@,$(A64_XDIR)/matmul.o,$(A64_P1_TMPL))
+	$(A64_LD) $(A64_P1_LDFLAGS) $^ -o $@
+
+$(A64_FAST_TARGET): $(subst @MM@,$(A64_FDIR)/matmul.o,$(A64_P1_TMPL))
+	$(A64_LD) $(A64_P1_LDFLAGS) $^ -o $@
+
+$(A64_VDIR)/asm-llm-v%: $(subst @MM@,$(A64_VDIR)/matmul-v%.o,$(A64_P1_TMPL))
+	$(A64_LD) $(A64_P1_LDFLAGS) $^ -o $@
+
+$(A64_BUILD)/q8_bench.o: $(A64_DIR)/tests/q8_bench.s $(A64_DIR)/constants.inc | $(A64_BUILD)
+	$(A64_AS) $(A64_ASFLAGS) $< -o $@
+
+$(A64_VDIR)/q8_bench-v%: $(A64_BUILD)/q8_bench.o $(A64_BUILD)/syscalls.o $(A64_VDIR)/matmul-v%.o
+	$(A64_LD) $(A64_LDFLAGS) $^ -o $@
+
+$(A64_VDIR)/q8_bench-exact: $(A64_BUILD)/q8_bench.o $(A64_BUILD)/syscalls.o $(A64_XDIR)/matmul.o | $(A64_VDIR)
+	$(A64_LD) $(A64_LDFLAGS) $^ -o $@
+
+$(A64_VDIR)/kt_a64-v%: $(A64_BUILD)/kt_a64.o $(A64_BUILD)/syscalls.o $(A64_BUILD)/math.o $(A64_VDIR)/matmul_t-v%.o
+	$(A64_LD) $(A64_LDFLAGS) $^ -o $@
+
+.PRECIOUS: $(A64_VDIR)/matmul-v%.o $(A64_VDIR)/matmul_t-v%.o
+
+a64-variants: $(A64_VAR_LLM) $(A64_VAR_BENCH) $(A64_VAR_KT)
+q8-bench-a64: $(A64_VAR_BENCH)
+
+# matmul.s in every mode / variant must also assemble with clang
+check-a64-clang: check-a64-clang-fast
+check-a64-clang-fast: | $(A64_BUILD)
+	mkdir -p $(A64_BUILD)/clang
+	@set -e; for v in $(Q8_VARIANTS); do \
+		echo "clang -c $(A64_DIR)/matmul.s (A64_EXACT=0 Q8_VARIANT=$$v)"; \
+		$(A64_CLANG) --target=aarch64-linux-gnu -march=armv8.2-a+dotprod -I$(A64_DIR) \
+			-Wa,-defsym,A64_EXACT=0 -Wa,-defsym,Q8_VARIANT=$$v -c $(A64_DIR)/matmul.s \
+			-o $(A64_BUILD)/clang/matmul-v$$v.o; \
+	done
+	@echo "check-a64-clang-fast: all fast variants assemble with clang"
+
+# Fast mode: kernel tests (golden inputs vs exact within the derived bound,
+# V1 byte-identical, row independence, family equivalence) and end to end.
+test-fast-kernels-a64: $(A64_KT) $(foreach v,$(FAST_VARIANTS),$(A64_VDIR)/kt_a64-v$(v)) $(GOLDEN_DEP)
+	$(PYTHON) $(FAST_PY) --exact-kt $(A64_KT) --var-dir $(A64_VDIR) --variants "$(FAST_VARIANTS)" \
+		--a64-run "$(A64_RUN)" --golden $(GOLDEN)
+
+test-fast-e2e-a64: $(A64_EXACT_TARGET) $(A64_FAST_TARGET) $(GOLDEN_E2E_DEP)
+	$(PYTHON) $(FAST_E2E_PY) --fast $(A64_FAST_TARGET) --exact $(A64_EXACT_TARGET) --run "$(A64_RUN)" \
+		--golden $(GOLDEN_E2E) --filter "$(E2E)" --timeout $(E2E_TIMEOUT) $(if $(E2E_JOBS),-j $(E2E_JOBS))
+
+test-fast-a64: test-fast-kernels-a64 test-fast-e2e-a64
+
+# Planted bugs: each mutant of matmul.s must make the fast tests fail.
+test-fast-bugs-a64: $(A64_KT) $(A64_EXACT_TARGET) $(A64_BUILD)/kt_a64.o $(A64_COMMON_OBJS) $(GOLDEN_DEP) $(GOLDEN_E2E_DEP)
+	$(PYTHON) $(BUGS_PY) --src $(A64_DIR)/matmul.s --out $(A64_BUILD)/bugs --as "$(A64_AS) $(A64_ASFLAGS)" \
+		--ld "$(A64_LD)" --objcopy "$(A64_OBJCOPY) $(KT_GLOBALS)" --kt-objs "$(A64_BUILD)/kt_a64.o $(A64_BUILD)/syscalls.o $(A64_BUILD)/math.o" \
+		--llm-objs "$(A64_COMMON_OBJS)" --llm-ldflags "$(A64_P1_LDFLAGS)" --exact-kt $(A64_KT) \
+		--exact $(A64_EXACT_TARGET) --a64-run "$(A64_RUN)" --golden $(GOLDEN) --golden-e2e $(GOLDEN_E2E) \
+		--timeout $(E2E_TIMEOUT)
+
+# Everything: exact golden tests (unchanged) + fast-mode tests.
+test-a64-modes: test-kernels-a64 test-e2e-a64 test-fast-a64
+# <<< a64-tune
 
 clean:
 	rm -rf $(BUILD)

@@ -237,6 +237,18 @@ quantize_x_q8_0:
         ret
         .size quantize_x_q8_0, . - quantize_x_q8_0
 
+// ----------------------------------------------------------------------------
+// Kernel mode (assemble-time, see the Makefile and DESIGN.md "Exact and fast"):
+//   A64_EXACT=1  bit-exact with the x86 kernel for ANY weight byte (Q8BLK below)
+//   A64_EXACT=0  fast kernel, variant Q8_VARIANT (default 2), further below
+// Assembled without --defsym, this file gives the exact kernel.
+// ----------------------------------------------------------------------------
+        .ifndef A64_EXACT
+        .set    A64_EXACT, 1
+        .endif
+
+        .if     A64_EXACT
+
 // One 32-byte block: acc_lo/acc_hi += float(int8dot) * v24.s[lane]
 // x13 = xq ptr, x12 = w ptr, off = byte offset. Temps v0-v7.
 .macro  Q8BLK off, acc_lo, acc_hi, lane
@@ -424,6 +436,650 @@ matmul_q8_0_range:
 9:
         ret
         .size matmul_q8_0_range, . - matmul_q8_0_range
+
+        .else   // !A64_EXACT
+
+// ============================================================================
+// Fast Q8_0 kernel (A64_EXACT=0).
+//
+// Contract: weight bytes in [-127, 127] (what the exporter writes). Under that
+// contract every variant computes the same exact real number per row, the sum
+// over blocks b and lanes of float(int dot) * fl(ws[b] * xs[b]); variants only
+// differ in how the int lanes are grouped before conversion and in the order of
+// the float additions (see DESIGN.md "Exact and fast kernels" for the bound).
+//
+// Determinism rule (all variants): the float result of a row depends only on
+// that row's bytes and on q8_xq / q8_xs. Rows are never mixed: multi-row passes
+// keep independent accumulators per row and run the same per-row instruction
+// sequence (same int grouping, same fmla/fadd order, same tail and reduction)
+// as the single-row path, which handles leftover rows. Hence the output is
+// byte-identical for any partition of [r0, r1).
+//
+// Arithmetic families (Q8_ARITH):
+//   1  x86 order: two int32x4 per 32 B block (sdot without the -128 fix-up),
+//      two scvtf, two fmla into lo/hi accumulators. Byte-identical with the
+//      exact kernel for in-contract weights.
+//   2  one int32x4 per block (both sdots accumulate into it), one scvtf, one
+//      fmla by element into acc[b % 4]; tail blocks into acc0; result
+//      ((acc0+acc1)+(acc2+acc3)) then faddp, faddp.
+//   5  per 128 B group the four block int vectors are reduced with an addp
+//      tree to one int32x4 of block totals (lane k = block k), one scvtf, one
+//      lane-wise fmla with the four block scales into F. Tail blocks: addv,
+//      scvtf, scalar fmadd into t. Result faddp(faddp(F)) + t.
+//
+// Variants (Q8_VARIANT):
+//   1  A1, one row per pass       (plain sdot, x86 order)
+//   2  A2, one row per pass       (prefetch as the exact kernel: s_cur + b_q)
+//   15 A2, 2 rows per pass sharing each activation load, software prefetch of
+//      each row stream 512 B ahead of its weight pointer and of each row's
+//      scale area once per pass   (DEFAULT)
+//   16 A2, 4 rows per pass, prefetch 256 B ahead
+//   19 A5, 4 rows per pass, prefetch 256 B ahead
+// Leftover rows of a pass use the one-row path of the same family. Variants of
+// one family are byte-identical: {1}, {2, 15, 16}, {19}. Variant numbers are
+// those used in the native measurements; the others were measured and removed
+// (see DESIGN.md).
+// ============================================================================
+
+        .ifndef Q8_VARIANT
+        .set    Q8_VARIANT, 15
+        .endif
+        .set    Q8_ARITH, 2
+        .set    Q8_R, 1
+        .set    Q8_PFD, 0                       // multi-row: bytes ahead of each weight pointer
+        .if     Q8_VARIANT == 1
+        .set    Q8_ARITH, 1
+        .elseif Q8_VARIANT == 2
+        .elseif Q8_VARIANT == 15
+        .set    Q8_R, 2
+        .set    Q8_PFD, 512
+        .elseif Q8_VARIANT == 16
+        .set    Q8_R, 4
+        .set    Q8_PFD, 256
+        .elseif Q8_VARIANT == 19
+        .set    Q8_ARITH, 5
+        .set    Q8_R, 4
+        .set    Q8_PFD, 256
+        .else
+        .error  "unknown Q8_VARIANT"
+        .endif
+        .if     Q8_R > 1 && Q8_ARITH == 1
+        .error  "multi-row passes are only implemented for Q8_ARITH 2 and 5"
+        .endif
+// ---------------------------------------------------------------- helpers ---
+// Store s<n> to [x2], #4 with the x86 default-NaN mapping. Clobbers w16, w17.
+.macro  FSTORE n
+        fmov    w16, s\n
+        movz    w17, #0x7FC0, lsl #16
+        cmp     w16, w17
+        movz    w17, #0xFFC0, lsl #16
+        csel    w16, w17, w16, eq
+        str     w16, [x2], #4
+.endm
+
+// A2 row reduction: s<a0> = faddp(faddp((a0+a1)+(a2+a3)))
+.macro  RED2 a0, a1, a2, a3
+        fadd    v\a0\().4s, v\a0\().4s, v\a1\().4s
+        fadd    v\a2\().4s, v\a2\().4s, v\a3\().4s
+        fadd    v\a0\().4s, v\a0\().4s, v\a2\().4s
+        faddp   v\a0\().4s, v\a0\().4s, v\a0\().4s
+        faddp   s\a0, v\a0\().2s
+.endm
+
+// A5 row reduction: s<f> = faddp(faddp(F)) + s<t>
+.macro  RED5 f, t
+        faddp   v\f\().4s, v\f\().4s, v\f\().4s
+        faddp   s\f, v\f\().2s
+        fadd    s\f, s\f, s\t
+.endm
+
+// Load x (q<x0>,q<x1>) and w (q<w0>,q<w1>) for one block at byte offset off.
+.macro  LDXW off, x0, x1, w0, w1
+        ldp     q\x0, q\x1, [x13, #\off]
+        ldp     q\w0, q\w1, [x12, #\off]
+.endm
+
+// A1 block (x86 order, plain sdot): acc_lo/acc_hi += float(dot) * v<s>.s[lane]
+.macro  B1 off, lo, hi, s, lane
+        LDXW    \off, 0, 1, 2, 3
+        movi    v6.4s, #0
+        movi    v7.4s, #0
+        sdot    v6.4s, v0.16b, v2.16b
+        sdot    v7.4s, v1.16b, v3.16b
+        scvtf   v6.4s, v6.4s
+        scvtf   v7.4s, v7.4s
+        fmla    v\lo\().4s, v6.4s, v\s\().s[\lane]
+        fmla    v\hi\().4s, v7.4s, v\s\().s[\lane]
+.endm
+
+// A2 block: acc += float(dot_lo + dot_hi) * v<s>.s[lane]. Temps x0,x1,w0,w1,i.
+.macro  B2 off, acc, s, lane, x0, x1, w0, w1, i
+        LDXW    \off, \x0, \x1, \w0, \w1
+        movi    v\i\().4s, #0
+        sdot    v\i\().4s, v\x0\().16b, v\w0\().16b
+        sdot    v\i\().4s, v\x1\().16b, v\w1\().16b
+        scvtf   v\i\().4s, v\i\().4s
+        fmla    v\acc\().4s, v\i\().4s, v\s\().s[\lane]
+.endm
+
+// A2: four blocks at byte offset base..base+96 with scales v<s>.s[0..3]
+.macro  G2 base, s
+        B2      (\base + 0),  16, \s, 0, 0, 1, 2, 3, 4
+        B2      (\base + 32), 17, \s, 1, 5, 6, 7, 26, 27
+        B2      (\base + 64), 18, \s, 2, 0, 1, 2, 3, 4
+        B2      (\base + 96), 19, \s, 3, 5, 6, 7, 26, 27
+.endm
+
+// A5: int vector of one block into v<i> (x13 / x12 + off)
+.macro  B5I off, x0, x1, w0, w1, i
+        ldp     q\x0, q\x1, [x13, #\off]
+        ldp     q\w0, q\w1, [x12, #\off]
+        movi    v\i\().4s, #0
+        sdot    v\i\().4s, v\x0\().16b, v\w0\().16b
+        sdot    v\i\().4s, v\x1\().16b, v\w1\().16b
+.endm
+
+// A5 group tail: lanes of block totals -> F (v<f>) += float(T) * v<s> (lanewise)
+// from the four block int vectors i0..i3; t0, t1 temps.
+.macro  ADDP4 f, s, i0, i1, i2, i3, t0, t1
+        addp    v\t0\().4s, v\i0\().4s, v\i1\().4s
+        addp    v\t1\().4s, v\i2\().4s, v\i3\().4s
+        addp    v\t0\().4s, v\t0\().4s, v\t1\().4s
+        scvtf   v\t0\().4s, v\t0\().4s
+        fmla    v\f\().4s, v\t0\().4s, v\s\().4s
+.endm
+
+// Load one block scale fl(ws * xs) into s<d> from [ws_reg], [xs_reg] with
+// post-increment (t = temp). Same operand order as the vector path (ws * xs).
+.macro  SCALE1 fp16, d, t, wsr, xsr
+        .if     \fp16
+        ldr     h\d, [\wsr], #2
+        fcvt    s\d, h\d
+        .else
+        ldr     s\d, [\wsr], #4
+        .endif
+        ldr     s\t, [\xsr], #4
+        fmul    s\d, s\d, s\t
+.endm
+
+// Load four block scales fl(ws * xs) into v<d> from [ws_reg], [xs_reg] with
+// post-increment (t = temp).
+.macro  SCALE4 fp16, d, t, wsr, xsr
+        .if     \fp16
+        ldr     d\d, [\wsr], #8
+        fcvtl   v\d\().4s, v\d\().4h
+        .else
+        ldr     q\d, [\wsr], #16
+        .endif
+        ldr     q\t, [\xsr], #16
+        fmul    v\d\().4s, v\d\().4s, v\t\().4s
+.endm
+
+// Tail blocks of one row, A2 family: acc0 (v<a>) += float(dot) * scale.
+// wr = weight ptr (advanced), sr = scale ptr (advanced), x0 = xq ptr,
+// x25 = xs ptr, x26 = remaining bytes (multiple of 32, may be 0).
+.macro  TAIL2N fp16, a, wr, sr
+        cbz     x26, 51f
+50:
+        SCALE1  \fp16, 15, 14, \sr, x25
+        ldp     q0, q1, [x0], #32
+        ldp     q2, q3, [\wr], #32
+        movi    v4.4s, #0
+        sdot    v4.4s, v0.16b, v2.16b
+        sdot    v4.4s, v1.16b, v3.16b
+        scvtf   v4.4s, v4.4s
+        fmla    v\a\().4s, v4.4s, v15.s[0]
+        subs    x26, x26, #32
+        b.ne    50b
+51:
+.endm
+
+// Tail blocks of one row, A5 family: s<t> = fma(float(sum(dot)), scale, s<t>)
+// (s<t> must be zeroed by the caller). Registers as TAIL2N.
+.macro  TAIL5N fp16, t, wr, sr
+        cbz     x26, 51f
+50:
+        SCALE1  \fp16, 15, 14, \sr, x25
+        ldp     q0, q1, [x0], #32
+        ldp     q2, q3, [\wr], #32
+        movi    v4.4s, #0
+        sdot    v4.4s, v0.16b, v2.16b
+        sdot    v4.4s, v1.16b, v3.16b
+        addv    s4, v4.4s
+        scvtf   s4, s4
+        fmadd   s\t, s4, s15, s\t
+        subs    x26, x26, #32
+        b.ne    50b
+51:
+.endm
+
+// ------------------------------------------------------------- ROW1 --------
+// One row at x11 -> [x2], #4. x3 K, x7 q8_xq, x8 q8_xs, x9 K & ~127, x10 stride.
+// Clobbers x1, x4, x12-x17, v0-v7, v16-v31.
+.macro  ROW1 fp16
+        add     x15, x11, x3                    // s_cur
+        movi    v16.2d, #0
+        movi    v17.2d, #0
+        .if     Q8_ARITH == 1 || Q8_ARITH == 2
+        movi    v18.2d, #0
+        movi    v19.2d, #0
+        .endif
+        .if     Q8_ARITH == 1
+        movi    v20.2d, #0
+        movi    v21.2d, #0
+        movi    v22.2d, #0
+        movi    v23.2d, #0
+        .endif
+
+        mov     x14, #0                         // b_q
+        mov     x4, #0                          // b_s (scale byte offset)
+        cbz     x9, 23f
+21:
+        add     x12, x15, x14                   // as exact: s_cur + b_q
+        prfm    pldl1keep, [x12]
+        prfm    pldl1keep, [x12, #64]
+        .if     \fp16
+        ldr     d24, [x15, x4]
+        fcvtl   v24.4s, v24.4h
+        add     x12, x8, x4, lsl #1
+        ldr     q25, [x12]
+        .else
+        ldr     q24, [x15, x4]
+        ldr     q25, [x8, x4]
+        .endif
+        fmul    v24.4s, v24.4s, v25.4s
+        add     x12, x11, x14
+        add     x13, x7, x14
+        .if     Q8_ARITH == 1
+        B1      0,  16, 17, 24, 0
+        B1      32, 18, 19, 24, 1
+        B1      64, 20, 21, 24, 2
+        B1      96, 22, 23, 24, 3
+        .elseif Q8_ARITH == 2
+        G2      0, 24
+        .else
+        B5I     0,  0, 1, 2, 3, 18
+        B5I     32, 4, 5, 6, 7, 19
+        B5I     64, 0, 1, 2, 3, 20
+        B5I     96, 4, 5, 6, 7, 21
+        ADDP4   16, 24, 18, 19, 20, 21, 22, 23
+        .endif
+        add     x14, x14, #128
+        .if     \fp16
+        add     x4, x4, #8
+        .else
+        add     x4, x4, #16
+        .endif
+        cmp     x14, x9
+        b.lo    21b
+23:
+        cmp     x14, x3
+        b.hs    25f
+        .if     \fp16
+        ldr     h24, [x15, x4]
+        fcvt    s24, h24
+        add     x12, x8, x4, lsl #1
+        ldr     s25, [x12]
+        .else
+        ldr     s24, [x15, x4]
+        ldr     s25, [x8, x4]
+        .endif
+        fmul    s24, s24, s25
+        add     x12, x11, x14
+        add     x13, x7, x14
+        .if     Q8_ARITH == 1
+        B1      0, 16, 17, 24, 0
+        .elseif Q8_ARITH == 2
+        B2      0, 16, 24, 0, 0, 1, 2, 3, 4
+        .else
+        B5I     0, 0, 1, 2, 3, 4
+        addv    s4, v4.4s
+        scvtf   s4, s4
+        fmadd   s17, s4, s24, s17
+        .endif
+        add     x14, x14, #32
+        .if     \fp16
+        add     x4, x4, #2
+        .else
+        add     x4, x4, #4
+        .endif
+        b       23b
+25:
+
+        .if     Q8_ARITH == 1
+        fadd    v16.4s, v16.4s, v18.4s
+        fadd    v17.4s, v17.4s, v19.4s
+        fadd    v20.4s, v20.4s, v22.4s
+        fadd    v21.4s, v21.4s, v23.4s
+        fadd    v16.4s, v16.4s, v20.4s
+        fadd    v17.4s, v17.4s, v21.4s
+        faddp   v16.4s, v16.4s, v16.4s
+        faddp   v17.4s, v17.4s, v17.4s
+        faddp   s16, v16.2s
+        faddp   s17, v17.2s
+        fadd    s16, s16, s17
+        .elseif Q8_ARITH == 2
+        RED2    16, 17, 18, 19
+        .else
+        RED5    16, 17
+        .endif
+        FSTORE  16
+.endm
+
+// ------------------------------------------------------------- ROWN --------
+// Q8_R rows at x11 (stride x10) -> [x2], #4 each, in row order.
+// Row r: weight ptr W_r = x12+r (x12..x15), scale ptr S_r = x19+r (x19..x22).
+// x4 xq ptr, x5 xs ptr, x1 bytes left, x23 = Q8_R * stride. Prefetch: W_r +
+// Q8_PFD and +64 per 128 B, each row's scale area at pass start. Tail temps
+// x0, x25, x26.
+// Uses v0-v31 (callee-saved d8-d15 are saved by the caller).
+
+// A2, one block k for all rows: acc[r][k] += float(dot) * S_r.s[k]
+.macro  N2BLK off, lane, a0, a1, a2, a3
+        ldp     q0, q1, [x4, #\off]
+        ldp     q2, q3, [x12, #\off]
+        movi    v4.4s, #0
+        sdot    v4.4s, v0.16b, v2.16b
+        sdot    v4.4s, v1.16b, v3.16b
+        scvtf   v4.4s, v4.4s
+        fmla    v\a0\().4s, v4.4s, v8.s[\lane]
+        ldp     q5, q6, [x13, #\off]
+        movi    v7.4s, #0
+        sdot    v7.4s, v0.16b, v5.16b
+        sdot    v7.4s, v1.16b, v6.16b
+        scvtf   v7.4s, v7.4s
+        fmla    v\a1\().4s, v7.4s, v9.s[\lane]
+        .if     Q8_R == 4
+        ldp     q2, q3, [x14, #\off]
+        movi    v12.4s, #0
+        sdot    v12.4s, v0.16b, v2.16b
+        sdot    v12.4s, v1.16b, v3.16b
+        scvtf   v12.4s, v12.4s
+        fmla    v\a2\().4s, v12.4s, v10.s[\lane]
+        ldp     q5, q6, [x15, #\off]
+        movi    v13.4s, #0
+        sdot    v13.4s, v0.16b, v5.16b
+        sdot    v13.4s, v1.16b, v6.16b
+        scvtf   v13.4s, v13.4s
+        fmla    v\a3\().4s, v13.4s, v11.s[\lane]
+        .endif
+.endm
+
+// A5, all four blocks of one row (x for the group already in v0-v7):
+// F (v<f>) += float(block totals) * S (lanewise); ws ptr sr; W ptr wr.
+.macro  N5ROW fp16, f, wr, sr
+        SCALE4  \fp16, 26, 24, \sr, x25         // x25 = copy of the xs ptr
+        sub     x25, x25, #16
+        ldp     q16, q17, [\wr]
+        movi    v18.4s, #0
+        sdot    v18.4s, v0.16b, v16.16b
+        sdot    v18.4s, v1.16b, v17.16b
+        ldp     q12, q13, [\wr, #32]
+        movi    v19.4s, #0
+        sdot    v19.4s, v2.16b, v12.16b
+        sdot    v19.4s, v3.16b, v13.16b
+        ldp     q14, q15, [\wr, #64]
+        movi    v20.4s, #0
+        sdot    v20.4s, v4.16b, v14.16b
+        sdot    v20.4s, v5.16b, v15.16b
+        ldp     q10, q11, [\wr, #96]
+        movi    v21.4s, #0
+        sdot    v21.4s, v6.16b, v10.16b
+        sdot    v21.4s, v7.16b, v11.16b
+        add     \wr, \wr, #128
+        ADDP4   \f, 26, 18, 19, 20, 21, 22, 23
+.endm
+
+// Once per pass: prefetch the scale area of the row whose scale
+// pointer is \sr (K/16 or K/8 bytes, 64 B lines). Temps x0, x26.
+.macro  PFSCALE fp16, sr
+        mov     x0, \sr
+        .if     \fp16
+        lsr     x26, x3, #4
+        .else
+        lsr     x26, x3, #3
+        .endif
+60:
+        prfm    pldl1keep, [x0]
+        add     x0, x0, #64
+        subs    x26, x26, #64
+        b.gt    60b
+.endm
+
+.macro  ROWN fp16
+        mov     x12, x11
+        add     x13, x12, x10
+        add     x19, x12, x3
+        add     x20, x13, x3
+        .if     Q8_R == 4
+        add     x14, x13, x10
+        add     x15, x14, x10
+        add     x21, x14, x3
+        add     x22, x15, x3
+        .endif
+        mov     x4, x7
+        mov     x5, x8
+        mov     x1, x9
+        .if     Q8_ARITH == 2
+        movi    v16.2d, #0
+        movi    v17.2d, #0
+        movi    v18.2d, #0
+        movi    v19.2d, #0
+        movi    v20.2d, #0
+        movi    v21.2d, #0
+        movi    v22.2d, #0
+        movi    v23.2d, #0
+        .if     Q8_R == 4
+        movi    v24.2d, #0
+        movi    v25.2d, #0
+        movi    v26.2d, #0
+        movi    v27.2d, #0
+        movi    v28.2d, #0
+        movi    v29.2d, #0
+        movi    v30.2d, #0
+        movi    v31.2d, #0
+        .endif
+        .else
+        movi    v28.2d, #0                      // F0..F3
+        movi    v29.2d, #0
+        .if     Q8_R == 4
+        movi    v30.2d, #0
+        movi    v31.2d, #0
+        .endif
+        .endif
+        PFSCALE \fp16, x19
+        PFSCALE \fp16, x20
+        .if     Q8_R == 4
+        PFSCALE \fp16, x21
+        PFSCALE \fp16, x22
+        .endif
+        cbz     x1, 33f
+31:
+        prfm    pldl1keep, [x12, #Q8_PFD]
+        prfm    pldl1keep, [x12, #(Q8_PFD + 64)]
+        prfm    pldl1keep, [x13, #Q8_PFD]
+        prfm    pldl1keep, [x13, #(Q8_PFD + 64)]
+        .if     Q8_R == 4
+        prfm    pldl1keep, [x14, #Q8_PFD]
+        prfm    pldl1keep, [x14, #(Q8_PFD + 64)]
+        prfm    pldl1keep, [x15, #Q8_PFD]
+        prfm    pldl1keep, [x15, #(Q8_PFD + 64)]
+        .endif
+        .if     Q8_ARITH == 2
+        mov     x25, x5
+        SCALE4  \fp16, 8, 14, x19, x25
+        mov     x25, x5
+        SCALE4  \fp16, 9, 14, x20, x25
+        .if     Q8_R == 4
+        mov     x25, x5
+        SCALE4  \fp16, 10, 14, x21, x25
+        mov     x25, x5
+        SCALE4  \fp16, 11, 14, x22, x25
+        N2BLK   0,  0, 16, 20, 24, 28
+        N2BLK   32, 1, 17, 21, 25, 29
+        N2BLK   64, 2, 18, 22, 26, 30
+        N2BLK   96, 3, 19, 23, 27, 31
+        add     x14, x14, #128
+        add     x15, x15, #128
+        .else
+        N2BLK   0,  0, 16, 20, 0, 0
+        N2BLK   32, 1, 17, 21, 0, 0
+        N2BLK   64, 2, 18, 22, 0, 0
+        N2BLK   96, 3, 19, 23, 0, 0
+        .endif
+        add     x12, x12, #128
+        add     x13, x13, #128
+        .else
+        ldp     q0, q1, [x4]
+        ldp     q2, q3, [x4, #32]
+        ldp     q4, q5, [x4, #64]
+        ldp     q6, q7, [x4, #96]
+        mov     x25, x5
+        N5ROW   \fp16, 28, x12, x19
+        N5ROW   \fp16, 29, x13, x20
+        .if     Q8_R == 4
+        N5ROW   \fp16, 30, x14, x21
+        N5ROW   \fp16, 31, x15, x22
+        .endif
+        .endif
+        add     x4, x4, #128
+        add     x5, x5, #16
+        subs    x1, x1, #128
+        b.ne    31b
+33:
+        // tails + reductions, one row at a time, in row order
+        .if     Q8_ARITH == 2
+        ROWEND2 \fp16, 16, 17, 18, 19, x12, x19
+        ROWEND2 \fp16, 20, 21, 22, 23, x13, x20
+        .if     Q8_R == 4
+        ROWEND2 \fp16, 24, 25, 26, 27, x14, x21
+        ROWEND2 \fp16, 28, 29, 30, 31, x15, x22
+        .endif
+        .else
+        ROWEND5 \fp16, 28, x12, x19
+        ROWEND5 \fp16, 29, x13, x20
+        .if     Q8_R == 4
+        ROWEND5 \fp16, 30, x14, x21
+        ROWEND5 \fp16, 31, x15, x22
+        .endif
+        .endif
+.endm
+
+.macro  ROWEND2 fp16, a0, a1, a2, a3, wr, sr
+        mov     x0, x4
+        mov     x25, x5
+        sub     x26, x3, x9
+        TAIL2N  \fp16, \a0, \wr, \sr
+        RED2    \a0, \a1, \a2, \a3
+        FSTORE  \a0
+.endm
+
+.macro  ROWEND5 fp16, f, wr, sr
+        mov     x0, x4
+        mov     x25, x5
+        sub     x26, x3, x9
+        movi    v9.2d, #0
+        TAIL5N  \fp16, 9, \wr, \sr
+        RED5    \f, 9
+        FSTORE  \f
+.endm
+
+// ----------------------------------------------------------------------------
+// void matmul_q8_0_range(const void *W, const float *x, float *out,
+//                        uint64 K, uint64 r0, uint64 r1)   -- fast variants
+// Same interface and contract as the exact kernel (weights in [-127, 127]).
+// ----------------------------------------------------------------------------
+        .type matmul_q8_0_range, %function
+matmul_q8_0_range:
+        subs    x6, x5, x4                      // rows_left
+        b.le    9f
+        .if     Q8_R > 1
+        stp     x19, x20, [sp, #-128]!
+        stp     x21, x22, [sp, #16]
+        stp     x23, x24, [sp, #32]
+        stp     x25, x26, [sp, #48]
+        stp     d8, d9, [sp, #64]
+        stp     d10, d11, [sp, #80]
+        stp     d12, d13, [sp, #96]
+        stp     d14, d15, [sp, #112]
+        .endif
+        add     x2, x2, x4, lsl #2              // out_ptr = out + r0*4
+        adrp    x7, q8_xq
+        add     x7, x7, :lo12:q8_xq
+        adrp    x8, q8_xs
+        add     x8, x8, :lo12:q8_xs
+        and     x9, x3, #~127                   // K_128
+        adrp    x10, g_fp16_scales
+        ldr     w10, [x10, :lo12:g_fp16_scales]
+        cbnz    w10, 5f
+
+        // ===================== v1 FP32 scales ==========================
+        add     x10, x3, x3, lsr #3             // row_stride
+        madd    x11, x4, x10, x0                // w_cur = W + r0*row_stride
+        .if     Q8_R > 1
+        .if     Q8_R == 2
+        lsl     x23, x10, #1
+        .else
+        lsl     x23, x10, #2
+        .endif
+1:
+        cmp     x6, #Q8_R
+        b.lt    2f
+        ROWN    0
+        add     x11, x11, x23
+        sub     x6, x6, #Q8_R
+        b       1b
+2:
+        cbz     x6, 8f
+        .endif
+3:
+        ROW1    0
+        add     x11, x11, x10
+        subs    x6, x6, #1
+        b.ne    3b
+        b       8f
+
+        // ===================== v2 FP16 scales ==========================
+5:
+        add     x10, x3, x3, lsr #4             // row_stride
+        madd    x11, x4, x10, x0
+        .if     Q8_R > 1
+        .if     Q8_R == 2
+        lsl     x23, x10, #1
+        .else
+        lsl     x23, x10, #2
+        .endif
+6:
+        cmp     x6, #Q8_R
+        b.lt    7f
+        ROWN    1
+        add     x11, x11, x23
+        sub     x6, x6, #Q8_R
+        b       6b
+7:
+        cbz     x6, 8f
+        .endif
+4:
+        ROW1    1
+        add     x11, x11, x10
+        subs    x6, x6, #1
+        b.ne    4b
+8:
+        .if     Q8_R > 1
+        ldp     d14, d15, [sp, #112]
+        ldp     d12, d13, [sp, #96]
+        ldp     d10, d11, [sp, #80]
+        ldp     d8, d9, [sp, #64]
+        ldp     x25, x26, [sp, #48]
+        ldp     x23, x24, [sp, #32]
+        ldp     x21, x22, [sp, #16]
+        ldp     x19, x20, [sp], #128
+        .endif
+9:
+        ret
+        .size matmul_q8_0_range, . - matmul_q8_0_range
+
+        .endif  // A64_EXACT
 
 // ----------------------------------------------------------------------------
 // float dot_f32_avx2(const float *a, const float *b, uint64 n) -> s0

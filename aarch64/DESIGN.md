@@ -524,3 +524,126 @@ to cases without `-t`.
   silently recover, which is how the first, SIGALRM-based watchdog hid a
   planted missing-wake bug).
 - `soak-a64`: e2e.py `soak`, see the e2e.py docstring.
+
+## Exact and fast kernels (`A64_EXACT`, `Q8_VARIANT`)
+
+`matmul_q8_0_range` exists in two modes, chosen at assemble time with
+`--defsym` (upstream's `FAST_Q8` convention):
+
+- `A64_EXACT=1`: the phase 1-3 kernel, unchanged (identical instructions;
+  bit-exact with x86 for any weight byte including -128). `make
+  test-kernels-a64` and `make test-e2e-a64` always build and test this mode
+  (`build/a64/exact/`, `build/a64/kt_a64`, `build/a64/test_math`), whatever
+  the default is. `matmul.s` assembled without any `--defsym` is exact.
+- `A64_EXACT=0` (the Makefile default): fast kernel, `Q8_VARIANT=n`
+  (default 15). Contract: weight bytes in [-127, 127] (what the exporter
+  writes).
+
+Builds (only `matmul.o` depends on the mode; it is assembled per mode into its
+own directory, so modes cannot mix):
+
+| path | contents |
+|---|---|
+| `build/a64/asm-llm` | the `A64_EXACT`-selected binary (relinked when the mode changes) |
+| `build/a64/exact/asm-llm`, `build/a64/fast/asm-llm` | both modes side by side (`inference-a64-exact`, `inference-a64-fast`; fast uses `Q8_VARIANT`) |
+| `build/a64/var/{asm-llm,q8_bench,kt_a64}-vN` | every variant in `Q8_VARIANTS` (`make a64-variants`); `q8_bench-exact` too |
+
+Targets: `test-fast-kernels-a64`, `test-fast-e2e-a64`, `test-fast-a64` (both),
+`test-fast-bugs-a64` (planted bugs), `test-a64-modes` (exact golden tests +
+fast tests), `check-a64-clang` (now also assembles every fast variant).
+All comparison scripts are python3 stdlib only; native runs use
+`A64_PREFIX= A64_RUN=`.
+
+### Variants
+
+Ops are instructions per 32-byte block per row in the inner loop (ldp = 1),
+excluding the per-128-byte loop overhead (~13 instructions: scale loads and
+fp16 convert, fmul, prefetch, pointer and counter updates).
+
+| v | change | ops/32 B | family |
+|---|---|---|---|
+| exact | abs/cmlt/neg/bit sign fix-up, 2 int lanes | 18 | x86 |
+| 1 | plain `sdot`, two int32x4, two scvtf, two fmla (x86 float order) | 10 | x86 (byte-identical in contract) |
+| 2 | both sdots into one int32x4, one scvtf, one fmla into acc[b%4]; prefetch as exact | 7 | A2 |
+| 15 | V2 arithmetic, 2 rows per pass sharing each x load, software prefetch of each row stream 512 B ahead of its weight pointer + each row's scale area once per pass (DEFAULT) | 6.5 (+0.5 prfm) | A2 |
+| 16 | as 15 with 4 rows per pass, 256 B ahead | 6.25 (+0.5 prfm) | A2 |
+| 19 | per 128 B an addp tree reduces the 4 block int vectors to one int32x4 of block totals, one scvtf, one lane-wise fmla; 4 rows per pass, 256 B prefetch | 5.5 (+0.5 prfm) | A5 |
+
+Families {1}, {2, 15, 16}, {19} are byte-identical internally: multi-row
+passes keep independent accumulators per row and run the single-row
+instruction sequence per row; leftover rows take the single-row path of the
+same family. Variant numbers are those of the native measurements.
+
+Measured natively (Apple M5 P-core, one thread, real Qwen3-0.6B, decode
+tok/s, median of 5): exact 45.8; V1 75.5; V2 77.5-78.3; 2/4-row passes with
+the exact kernel's prefetch scheme 74.7 / 67.6 (A5 4-row 63.7); with per-row
+software prefetch: 2 rows 256 B 91.3, 2 rows 512 B 91.8 (V15), 4 rows 256 B
+92.0 (V16), 4 rows 512 B 88.6; V2 prefetching the next row 80.3; llama.cpp
+81.3-83.2. In cache (q8_bench) multi-row wins without prefetch; streaming from
+DRAM, more concurrent streams per core defeat the hardware prefetcher unless
+each stream is prefetched explicitly. Measured and removed: no prefetch,
+prefetch w+1024, 8-block unroll, post-increment addressing, 64-byte loop
+alignment, cumulative int accumulators without `movi`, A5 with 1/2 rows,
+multi-row without software prefetch, next-row prefetch for one row.
+
+Prefetch note: the exact kernel (like x86) prefetches `s_cur + b_q`. In the
+v2 layout `row_stride = K + K/16`, so that address is first the row's own
+scale area and then the next row's weights shifted back by K/16 bytes: the
+next row's last K/16 weight bytes and its scale area are never prefetched,
+and its scales are prefetched only in the iteration that already loads them.
+(A next-row variant fixing this gained ~3% at one row; the per-row-stream
+prefetch of the multi-row variants is what pays.)
+
+### Row independence (hard rule for every fast variant)
+
+The float result of a row depends only on that row's bytes and on
+`q8_xq`/`q8_xs`, never on r0, r1, the row's position in the range or the
+other rows in a pass. So output is byte-identical across thread counts and
+any dynamic chunking of rows. Checked by `fast_kernels.py` part B.
+
+### Error bound (kernel, derived)
+
+For a row let `s_b = fl(ws_b * xs_b)` (computed identically by all modes) and
+`d_{b,j}` the exact int lane dots (8 lanes of 4 products per block). All
+modes compute the same real `S = sum_b s_b * sum_j d_{b,j}`: integer parts
+(sdot, addp) are exact and every block total is < 2^24, so scvtf is exact.
+The float part sums terms `D * s_b` (D = a partial integer sum) with fmla
+(one rounding, product exact) and fadd/faddp (one rounding each). With `h`
+the most roundings any term sees and `N` the number of rounded operations:
+
+    |computed - S| <= gamma_h * T + N * 2^-150
+    T = sum_b |s_b| * sum_j |d_{b,j}|,  gamma_h = h*u/(1-h*u),  u = 2^-24
+    h <= ceil(nb/4) + 8,  N <= 8*nb + 16
+    |fast - exact| <= 2 * gamma_h * T + 2 * N * 2^-150
+
+(`N * 2^-150` covers gradual underflow.) Rows whose exact result is not finite
+or where `T * (1 + gamma_h)` overflows float32 are excluded from the bound
+check and counted. Observed worst case: 0.15 of the bound (A2), 0.20 (A5).
+
+### Fast-mode tests
+
+- `fast_kernels.py` part A: matmul golden records whose processed rows have
+  no -128 weight (448 of 658; rows outside [r0, r1) may hold -128, they are
+  never read). V1 byte-identical with the golden; others within the bound;
+  families byte-identical; rows outside the range untouched.
+- Part B: random in-contract matrices (K from 32 to 16384 incl. tails,
+  v1/v2, M up to 37, a saturated all-±127 matrix); each row alone, the whole
+  range, every length 1-9 at offsets 0-3 and end-aligned, random, empty and
+  reversed ranges: every row byte-identical with its single-row result; V1 ==
+  exact; bound vs exact.
+- `fast_e2e.py`: non-numeric cases (no statistics line in the golden stderr:
+  usage, errors, argument parsing, chat command handling without inference)
+  byte-identical under the e2e.py rules. Numeric cases: exit code and line
+  counts; `--dump-logits` within `TOL = 0.04 * max|L_exact|` (an EMPIRICAL
+  bound: a rounding change can flip one `quantize_x_q8_0` rounding of an
+  activation, which is not small in the kernel bound's sense; worst observed
+  0.0076 * max|L|); a differing output must be a near tie: the first
+  differing generated token (chat turns are replayed from the printed tokens
+  and checked against `ctx=N`) is reproduced with `--tokens ... --dump-logits`
+  on both builds; its logits must be within TOL and, for greedy cases, the
+  exact top-2 margin must be <= 2*TOL.
+- `plant_bugs.py`: six mutants of `matmul.s` (wrong row accumulator in the
+  2-row pass, tail dropped in the 4-row pass, fp16 scales read as fp32,
+  grouping-dependent reduction order, activation scale pointer not rewound
+  per row, V1 hi/lo mix-up); each must fail the kernel tests and, where the
+  bug is numeric, the e2e test.
