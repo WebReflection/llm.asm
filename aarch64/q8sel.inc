@@ -17,7 +17,8 @@
 // are created later, which orders these writes before their first read.
 //
 // NUMA (q8_numa_init, before model_init): with more than one NUMA node online
-// (or --numa-interleave=1) q8_prepare_model copies every matmul weight matrix
+// and at least Q8_NUMA_MIN_THREADS threads (or --numa-interleave=1)
+// q8_prepare_model copies every matmul weight matrix
 // into anonymous memory allocated under set_mempolicy(MPOL_INTERLEAVE, online
 // nodes) and registers the copies in q8_tab, so the plain kernels read the
 // copies; the interleaved kernels' copies are made under the same policy.
@@ -36,6 +37,12 @@
         .equ    Q8_MPOL_DEFAULT, 0              // include/uapi/linux/mempolicy.h
         .equ    Q8_MPOL_INTERLEAVE, 3
         .equ    Q8_MAXNODE, 65                  // the kernel reads maxnode - 1 = 64 bits
+        // Automatic NUMA copy: more than one node online AND at least this
+        // many threads. Measured on 2-node Graviton5: 1 thread 45.5 tok/s
+        // with the copy vs 49.6 without (-7%), 8 threads 242 vs 200, 16
+        // threads 315 vs 197. 2 and 4 threads are not measured yet; 4 is a
+        // guess between the two.
+        .equ    Q8_NUMA_MIN_THREADS, 4
 
         .global matmul_q8_0_range
         .global q8_kernel_lookup
@@ -465,8 +472,9 @@ q8_parse_nodes:
         .size q8_parse_nodes, . - q8_parse_nodes
 
 // ----------------------------------------------------------------------------
-// int64 q8_numa_init(x0 mode, x1 node list override or 0): mode -1 = auto
-// (on when more than one node is online), 0 = off, 1 = on. The node list is
+// int64 q8_numa_init(x0 mode, x1 node list override or 0, x2 threads clamped
+// to [1, 64]): mode -1 = auto (on when more than one node is online and
+// threads >= Q8_NUMA_MIN_THREADS), 0 = off, 1 = on. The node list is
 // /sys/devices/system/node/online (unreadable: no node, so auto is off) unless
 // x1 gives one (test hook --numa-online). Returns 0. Must run before
 // model_init (q8_prepare_model makes the copies).
@@ -478,6 +486,7 @@ q8_numa_init:
         stp     x19, x20, [sp, #16]
         stp     x21, x22, [sp, #32]             // buffer at sp+48 .. sp+111
         mov     x19, x0
+        mov     x20, x2                         // threads
         mov     x0, x1
         cbnz    x1, 2f
         add     x9, sp, #48
@@ -505,6 +514,8 @@ q8_numa_init:
         str     x0, [x9, :lo12:q8_numa_mask]
         cmp     x1, #1
         cset    x10, hi                         // auto: more than one node
+        cmp     x20, #Q8_NUMA_MIN_THREADS
+        csel    x10, x10, xzr, hs               // ... and enough threads
         cmp     x19, #0
         cset    x11, gt                         // forced on
         csel    x10, x10, x11, lt

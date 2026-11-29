@@ -824,12 +824,22 @@ to fail for it and pass for the other kernels.
 Reported measurement (not reproduced here): on a 2-node Graviton5 with kernel
 `r1none`, `numactl --interleave=all` raised peak decode throughput from 228
 to 303 tok/s; without it the weights sat on one node (page cache of the
-model file). The engine now does the equivalent itself:
+model file). The engine now does the equivalent itself.
+
+Reported measurement of the engine's own copy (2-node Graviton5, decode
+tok/s, copy vs no copy, not reproduced here): 1 thread 45.5 vs 49.6 (the
+copy costs about 7%), 8 threads 242 vs 200, 16 threads 315 vs 197. For
+comparison, llama.cpp under `numactl --interleave=all` reached 284 tok/s at
+16 threads against 319-322 for this engine. Hence the thread threshold of
+the automatic rule: at least 4 threads. 2 and 4 threads are not measured;
+the threshold is one constant (`Q8_NUMA_MIN_THREADS`) to move when they are.
 
 - `q8_numa_init(mode, list)` (main.s, before `model_init`): counts the nodes
   in `/sys/devices/system/node/online` ("0", "0-1", "0,2-3"; unreadable =
   none) and keeps a mask of nodes 0..63. On by default only when more than
-  one node is online; `--numa-interleave=0` / `=1` override. `--numa-online
+  one node is online and the thread count (`-t` clamped to [1, 64], or the
+  default) is at least `Q8_NUMA_MIN_THREADS` (4, q8sel.inc);
+  `--numa-interleave=0` / `=1` override both conditions. `--numa-online
   <list>` replaces the sysfs text (test hook). Other builds reject
   `--numa-interleave` (exit 1).
 - `q8_prepare_model` (end of `model_init`, single-threaded, before
@@ -887,8 +897,8 @@ single-shot run is the same. The e2e suites with copies (`test-numa-a64`,
 `test-rt-a64`, `test-repack-e2e-a64`) run with the release.
 
 Tests: `make test-numa-a64` (`rt_sel.py numa`: copy made or not, seen as
-peak RSS growth of about the weight size, for the auto rule through
-`--numa-online` and for the overrides; under qemu `-strace` that
+peak RSS growth over a no-copy run at the same thread count, for the auto
+rule through `--numa-online` at -t 1, 2, 3, 4, 8, 16 and for the overrides; under qemu `-strace` that
 set_mempolicy is called as interleave then default exactly when on; the
 exact build's refusal; then the e2e matrix with `--numa-interleave=1` for
 every kernel and without `--kernel`, byte-identical with V19).

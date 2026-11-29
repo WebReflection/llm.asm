@@ -16,7 +16,8 @@
 //     builds reject --kernel and print no kernel name. --midr <hex> replaces
 //     the MIDR_EL1 value read from sysfs (test hook for the selection table).
 //     --numa-interleave=0|1 turns the interleaved weight copy off / on
-//     (default: on when more than one NUMA node is online; --numa-online
+//     (default: on when more than one NUMA node is online and -t >= 4,
+//     Q8_NUMA_MIN_THREADS in q8sel.inc; --numa-online
 //     <list> replaces the sysfs node list, a test hook).
 //     --keep-mapped-weights (test hook, every build): keep the file pages of
 //     weight matrices that were copied (q8_prepare_model releases them).
@@ -370,6 +371,15 @@ _start:
         LDQ     x3, opt_midr
         bl      q8_rt_init
         cbnz    x0, .Lerr_kernel_cpu
+        LDQ     x2, opt_threads                 // clamp as tp_init (signed)
+        cmp     x2, #1
+        b.ge    4f
+        mov     x2, #1
+4:
+        cmp     x2, #MAX_THREADS
+        b.le    5f
+        mov     x2, #MAX_THREADS
+5:
         LDQ     x0, opt_numa                    // NUMA weight copy (fast default build)
         LDQ     x1, opt_numa_online
         bl      q8_numa_init

@@ -26,7 +26,8 @@ Q8_RTSEL=1, q8sel.inc). Python 3 stdlib only.
       The NUMA weight copy: whether it is made (peak RSS of the process grows
       by about the size of the matmul weights; the synthetic models are mostly
       their 151936-row LM head) for the auto rule through the --numa-online
-      test hook ("0" off, "0-1" and "0,2-3" on, unreadable/empty off) and for
+      test hook ("0" off, "0-1" and "0,2-3" on at -t >= 4 and off below,
+      unreadable/empty off) and for
       --numa-interleave=0/1; under qemu-user (-strace) that set_mempolicy is
       called exactly twice (interleave, then default) when on and never when
       off; that il16sdot makes no second copy; and that builds without
@@ -46,6 +47,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import e2e  # noqa: E402
 
 KERNELS = ["r1legacy", "r1none", "r2pf512", "il16sdot", "il8mmla"]
+NUMA_MIN_THREADS = 4    # q8sel.inc Q8_NUMA_MIN_THREADS
 KSUFFIX_RE = e2e.KERNEL_SUFFIX_RE
 DECODE_RE = re.compile(rb"\[asm-llm\] decode : ")
 strip_kernel = e2e.strip_kernel_suffix
@@ -236,24 +238,39 @@ def cmd_numa(a):
             if detail:
                 print("    " + detail.decode(errors="replace").strip()[-2000:].replace("\n", "\n    "))
 
-    def peak(extra):
-        cmd = shlex.split(a.run) + [os.path.abspath(a.rt), "-m", model, "-p", "a", "-n", "2", "-t", "1"] + extra
+    def peak(extra, t=1):
+        cmd = shlex.split(a.run) + [os.path.abspath(a.rt), "-m", model, "-p", "a", "-n", "2", "-t", str(t)] + extra
+        cmd.append("--keep-mapped-weights")     # else the released file pages hide the copy in peak RSS
         p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         err = p.stderr.read()
         _, st, ru = os.wait4(p.pid, 0)
         return ru.ru_maxrss * 1024, os.waitstatus_to_exitcode(st), err
 
-    base, rc, err = peak(["--numa-interleave=0"])
-    check(f"baseline run (--numa-interleave=0) rc {rc}", rc == 0, err)
-    # (args, copy expected) for a plain kernel
-    cases = [([], None), (["--numa-online", "0"], False), (["--numa-online", "0-1"], True),
-             (["--numa-online", "0,2-3"], True), (["--numa-online", "1"], False),
-             (["--numa-online", ""], False), (["--numa-online", "x"], False),
-             (["--numa-online", "0-1", "--numa-interleave=0"], False),
-             (["--numa-online", "0", "--numa-interleave=1"], True),
-             (["--numa-interleave=1"], True)]
+    bases = {}
+
+    def baseline(t):                # no copy, same thread count (qemu threads cost RSS)
+        if t not in bases:
+            r, rc, err = peak(["--numa-interleave=0"], t)
+            check(f"baseline run -t {t} (--numa-interleave=0) rc {rc}", rc == 0, err)
+            bases[t] = r
+        return bases[t]
+
+    base = baseline(1)
+    # (args, -t, copy expected) for a plain kernel. Auto rule: more than one
+    # node online and at least NUMA_MIN_THREADS threads (q8sel.inc).
+    cases = [([], 1, None), ([], NUMA_MIN_THREADS, None),
+             (["--numa-online", "0"], 8, False),
+             (["--numa-online", "0-1"], 1, False), (["--numa-online", "0-1"], NUMA_MIN_THREADS - 1, False),
+             (["--numa-online", "0-1"], NUMA_MIN_THREADS, True), (["--numa-online", "0-1"], 16, True),
+             (["--numa-online", "0,2-3"], 8, True), (["--numa-online", "0,2-3"], 2, False),
+             (["--numa-online", "1"], 8, False),
+             (["--numa-online", ""], 8, False), (["--numa-online", "x"], 8, False),
+             (["--numa-online", "0-1", "--numa-interleave=0"], 8, False),
+             (["--numa-online", "0", "--numa-interleave=1"], 1, True),
+             (["--numa-online", "0-1", "--numa-interleave=1"], 1, True),
+             (["--numa-interleave=1"], 1, True)]
     sysnodes = "/sys/devices/system/node/online"
-    for extra, want in cases:
+    for extra, t, want in cases:
         if want is None:            # no hook: the real node list of this host
             try:
                 n = open(sysnodes).read().strip()
@@ -263,13 +280,13 @@ def cmd_numa(a):
             for part in filter(None, n.split(",")):
                 lo, _, hi = part.partition("-")
                 nn += int(hi or lo) - int(lo) + 1
-            want = nn > 1
-            desc_extra = f"(no options; host node list {n!r})"
+            want = nn > 1 and t >= NUMA_MIN_THREADS
+            desc_extra = f"-t {t} (no options; host node list {n!r})"
         else:
-            desc_extra = " ".join(repr(x) if x == "" else x for x in extra)
+            desc_extra = f"-t {t} " + " ".join(repr(x) if x == "" else x for x in extra)
         for k in ("r1none", "r2pf512"):
-            r, rc, err = peak(["--kernel", k] + extra)
-            grew = r - base
+            r, rc, err = peak(["--kernel", k] + extra, t)
+            grew = r - baseline(t)
             ok = rc == 0 and (grew > 0.3 * fsize if want else abs(grew) < 0.1 * fsize)
             check(f"{k} {desc_extra}: copy {'made' if want else 'not made'} "
                   f"(peak RSS {grew / 1e6:+.1f} MB vs off; model {fsize / 1e6:.1f} MB)", ok, err if rc else b"")
@@ -279,16 +296,18 @@ def cmd_numa(a):
           rc1 == 0 and rc2 == 0 and abs(r16n - r16) < 0.1 * fsize and r16 - base > 0.3 * fsize)
     if qemu:
         runner = shlex.split(a.run)
-        for extra, n_exp in ((["--numa-interleave=1"], 2), (["--numa-interleave=0"], 0),
-                             (["--numa-online", "0-3"], 2), (["--numa-online", "0"], 0),
-                             (["--kernel", "il8mmla", "--numa-interleave=1"], 2)):
+        for extra, t, n_exp in ((["--numa-interleave=1"], 1, 2), (["--numa-interleave=0"], 8, 0),
+                                (["--numa-online", "0-3"], NUMA_MIN_THREADS, 2),
+                                (["--numa-online", "0-3"], NUMA_MIN_THREADS - 1, 0),
+                                (["--numa-online", "0"], 8, 0),
+                                (["--kernel", "il8mmla", "--numa-interleave=1"], 1, 2)):
             cmd = runner[:1] + ["-strace"] + runner[1:] + [os.path.abspath(a.rt), "-m", model, "-p", "a",
-                                                           "-n", "1", "-t", "1"] + extra
+                                                           "-n", "1", "-t", str(t)] + extra
             p = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             calls = [l for l in (p.stdout + p.stderr).split(b"\n") if b"set_mempolicy(" in l]
             pol = [l.split(b"set_mempolicy(")[1].split(b",")[0] for l in calls]
             exp = [b"3", b"0"] if n_exp else []
-            check(f"strace {' '.join(extra)}: set_mempolicy modes {[x.decode() for x in pol]} == "
+            check(f"strace -t {t} {' '.join(extra)}: set_mempolicy modes {[x.decode() for x in pol]} == "
                   f"{[x.decode() for x in exp]}, rc {p.returncode}", p.returncode == 0 and pol == exp)
     else:
         print("SKIP  set_mempolicy trace (needs qemu-user -strace)")

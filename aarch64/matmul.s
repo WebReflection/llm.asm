@@ -1453,7 +1453,7 @@ q8_rt_init:
         ret
         .size q8_rt_init, . - q8_rt_init
         .type q8_numa_init, %function
-q8_numa_init:                                   // x0 mode: -1 (auto) -> 0, else 2
+q8_numa_init:                                   // x0 mode: -1 (auto) -> 0, else 2 (x1, x2 unused)
         cmn     x0, #1
         mov     x0, #0
         mov     x9, #2
