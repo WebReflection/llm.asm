@@ -19,7 +19,7 @@ set -u
 MAKE=${MAKE:-make}
 tarball=${1:?usage: test_a64_native.sh <golden tarball> [suite ...]}
 shift
-ALL="kernels cpus e2e fast rt numa tune repack-e2e tp-stress worker rss server"
+ALL="kernels cpus e2e fast rt numa tune repack-e2e tp-stress worker rss server bigfile export"
 suites=${*:-$ALL}
 
 if [ "$(uname -m)" != aarch64 ]; then
@@ -67,6 +67,11 @@ for s in $suites; do
 	tp-stress)  t=test-tp-stress-a64-all ;;
 	worker)     t=test-worker-a64 ;;
 	rss)        t=test-rss-a64 ;;
+	bigfile)    t=test-bigfile ;;
+	export)     t=test-export
+	            if ! git -C "$root" rev-parse --git-dir >/dev/null 2>&1; then
+	                echo "SKIP  export (not a git checkout: the reference exporter comes from git)"; continue
+	            fi ;;
 	server)     t=test-server
 	            if ! command -v "${GO:-go}" >/dev/null 2>&1; then
 	                echo "SKIP  server (no Go toolchain)"; continue

@@ -954,6 +954,19 @@ test-numa-a64: $(A64_RDIR)/asm-llm $(A64_VDIR)/asm-llm-v19 $(A64_EXACT_TARGET) $
 		--kernels "$(RT_KERNELS)" --run "$(A64_RUN)" --golden $(GOLDEN_E2E) --filter "$(E2E)" \
 		--timeout $(E2E_TIMEOUT) $(if $(E2E_JOBS),-j $(E2E_JOBS))
 
+# A model file larger than 4 GiB (tests/bigfile_test.py): sparse copy of
+# synth-s1-v2 with the embedding straddling 2^32 and the layers above it; every
+# engine / kernel / NUMA copy must print the same bytes as on the original, and
+# the file cut short must be rejected. Needs ~4.3 GB of apparent file size
+# (about 21 MB on disk on a file system with sparse files).
+.PHONY: test-bigfile
+test-bigfile: $(A64_EXACT_TARGET) $(A64_RDIR)/asm-llm $(if $(filter x86_64,$(HOST_ARCH)),$(TARGET)) $(GOLDEN_E2E_DEP)
+	$(PYTHON) $(A64_DIR)/tests/bigfile_test.py --src $(GOLDEN_E2E)/models/synth-s1-v2.asmbin --dir $(BUILD)/bigfile \
+		$(if $(filter x86_64,$(HOST_ARCH)),--bin "x86=$(TARGET)") \
+		--bin "a64-exact=$(A64_EXACT_TARGET)|$(A64_RUN)" \
+		$(foreach k,$(RT_KERNELS),--bin "a64-rt=$(A64_RDIR)/asm-llm|$(A64_RUN)|--kernel $(k)") \
+		--bin "a64-rt=$(A64_RDIR)/asm-llm|$(A64_RUN)|--numa-interleave=1"
+
 # Copied weights release their file pages (q8il.inc q8_release_src):
 # tests/rss_test.py on a model with large layers (gen_synth_model.py --shapes
 # rss, python3 + numpy; made on x86 and shipped in the golden-pack tarball).
@@ -1069,7 +1082,7 @@ test-threads-x86: $(TARGET) $(WORKER_DEP)
 # Exporter (scripts/test_export.py): fabricated checkpoints (scripts/make_synth_hf.py),
 # single file vs shards vs the exporter at EXPORT_REF (byte-identical), untied
 # lm_head refused; on an x86_64 host also x86 vs A64 exact on the exported files.
-EXPORT_REF ?= 765a25d
+EXPORT_REF ?= 47808f6
 .PHONY: test-export
 test-export: $(if $(filter x86_64,$(HOST_ARCH)),$(TARGET) $(A64_EXACT_TARGET))
 	mkdir -p $(BUILD)/export-test
@@ -1130,9 +1143,12 @@ test-server-x86: $(TARGET) $(WORKER_DEP)
 
 # Container images (Dockerfile): linux/amd64 ships the x86 engine, linux/arm64
 # the A64 engine; every build step runs on the build platform (no emulation).
-# WEIGHTS: directory with the Qwen3-0.6B Hugging Face files or one
-# pre-exported .asmbin. HF_DOWNLOAD=1 downloads from huggingface.co instead
-# (then WEIGHTS may be absent).
+# WEIGHTS: directory with the Hugging Face files of a Qwen3 model with tied
+# embeddings (0.6B, 1.7B, 4B; one model.safetensors or shards) or one
+# pre-exported .asmbin. HF_DOWNLOAD=1 downloads HF_REPO from huggingface.co
+# instead (then WEIGHTS may be absent). MODEL_NAME sets the server image's
+# model id (default qwen3-0.6b), e.g. for Qwen3-1.7B:
+#   make image-server WEIGHTS=models/qwen3-1.7b-bf16 MODEL_NAME=qwen3-1.7b TAG=qwen3-1.7b
 #   make image-eval / image-server     one platform, PLATFORM (default: the host's),
 #                                      loaded into the local image store as IMAGE:TAG-eval|-server
 #   make image-eval-multi / image-server-multi IMAGE=registry/name:tag
@@ -1143,6 +1159,8 @@ IMAGE        ?= asm-llm
 TAG          ?= latest
 WEIGHTS      ?= models/qwen3-0.6b-bf16
 HF_DOWNLOAD  ?= 0
+HF_REPO      ?=
+MODEL_NAME   ?=
 DOCKER_FLAGS ?=
 PLATFORM     ?= linux/$(if $(filter aarch64,$(HOST_ARCH)),arm64,amd64)
 PLATFORMS    ?= linux/amd64,linux/arm64
@@ -1150,6 +1168,7 @@ OCI_OUT      ?=
 comma        := ,
 IMAGE_BUILD_ARGS = --build-arg FAST_Q8=$(FAST_Q8) --build-arg A64_EXACT=$(A64_EXACT) \
                 --build-arg Q8_VARIANT=$(Q8_VARIANT) --build-arg HF_DOWNLOAD=$(HF_DOWNLOAD) \
+                $(if $(HF_REPO),--build-arg HF_REPO=$(HF_REPO)) $(if $(MODEL_NAME),--build-arg MODEL_NAME=$(MODEL_NAME)) \
                 $(if $(wildcard $(WEIGHTS)),--build-context hf-weights=$(WEIGHTS)) $(DOCKER_FLAGS)
 IMAGE_ARGS    = --platform $(PLATFORM) $(IMAGE_BUILD_ARGS)
 MULTI_ARGS    = --platform $(PLATFORMS) $(IMAGE_BUILD_ARGS) \
