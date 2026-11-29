@@ -1,18 +1,22 @@
 # server: HTTP front end for asm-llm
 
 A static Go binary (standard library only) that runs `asm-llm --worker` as a
-supervised child process and serves an OpenAI-compatible API. The worker
-protocol is specified in [aarch64/DESIGN.md](../aarch64/DESIGN.md), "Worker
-mode".
+supervised child process and serves an OpenAI-compatible API. Either engine
+works: the AArch64 port or the original x86-64 build; both speak the same
+worker protocol, specified in [aarch64/DESIGN.md](../aarch64/DESIGN.md),
+"Worker mode", and the server passes both the same flags (`-m`, `-c`, `-t`,
+`--worker`).
 
 ```bash
-make server                     # build/server/server, build/server/server-linux-arm64
-make test-server                # go vet, unit tests, integration test with the real engine
+make server                     # build/server/server, build/server/server-linux-{arm64,amd64}
+make test-server                # go vet, unit tests, integration test with the A64 engine
+make test-server-x86            # the same with the x86 engine (x86-64 host)
 build/server/server -engine build/a64/asm-llm -model models/qwen3-0.6b-q8_0.asmbin -threads 8
+build/server/server -engine build/asm-llm -model models/qwen3-0.6b-q8_0.asmbin -threads 8   # x86-64
 ```
 
-On an x86 host the engine can run under qemu for testing:
-`-engine-run "qemu-aarch64 -cpu max"`.
+The engine of the other architecture can run under qemu for testing:
+`-engine-run "qemu-aarch64 -cpu max"` (or `"qemu-x86_64 -cpu max"`).
 
 ## API
 
@@ -87,7 +91,7 @@ Every flag has an environment variable; the flag wins.
 | `-engine-run` | `ENGINE_RUN` | empty | runner prefix (e.g. qemu) |
 | `-model` | `MODEL_PATH` | `/model/model.asmbin` | model file |
 | `-model-name` | `MODEL_NAME` | `qwen3-0.6b` | model id in the API |
-| `-threads` | `THREADS` | 0 | engine `-t`; 0 = CPUs in the affinity mask |
+| `-threads` | `THREADS` | 0 | engine `-t`; 0 = CPUs in the affinity mask (always passed as `-t`: the x86-64 engine's own default is a fixed 32) |
 | `-ctx` | `CTX_LEN` | 2048 | engine `-c` (capped by the model's max sequence length) |
 | `-queue` | `QUEUE_SIZE` | 4 | waiting requests |
 | `-request-timeout` | `REQUEST_TIMEOUT` | 5m | per request, including the queue |

@@ -1,8 +1,18 @@
-# Container images (linux/arm64)
+# Container images (linux/amd64, linux/arm64)
 
-One multi-stage `Dockerfile` at the repository root builds two images. The
-engine is AArch64 assembly, so both images are `linux/arm64` only (Apple
-Silicon, AWS Graviton, any ARMv8.2-A + dotprod + LSE host).
+One multi-stage `Dockerfile` at the repository root builds two images for
+either platform, chosen by `TARGETARCH`:
+
+| platform | engine | CPU |
+|---|---|---|
+| `linux/amd64` | x86-64 (`01-qwen3-inference`, `FAST_Q8`) | AVX2 + FMA + F16C (Intel Haswell, AMD Zen or newer) |
+| `linux/arm64` | AArch64 port (`aarch64/`, `A64_EXACT`, `Q8_VARIANT`) | ARMv8.2-A + dotprod + LSE (Graviton2+, Apple Silicon) |
+
+Every build step runs on the build platform: both engines are assembled with
+nasm or cross binutils, the front end is cross-compiled with Go, and the
+weights are exported once and shared by both platforms. So a multi-arch
+build needs no emulation. Only `make image-test`, which runs the tests on
+the target platform, does on a foreign host.
 
 | target | contents | entrypoint |
 |---|---|---|
@@ -12,9 +22,9 @@ Silicon, AWS Graviton, any ARMv8.2-A + dotprod + LSE host).
 Both are `FROM scratch`: no shell, no libc, nothing written to disk. They run
 with a read-only root filesystem and all capabilities dropped.
 
-Status: the Dockerfile was written without a Docker daemon. Each stage's
-commands were run outside Docker in equivalent form; the images themselves
-have not been built yet.
+Status: the images have not been built yet (no registry access where the
+Dockerfile was written). The engine stage's build commands were run outside
+Docker for both platforms, on an x86-64 host only.
 
 ## Weights
 
@@ -33,22 +43,36 @@ the three files from huggingface.co inside the build instead.
 
 ## Build
 
+One platform, loaded into the local image store:
+
 ```bash
-make image-eval   WEIGHTS=models/qwen3-0.6b-bf16      # -> asm-llm:latest-eval
-make image-server WEIGHTS=models/qwen3-0.6b-bf16      # -> asm-llm:latest-server
-make image-test                                       # worker + server tests, native arm64
+make image-eval   WEIGHTS=models/qwen3-0.6b-bf16      # -> asm-llm:latest-eval (host platform)
+make image-server WEIGHTS=models/qwen3-0.6b-bf16 PLATFORM=linux/arm64
+make image-test   PLATFORM=linux/amd64                # worker + server tests on that platform
 ```
 
-Variables: `IMAGE` (default `asm-llm`), `TAG` (`latest`), `WEIGHTS`,
-`A64_EXACT` (0 fast kernel, 1 kernel bit-exact with x86), `Q8_VARIANT` (`rt`),
-`HF_DOWNLOAD` (0), `DOCKER_FLAGS` (extra `docker build` flags). The same
-without make:
+One multi-arch tag (manifest list for linux/amd64 and linux/arm64). A
+multi-platform build needs a buildx builder that can export one, for example
+`docker buildx create --use` (docker-container driver), and goes to a
+registry or to an OCI layout archive:
 
 ```bash
-docker build --platform linux/arm64 --target server \
+make image-server-multi WEIGHTS=models/qwen3-0.6b-bf16 IMAGE=registry.example.com/asm-llm:1.0   # push
+make image-eval-multi   WEIGHTS=models/qwen3-0.6b-bf16 IMAGE=asm-llm:1.0-eval OCI_OUT=build/asm-llm-eval.oci.tar
+```
+
+Variables: `IMAGE` (default `asm-llm`; the full `registry/name:tag` for the
+`-multi` targets), `TAG` (`latest`), `WEIGHTS`, `PLATFORM` (host platform),
+`PLATFORMS` (`linux/amd64,linux/arm64`), `OCI_OUT`, `FAST_Q8` (x86: 1 INT8
+kernel, 0 FP32 activations), `A64_EXACT` (ARM: 0 fast kernel, 1 kernel
+bit-exact with x86), `Q8_VARIANT` (`rt`), `HF_DOWNLOAD` (0), `DOCKER_FLAGS`
+(extra build flags). The same without make:
+
+```bash
+docker buildx build --platform linux/amd64,linux/arm64 --target server \
   --build-context hf-weights=models/qwen3-0.6b-bf16 \
   --build-arg A64_EXACT=0 --build-arg Q8_VARIANT=rt \
-  -t asm-llm:latest-server .
+  -t registry.example.com/asm-llm:1.0 --push .
 ```
 
 Other build arguments: `SCALE_DTYPE` (`fp16` default, `fp32` for `.asmbin`
@@ -62,7 +86,8 @@ docker run --rm asm-llm:latest-eval -p "What is 17 * 23?"   # one answer
 docker run --rm asm-llm:latest-eval -p "Hello" -n 64 -t 8 --temp 0.7 --seed 1
 ```
 
-Without `-t` the engine uses every CPU in its affinity mask. `docker run
+Without `-t` the ARM engine uses every CPU in its affinity mask, the x86
+engine 32 threads. `docker run
 --cpus=N` limits CPU time but not the affinity mask; pass `-t N` (or use
 `--cpuset-cpus`) so the thread count matches the CPUs you give it.
 

@@ -4,7 +4,7 @@
   "taskDefinition": "asm-llm-server",
   "desiredCount": 2,
   "capacityProviderStrategy": [
-    { "capacityProvider": "<GRAVITON_CAPACITY_PROVIDER>", "weight": 1 }
+    { "capacityProvider": "<CAPACITY_PROVIDER>", "weight": 1 }
   ],
   "networkConfiguration": {
     "awsvpcConfiguration": {

@@ -1,20 +1,38 @@
-# AWS deployment sketch (ECS on Graviton, behind an ALB)
+# AWS deployment sketch (ECS on Graviton or x86, behind an ALB)
 
-Files: `task-definition.json` (ECS task, ARM64, awsvpc, the server image,
-non-root, read-only root filesystem, all capabilities dropped, container
-health check, awslogs) and `service.json` (`aws ecs create-service` input
-behind an Application Load Balancer target group). Everything in `<...>` is a
+Files: `task-definition.json` (ECS task, awsvpc, the server image, non-root,
+read-only root filesystem, all capabilities dropped, container health check,
+awslogs) and `service.json` (`aws ecs create-service` input behind an
+Application Load Balancer target group). Everything in `<...>` is a
 placeholder. Untested: none of this has been applied to an AWS account yet.
+
+## Architecture
+
+The same two files serve both engines. Set `<CPU_ARCHITECTURE>` in
+`runtimePlatform` and point `<CAPACITY_PROVIDER>` at an Auto Scaling group of
+matching instances:
+
+| `cpuArchitecture` | engine | instances |
+|---|---|---|
+| `ARM64` | AArch64 (needs dotprod + LSE) | Graviton2 and later: c6g/m6g/r6g, c7g/m7g/r7g, c8g/m8g/r8g (not a1) |
+| `X86_64` | x86-64 (needs AVX2 + FMA + F16C) | Haswell / Zen and later: c6i/m6i/r6i, c7i/m7i/r7i, c6a/m6a/r6a, c7a/m7a/r7a (also c5/m5/c5a) |
+
+A multi-arch image (`make image-server-multi`) gives one tag for both, and
+ECS pulls the matching variant. An engine started on a CPU without the
+features it needs prints one error line and exits 4, so the task fails its
+health check instead of crashing on an illegal instruction. To run both
+architectures side by side, register the task definition twice under two
+families (for example `asm-llm-server-arm64` and `asm-llm-server-x86`) and
+create one service per family.
 
 ## Instance choice
 
-Left as a parameter: the capacity provider in `service.json` points at an
-Auto Scaling group of Graviton instances whose generation and size are picked
-from `make bench-a64` results (1 thread, 16 threads, best thread count). Set
-`<TASK_CPU_UNITS>` and `THREADS` together: the engine sizes its pool from the
-CPU affinity mask, which ECS CPU units do not restrict, so `THREADS` must be
-set explicitly to the vCPUs the task is meant to use (and the task should
-reserve that many: 1024 units per vCPU). One task per instance with
+Left as a parameter: pick the generation and size from `make bench-a64` (ARM)
+or the x86 binary's own timing lines (1 thread, 16 threads, best thread
+count). Set `<TASK_CPU_UNITS>` and `THREADS` together: the server passes the
+CPUs in its affinity mask as `-t`, and ECS CPU units do not restrict that
+mask, so `THREADS` must be set explicitly to the vCPUs the task is meant to
+use (and the task should reserve that many: 1024 units per vCPU). One task per instance with
 `THREADS` = instance vCPUs is the simplest layout. Memory: about 615 MiB of
 weights plus about 470 MiB of KV cache at `CTX_LEN=2048`; 2048 MiB leaves
 headroom.
@@ -45,13 +63,15 @@ with `max_tokens`.
 
 ```bash
 ACCOUNT=<ACCOUNT_ID> REGION=<REGION> REPO=asm-llm TAG=<TAG>
-make image-server WEIGHTS=models/qwen3-0.6b-bf16 TAG=$TAG
 aws ecr create-repository --repository-name $REPO --region $REGION --profile <PROFILE>
 aws ecr get-login-password --region $REGION --profile <PROFILE> \
   | docker login --username AWS --password-stdin $ACCOUNT.dkr.ecr.$REGION.amazonaws.com
-docker tag asm-llm:$TAG-server $ACCOUNT.dkr.ecr.$REGION.amazonaws.com/$REPO:$TAG-server
-docker push $ACCOUNT.dkr.ecr.$REGION.amazonaws.com/$REPO:$TAG-server
+make image-server-multi WEIGHTS=models/qwen3-0.6b-bf16 \
+  IMAGE=$ACCOUNT.dkr.ecr.$REGION.amazonaws.com/$REPO:$TAG
 ```
+
+(one tag covering linux/amd64 and linux/arm64; `PLATFORMS=linux/arm64` or
+`linux/amd64` pushes a single architecture under the same name).
 
 Then, after filling in the placeholders:
 
@@ -60,6 +80,7 @@ aws ecs register-task-definition --cli-input-json file://deploy/aws/task-definit
 aws ecs create-service --cli-input-json file://deploy/aws/service.json --profile <PROFILE>
 ```
 
-Fargate also runs ARM64 tasks (`requiresCompatibilities: ["FARGATE"]`, a
-valid cpu/memory pair, and no `dockerSecurityOptions`), but the Graviton
-generation is not selectable there.
+Fargate also runs these tasks, ARM64 or X86_64 (`requiresCompatibilities:
+["FARGATE"]`, a valid cpu/memory pair, and no `dockerSecurityOptions`), but
+the processor generation is not selectable there; on X86_64 the engine's
+startup check reports a host without AVX2/FMA/F16C.

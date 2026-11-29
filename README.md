@@ -151,7 +151,7 @@ make all                           # project 01 only; 02 and 03 are x86-64 only 
 make inference-a64                 # -> build/a64/asm-llm
 ```
 
-Differences from the x86 CLI: without `-t` the thread count is the number of CPUs in the process affinity mask (x86: 32), and the usage banner names the architecture. `--worker` (A64 only) runs the engine as a long-lived worker for the HTTP front end (protocol in `aarch64/DESIGN.md`).
+Differences from the x86 CLI: without `-t` the thread count is the number of CPUs in the process affinity mask (x86: 32), and the usage banner names the architecture. Both engines take `--worker`, which runs the engine as a long-lived worker for the HTTP front end (same protocol on both, specified in `aarch64/DESIGN.md`); the x86 binary also checks for AVX2/FMA/F16C at startup and exits with status 4 without them.
 
 Compile-time kernel toggles:
 
@@ -164,11 +164,11 @@ The default fast build picks its matmul kernel at startup from the CPU (MIDR_EL1
 
 `A64_EXACT=1` produces byte-identical output to the x86 `FAST_Q8=1` binary for the same model, prompt and seed. The fast kernel sums the same integer block products in a different floating-point order, so its logits differ from x86 within a derived error bound (greedy output can differ at near ties). Both modes give identical output at every thread count.
 
-Tests (`make <target>`; on x86-64 they run the A64 binaries under `qemu-aarch64` and record the x86 references first): `test-kernels-a64` and `test-e2e-a64` (byte comparison with x86), `test-fast-a64` (fast kernel against the exact one), `test-rt-a64` (every selectable kernel against V19), `test-tp-stress-a64-all` (thread pool), `test-worker-a64` (worker protocol), `test-server` (HTTP front end), `check-a64-clang`.
+Tests (`make <target>`; on x86-64 they run the A64 binaries under `qemu-aarch64` and record the x86 references first): `test-kernels-a64` and `test-e2e-a64` (byte comparison with x86), `test-fast-a64` (fast kernel against the exact one), `test-rt-a64` (every selectable kernel against V19), `test-tp-stress-a64-all` (thread pool), `test-worker-a64` (worker protocol), `test-server` (HTTP front end), `check-a64-clang`. The worker and front-end tests also run against the x86 engine on an x86-64 host: `test-worker-x86`, `test-server-x86`.
 
 Benchmark: `make bench-a64 MODEL=models/qwen3-0.6b-q8_0.asmbin` sweeps thread counts with the methodology above (34-token chat prompt, 64 generated tokens, greedy; the header shows the prompt token count the engine reports) and prints median and range per thread count; `LLAMA_BENCH=... GGUF=...` interleaves `llama-bench` runs, `VARIANTS="15 16 19 2 exact"` compares kernel builds. See `scripts/bench_compare.sh`.
 
-Containers and deployment: [docker/README.md](docker/README.md) (an `eval` image with the REPL, a `server` image with the OpenAI-compatible front end in [server/](server/README.md)), [deploy/aws/](deploy/aws/README.md) (ECS on Graviton).
+Containers and deployment, for both engines (linux/amd64 ships the x86 engine, linux/arm64 the A64 one, also as one multi-arch tag): [docker/README.md](docker/README.md) (an `eval` image with the REPL, a `server` image with the OpenAI-compatible front end in [server/](server/README.md)), [deploy/aws/](deploy/aws/README.md) (ECS on Graviton or x86).
 
 Decode throughput, `Qwen3-0.6B Q8_0` (to be filled from Graviton runs of `make bench-a64`):
 
@@ -199,9 +199,9 @@ llm.asm/
 │   ├── tokenizer.asm              # Fibonacci-hashed BPE encoder, UTF-8 decoder, Qwen3 chat template
 │   └── transformer.asm            # Full 28-layer Qwen3 forward pass (v1/v2 auto-detect, contiguous KV, parallel GQA)
 ├── aarch64/                       # Pure A64 assembly port of project 01 (DESIGN.md, tests/)
-├── server/                        # Go HTTP front end for the A64 engine (OpenAI-compatible API)
+├── server/                        # Go HTTP front end for either engine (OpenAI-compatible API)
 ├── docker/                        # Container build helper and image documentation
-├── deploy/aws/                    # ECS task / service sketch for Graviton
+├── deploy/aws/                    # ECS task / service sketch (Graviton or x86)
 ├── 01-qwen3-inference/            # Phase 1: 14 KB static Linux ELF inference engine + --chat (1,251 lines)
 │   ├── README.md
 │   ├── main.asm
