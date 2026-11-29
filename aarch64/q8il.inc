@@ -4,10 +4,12 @@
 // build, Q8_RTSEL=1, for il16sdot / il8mmla; see DESIGN.md "Interleaved").
 //
 // Layout of one group of 4 rows (4g .. 4g+3) of a matrix with K columns:
-//   K*4 bytes of weights: block b (32 weights) of the 4 rows at b*128; inside
-//     it, chunk c (Q8_IL bytes) of row r at (c*4 + r) * Q8_IL
-//   then the scales, as in the file (fp16 or fp32, ss bytes): block b of row
-//     r at 4K + (b*4 + r) * ss
+// K/32 blocks of 128 + 4*ss bytes (ss = 2 for fp16 scales, 4 for fp32). Block
+// b holds its 128 weight bytes, chunk c (Q8_IL bytes) of row r at
+// (c*4 + r) * Q8_IL, then the 4 rows' scales as in the file, row r at
+// 128 + r*ss. Scales sit next to their weights, so the kernel reads one
+// stream; with the scales after all weights of the group it stalled on the
+// scale loads (Neoverse V1, long rows).
 // Group stride = 4 * row_stride, i.e. the copy has the same size as the
 // original plus zero rows padding M up to a multiple of 4 (outputs of pad rows
 // are computed and discarded).
@@ -113,14 +115,17 @@
         ldp     q4, q5, [x15, #32]
         ldp     q6, q7, [x15, #64]
         ldp     q24, q25, [x15, #96]
-        add     x15, x15, #128
+        .if     \fp16
+        ldr     d21, [x15, #128]
+        add     x15, x15, #136
+        .else
+        ldr     q21, [x15, #128]
+        add     x15, x15, #144
+        .endif
         QIU
         scvtf   v26.4s, v26.4s
         .if     \fp16
-        ldr     d21, [x16], #8
         fcvtl   v21.4s, v21.4h
-        .else
-        ldr     q21, [x16], #16
         .endif
         fmul    v23.4s, v21.4s, v22.s[\lane]
         fmla    v\g\().4s, v26.4s, v23.4s
@@ -137,7 +142,6 @@
         add     x10, x3, x3, lsr #3
         .endif
         lsl     x10, x10, #2                    // group stride
-        lsl     x11, x3, #2                     // scales offset in a group
         lsr     x1, x4, #2                      // g
         add     x6, x5, #3
         lsr     x6, x6, #2                      // g_end
@@ -146,7 +150,6 @@
         mov     x13, x7
         mov     x14, x8
         mov     x15, x12
-        add     x16, x12, x11
         movi    v16.2d, #0
         movi    v17.2d, #0
         movi    v18.2d, #0
@@ -284,26 +287,27 @@ q8_repack_rows\sfx:
         .endif
         add     x14, x14, #32
         add     x15, x15, #128
+        add     x15, x15, x7, lsl #2            // block stride 128 + 4*ss
         subs    x16, x16, #1
         b.ne    2b
         // scales
         add     x14, x11, x3                    // src scales
-        add     x15, x12, x3, lsl #2
-        madd    x15, x13, x7, x15               // dst + 4K + r*ss
+        add     x15, x12, #128
+        madd    x15, x13, x7, x15               // dst + 128 + r*ss
         mov     x16, x10
         cmp     x7, #2
         b.ne    4f
 3:
         ldrh    w6, [x14], #2
         strh    w6, [x15]
-        add     x15, x15, #8
+        add     x15, x15, #136
         subs    x16, x16, #1
         b.ne    3b
         b       5f
 4:
         ldr     w6, [x14], #4
         str     w6, [x15]
-        add     x15, x15, #16
+        add     x15, x15, #144
         subs    x16, x16, #1
         b.ne    4b
 5:
