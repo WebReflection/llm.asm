@@ -161,7 +161,7 @@ SEL_CASES = [
     ("0x410fd0b0", 1, "r2pf512"),                                       # Cortex-A76: unknown
     ("0x480fd010", 4, "r2pf512"),                                       # other implementer
     ("0x0", 1, "r2pf512"), ("junk", 1, "r2pf512"),                      # unreadable -> MIDR 0
-    ("0x410fd840", 0, "il16sdot"),                                      # -t 0 counts as 1
+    ("0x410fd840", 0, "il16sdot"),                                      # -t 0 = automatic; run with --cpus 2 -> 1 thread
     ("0x411fd401", 1000, "r2pf512"),                                    # -t 1000 counts as 64
     ("0x411fd401", 18446744073709551615, "il16sdot"),                   # -t -1 (signed) -> 1
     ("0X410FD84F", 2, "il16sdot"),                                      # upper-case hex
@@ -185,8 +185,13 @@ def cmd_sel(a):
     for midr, t, exp in SEL_CASES:
         if exp == "il8mmla" and not i8mm:
             exp = "il16sdot"
-        rc, k, err = chosen(a.run, a.rt, model, ["--midr", midr, "-t", str(t)])
-        check(f"MIDR {midr} -t {t} -> {exp} (got {k}, rc {rc})", rc == 0 and k == exp, err if rc else b"")
+        # -t 0 takes the automatic count, which depends on the host: pin it
+        auto = ["--cpus", "2"] if t == 0 else []
+        rc, k, err = chosen(a.run, a.rt, model, ["--midr", midr, "-t", str(t)] + auto)
+        check(f"MIDR {midr} -t {t} {' '.join(auto)} -> {exp} (got {k}, rc {rc})", rc == 0 and k == exp, err if rc else b"")
+    # automatic count on a large machine: 64 usable CPUs -> 32 threads
+    rc, k, err = chosen(a.run, a.rt, model, ["--midr", "0x410fd840", "-t", "0", "--cpus", "64"])
+    check(f"MIDR 0x410fd840 -t 0 --cpus 64 -> r1none (got {k}, rc {rc})", rc == 0 and k == "r1none", err if rc else b"")
     # forced kernel wins over the table
     for k in KERNELS:
         rc, got, err = chosen(a.run, a.rt, model, ["--midr", "0x413fd0c1", "--kernel", k])
