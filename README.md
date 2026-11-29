@@ -31,6 +31,13 @@ python3 scripts/export_weights.py --model-dir models/qwen3-0.6b-bf16 --out model
 
 On x86-64, `make inference` builds the original engine (`nasm` and `ld`). Details for both, cross-building and the tests: [Build, run and test](#build-run-and-test).
 
+Qwen3-1.7B and Qwen3-4B use the same commands; the exporter reads the sharded checkpoints directly ([Supported models](#supported-models)):
+
+```bash
+python3 scripts/export_weights.py --model-dir models/qwen3-4b-bf16 --out models/qwen3-4b-q8_0.asmbin
+./build/a64/asm-llm -m models/qwen3-4b-q8_0.asmbin -p "Hello" -n 64
+```
+
 ---
 
 ## AArch64 vs llama.cpp
@@ -63,6 +70,40 @@ All thread counts, same measurement (this engine with the automatic kernel / lla
 
 Apple M5 (Linux VM): 4 threads 220.9 / 204.1, 8 threads 286.7 / 253.5, 12 threads 325.3 / 242.6.
 
+### Larger models: Qwen3-1.7B and Qwen3-4B
+
+Same method and date, real weights, Q8_0, this engine with the automatic kernel / llama.cpp, median of 3 rounds.
+
+Qwen3-1.7B:
+
+| Threads | Graviton2 | Graviton3 | Graviton4 | Graviton5 | x86 c7a | Apple M5 |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 10.0 / 10.1 | 11.5 / 14.5 | 14.3 / 15.0 | 16.9 / 18.5 | 14.2 / 11.4 | 27.5 / 30.0 |
+| 4 | | | | | 37.8 / 34.7 | 76.3 / 79.1 |
+| 8 | 60.6 / 54.9 | 65.7 / 76.6 | 83.0 / 74.3 | 97.3 / 73.1 | 39.4 / 39.7 | 114.3 / 107.3 |
+| 12 | | | | | | 128.7 / 107.3 |
+| 16 | 79.4 / 73.6 | 85.4 / 94.3 | 129.5 / 119.9 | 136.9 / 72.8 | 38.9 / 40.4 | |
+| 32 | 79.3 / 75.6 | 101.7 / 104.8 | 161.2 / 152.7 | 133.8 / 73.7 | | |
+| 48 | 78.8 / 73.5 | 112.8 / 110.6 | 153.5 / 145.9 | 130.1 / 74.1 | | |
+| 64 | 78.3 / 70.3 | 117.3 / 105.8 | 147.4 / 134.6 | 126.7 / 75.7 | | |
+
+Qwen3-4B:
+
+| Threads | Graviton2 | Graviton3 | Graviton4 | Graviton5 | x86 c7a | Apple M5 |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 4.3 / 4.3 | 4.8 / 6.2 | 6.0 / 6.4 | 7.3 / 7.7 | 5.6 / 4.7 | 12.4 / 13.1 |
+| 4 | | | | | 16.2 / 15.3 | 36.9 / 32.0 |
+| 8 | 26.5 / 24.6 | 28.6 / 34.8 | 32.6 / 31.9 | 42.3 / 32.4 | 17.6 / 17.5 | 52.4 / 47.8 |
+| 12 | | | | | | 57.4 / 48.8 |
+| 16 | 36.0 / 33.9 | 38.9 / 43.4 | 57.6 / 55.3 | 62.0 / 31.5 | 17.6 / 17.7 | |
+| 32 | 35.6 / 34.7 | 46.5 / 49.2 | 78.5 / 75.9 | 59.5 / 32.4 | | |
+| 48 | 36.0 / 34.2 | 52.6 / 52.8 | 71.9 / 71.8 | 58.8 / 33.1 | | |
+| 64 | 35.9 / 33.7 | 54.2 / 51.4 | 72.3 / 69.2 | 60.0 / 33.8 | | |
+
+The lead is smaller than on Qwen3-0.6B. At the best thread count of each engine this one is ahead by 5% / 4% (1.7B / 4B) on Graviton2, 6% / 3% on Graviton3, 6% / 3% on Graviton4, 81% / 83% on Graviton5 (two NUMA nodes; llama.cpp was not run under `numactl` here) and 20% / 18% on the M5. On the EPYC the two are level from 8 threads up. llama.cpp is faster at one thread on every ARM machine, and on Graviton3 up to 32 threads (next section). The kernel table was tuned on Qwen3-0.6B and has not been retuned for the larger models.
+
+Resident memory with a short prompt, measured on Graviton: Qwen3-1.7B 1.8 GB (2.2 GB with a kernel that copies the weights), Qwen3-4B 4.2 GB (4.7 GB).
+
 ### Method
 
 - Date: 2026-11-29. Both engines built on the machine they ran on, the same day.
@@ -79,6 +120,8 @@ Apple M5 (Linux VM): 4 threads 220.9 / 204.1, 8 threads 286.7 / 253.5, 12 thread
 - One thread, on every ARM machine: by 3% on Graviton2, 6% on Graviton3, under 1% on Graviton4 and Graviton5, 4% on the M5.
 - A few points at 2-4 threads: Graviton2 at 2 threads (50.1 vs 50.3), Graviton3 at 2 (67.6 vs 72.1) and 4 (117.3 vs 121.9), Graviton5 at 2 (88.8 vs 90.3).
 - x86 at 16 threads is a tie (103.4 vs 104.3).
+- Qwen3-1.7B and Qwen3-4B at one thread, on every ARM machine: by 1% and 0% on Graviton2, 26% and 29% on Graviton3, 5% and 7% on Graviton4, 9% and 5% on Graviton5, 9% and 6% on the M5.
+- Graviton3 (Neoverse V1) with the larger models: llama.cpp leads up to 32 threads (1.7B at 8 threads: 65.7 vs 76.6; at 16: 85.4 vs 94.3), and this engine only passes it from 48 threads (1.7B) or 64 (4B). The cause is not known yet. It is not SVE: on a c7g.4xlarge, llama.cpp built without SVE, and without SVE and i8mm (checked in the disassembly), ran 1.7B at one thread at 13.1 and 13.3 tok/s against 13.4 for the native build and 10.5 for the best kernel here.
 - The M5 numbers come from a Linux VM on a laptop with other work running. Treat them as indicative.
 - On Graviton4 the five kernels are within run-to-run noise of each other, so the kernel table entry for it rests on small differences.
 - llama.cpp was built without OpenMP. It also degrades badly when given more threads than cores (0.13 tok/s with 12 threads on 8 cores); that case is not in the table.
@@ -88,16 +131,42 @@ Apple M5 (Linux VM): 4 threads 220.9 / 204.1, 8 threads 286.7 / 253.5, 12 thread
 
 ## What is here
 
-1. The ARM64 engine (`aarch64/`): Qwen3-0.6B Q8_0 inference for AArch64 Linux in pure A64 assembly. Exact mode (`A64_EXACT=1`) gives output byte-identical to the x86 engine. Fast mode (the default) has five int8 matmul kernels and picks one at startup from the CPU model and thread count (`--kernel` overrides). It uses a `clone()` + `futex()` thread pool, copies the weights interleaved across nodes on NUMA machines, and takes its default thread count from a container's CPU quota. See [AArch64 port](#build-run-and-test) and [AArch64 vs llama.cpp](#aarch64-vs-llamacpp).
+1. The ARM64 engine (`aarch64/`): Qwen3 Q8_0 inference for AArch64 Linux in pure A64 assembly (Qwen3-0.6B, and the larger tied-embedding models 1.7B and 4B, see [Supported models](#supported-models)). Exact mode (`A64_EXACT=1`) gives output byte-identical to the x86 engine. Fast mode (the default) has five int8 matmul kernels and picks one at startup from the CPU model and thread count (`--kernel` overrides). It uses a `clone()` + `futex()` thread pool, copies the weights interleaved across nodes on NUMA machines, and takes its default thread count from a container's CPU quota. See [AArch64 port](#build-run-and-test) and [AArch64 vs llama.cpp](#aarch64-vs-llamacpp).
 2. A `--worker` mode on both engines: a framed protocol on stdin/stdout, specified in [aarch64/DESIGN.md](aarch64/DESIGN.md), "Worker mode".
 3. A Go HTTP front end for either engine: OpenAI-compatible chat completions with SSE streaming, `/healthz`, `/readyz`, `/metrics`. See [server/README.md](server/README.md).
 4. One `Dockerfile` that builds an `eval` image and a `server` image for linux/amd64 and linux/arm64, also as a single multi-arch tag. See [docker/README.md](docker/README.md).
 5. AWS ECS task and service files for either architecture (untested templates). See [deploy/aws/README.md](deploy/aws/README.md).
-6. The x86-64 engine (`01-qwen3-inference/`, `shared/`) from upstream, with two changes: on a CPU without AVX2, FMA or F16C it prints one error line and exits with status 4 instead of crashing; upstream's automatic thread count (one less than the CPUs in the affinity mask, at most 32) also respects a cgroup CPU quota.
+6. The x86-64 engine (`01-qwen3-inference/`, `shared/`) from upstream, with three changes: on a CPU without AVX2, FMA or F16C it prints one error line and exits with status 4 instead of crashing; upstream's automatic thread count (one less than the CPUs in the affinity mask, at most 32) also respects a cgroup CPU quota; a model file whose shape the engine cannot run, or that is shorter than its header says, is rejected at load time with one error line and exit status 2 (the same check and text as the ARM engine).
+7. Upstream's exporter (`scripts/export_weights.py`), extended: it reads sharded checkpoints (`model-0000N-of-0000M.safetensors`, with or without the index file), quantizes a block of rows at a time (peak RSS 148 MB on a full-size 4B checkpoint), and refuses models the format cannot hold, such as the untied LM head of Qwen3-8B and larger. Its output for Qwen3-0.6B is byte-identical to upstream's exporter (`make test-export`).
 
 On AWS Graviton2 to Graviton5 the ARM engine decodes faster than llama.cpp from 8 threads up on every generation, by 16-24% at the best thread count on Graviton2-4 and by 66% on Graviton5. llama.cpp is still slightly faster at one thread. Numbers and method: [AArch64 vs llama.cpp](#aarch64-vs-llamacpp). What was tested and what was not: [Verification](#verification).
 
-With the worker mode, the CPU check and the quota cap the x86 binary is 18,872 B, up from upstream's 15,064 B. The AArch64 fast binary is 31,432 B, the exact one 22,800 B.
+With the worker mode, the CPU check, the quota cap and the model checks the x86 binary is 20,296 B, up from upstream's 15,064 B. The AArch64 fast binary is 33,256 B, the exact one 24,240 B.
+
+### Supported models
+
+Qwen3 dense text models with tied embeddings. All share the vocabulary (151,936), head_dim 128, RMSNorm eps 1e-6, RoPE theta 1e6 and SiLU; the engines read every dimension from the `.asmbin` header.
+
+| Model | Shape (dim / hidden / layers / heads / KV heads) | `.asmbin` v2 (default) | v1 (`--scale-dtype fp32`) | Status |
+|---|---|---:|---:|---|
+| [Qwen3-0.6B](https://huggingface.co/Qwen/Qwen3-0.6B) | 1024 / 3072 / 28 / 16 / 8 | 643,469,504 B | 680,718,528 B | verified on hardware (Graviton2-5, Apple M5, EPYC) |
+| [Qwen3-1.7B](https://huggingface.co/Qwen/Qwen3-1.7B) | 2048 / 6144 / 28 / 16 / 8 | 1,838,448,832 B | 1,945,977,024 B | verified on hardware with the real weights (Graviton2-5, Apple M5, EPYC) |
+| [Qwen3-4B](https://huggingface.co/Qwen/Qwen3-4B) | 2560 / 9728 / 36 / 32 / 8 | 4,284,422,336 B | 4,535,814,336 B | verified on hardware with the real weights (Graviton2-5, Apple M5, EPYC) |
+| Qwen3-8B and larger | untied LM head | - | - | not supported: the exporter and the engines refuse them |
+
+"Verified on synthetic shapes" means: random-weight models with the 1.7B and 4B structure at reduced width (36 layers, 32 query / 8 KV heads with a query width larger than `dim`, head_dim 128 with 28 layers, row lengths that are not multiples of 128), byte-identical between the x86 engine and ARM exact mode and across all ARM fast kernels and thread counts; a model file larger than 4 GiB with its tensors above the 2^32-byte mark; and a full-size random-weight Qwen3-4B checkpoint (three BF16 shards, 8 GB) exported to a 4,283,449,344-byte file (the real tokenizer makes it 4,284,422,336) that the x86 engine and ARM exact mode run to the same bytes, and every ARM fast kernel to the same bytes as each other. The real Qwen3-1.7B and Qwen3-4B weights were then run on hardware, see [Larger models](#larger-models-qwen3-17b-and-qwen3-4b) and [Verification](#verification); `scripts/verify_real_model.sh` is the procedure (prompts, hashes to compare between machines, optional comparison with llama.cpp).
+
+Export a sharded checkpoint the same way as a single file (the directory holds `config.json`, `tokenizer.json` and `model-0000N-of-0000M.safetensors`; `model.safetensors.index.json` is used when present):
+
+```bash
+hf download Qwen/Qwen3-1.7B --include "*.json" "*.safetensors" --local-dir models/qwen3-1.7b-bf16
+python3 scripts/export_weights.py --model-dir models/qwen3-1.7b-bf16 --out models/qwen3-1.7b-q8_0.asmbin
+scripts/verify_real_model.sh -e build/a64/exact/asm-llm -m models/qwen3-1.7b-q8_0.asmbin   # hashes to compare with x86
+```
+
+Memory. The weights are mapped from the file and every page is read for each token, so the resident size is about the file size, plus the KV cache as the context fills (224 KiB per position for 0.6B and 1.7B, 288 KiB for 4B: 448, 448 and 576 MiB at the default `-c 2048`), plus a few MB. The ARM fast build adds the embedding once more (165, 331 and 413 MB) when it copies the weights (kernels `il16sdot` / `il8mmla`, or the NUMA copy, see [Kernel selection](#kernel-selection)). Estimates for a full context of 2048: Qwen3-0.6B 1.1 GB (1.3 GB with the copy; measured 631 / 849 MB with a short prompt), Qwen3-1.7B 2.3 GB (2.6 GB), Qwen3-4B 4.9 GB (5.3 GB). The exporter peaked at 148 MB RSS on a full-size random-weight 4B checkpoint (Qwen's real tokenizer adds some tens of MB) and needs the output's size in free disk.
+
+Limits checked when a model loads (both engines, one `error:` line and exit status 2): tied embeddings and the QK-norm flag present; `dim` and `hidden_dim` multiples of 32; head_dim a multiple of 32; `n_heads` a multiple of `n_kv_heads`; no matrix row longer than 16,384 values (`dim`, `hidden_dim`, `n_heads * head_dim`); at most 255 layers; a vocabulary that holds the Qwen3 special tokens; every tensor inside the file. The `.asmbin` header stores section offsets, the layer stride and the file size as 64-bit values, so files over 4 GiB need no format change (the Qwen3-4B v2 file is 10.5 MB under 2^32 bytes, its v1 file 240 MB over).
 
 ---
 
@@ -168,6 +237,7 @@ On x86-64 the A64 tests run the A64 binaries under `qemu-aarch64` and record the
 - `test-numa-a64`, `test-rss-a64`: NUMA copy and released pages. `test-cpus-a64`: usable-CPU rule and quota parsing.
 - `test-tp-stress-a64-all`: thread pool. `test-worker-a64`: worker protocol. `test-server`: HTTP front end with the A64 engine.
 - `check-a64-clang`: every A64 source assembles with clang.
+- `test-bigfile`: a model file larger than 4 GiB (sparse) on the x86 engine, exact mode and every fast kernel. `test-export`: the exporter on fabricated single-file and sharded checkpoints, byte-identical to upstream's exporter.
 
 x86 targets: `make test-math` and `python3 scripts/test_math.py build/test_math` (math kernels), `make test-threads-x86` (automatic thread count with the quota cap), `make test-worker-x86` and `make test-server-x86` (worker protocol and front end with the x86 engine).
 
@@ -178,7 +248,7 @@ make golden-pack                                          # x86-64: -> build/gol
 make test-a64-native GOLDEN=/path/to/golden-a64.tar.gz    # aarch64: every a64 suite, one PASS/FAIL/SKIP line each
 ```
 
-`test-a64-native` unpacks the tarball into `build/golden-native/`, runs `test-kernels-a64`, `test-cpus-a64`, `test-e2e-a64`, `test-fast-a64`, `test-rt-a64`, `test-numa-a64`, `test-tune-a64`, `test-repack-e2e-a64`, `test-tp-stress-a64-all`, `test-worker-a64`, `test-rss-a64` and `test-server` (if Go is installed), records nothing and exits non-zero if any suite fails (logs in `build/native-logs/`; `NATIVE_SUITES="e2e rt"` runs a subset). Checks that need qemu (the `-strace` trace of `set_mempolicy`, a `-cpu neoverse-n1` runner without i8mm) print `SKIP`; on a CPU without i8mm the `il8mmla` kernel and the smmla tunables are left out.
+`test-a64-native` unpacks the tarball into `build/golden-native/`, runs `test-kernels-a64`, `test-cpus-a64`, `test-e2e-a64`, `test-fast-a64`, `test-rt-a64`, `test-numa-a64`, `test-tune-a64`, `test-repack-e2e-a64`, `test-tp-stress-a64-all`, `test-worker-a64`, `test-rss-a64`, `test-server` (if Go is installed), `test-bigfile` and `test-export` (in a git checkout only), records nothing and exits non-zero if any suite fails (logs in `build/native-logs/`; `NATIVE_SUITES="e2e rt"` runs a subset). Checks that need qemu (the `-strace` trace of `set_mempolicy`, a `-cpu neoverse-n1` runner without i8mm) print `SKIP`; on a CPU without i8mm the `il8mmla` kernel and the smmla tunables are left out.
 
 ### Worker mode, server, images, AWS
 
@@ -215,6 +285,10 @@ What was run, and where. The list describes the runs of 2026-11-29 on the code a
 
 Comparisons against Python and PyTorch references are upstream's and are documented upstream. The checks here compare the engines with each other: the A64 exact mode and the x86 engine give byte-identical output, and fast mode is checked against exact mode.
 
+Larger models, synthetic shapes, on the x86 development host (2 cores, AVX2; A64 under `qemu-aarch64`): every suite named in [Tests](#tests) passes with the 1.7B- and 4B-shaped synthetic models in the matrix, `test-bigfile` and `test-export` pass, and a full-size random-weight Qwen3-4B checkpoint (three BF16 shards) exports in 34 s with a peak RSS of 148 MB to a 4,283,449,344-byte file that the x86 engine and ARM exact mode run to the same bytes (and the five fast kernels and the NUMA copy to the same bytes as each other).
+
+Larger models, real weights (2026-11-29): exact mode on Graviton2, 3, 4 and 5 and in the M5 Linux VM and the x86 engine on the EPYC give the same output for Qwen3-0.6B, 1.7B and 4B (48 tokens, 8 threads; exact mode also at 32 threads on the Gravitons). In fast mode every kernel, with the NUMA copy on and off, gives the same bytes as every other on each Graviton. The real Qwen3-4B v2 file is under 2^32 bytes, so files over 4 GiB are covered by `test-bigfile` only. The code as published was then checked once more on Graviton2, 3, 4 and 5 (c6g, c7g and c8g `.4xlarge`, c9g.16xlarge) and the EPYC: the same hashes for all three models, `make test-a64-native` with the `bigfile` suite added (thirteen suites pass; `export` needs a git checkout and is skipped from a source tarball), and on the EPYC the x86 targets plus the over-4-GiB file test for the x86 engine. `test-export` itself ran on the x86 development host only.
+
 Not tested:
 
 - The ECS deployment in `deploy/aws/`: never applied to an AWS account.
@@ -229,7 +303,7 @@ Not tested:
 
 ## Upstream
 
-The x86-64 engine, the `.asmbin` format, the exporter, the bare-metal OS, the trainer and phases 04 and 05 are the work of [alesha-pro/llm.asm](https://github.com/alesha-pro/llm.asm) (MIT). Their sources are in this repository unchanged apart from the x86 engine changes listed above, and this repository follows upstream's `main`. Upstream keeps its `main` to x86-64 and asks for ports and wrappers to live in their own repositories ([CONTRIBUTING.md](CONTRIBUTING.md)), which is why the ARM64 engine, the server and the images live here.
+The x86-64 engine, the `.asmbin` format, the exporter, the bare-metal OS, the trainer and phases 04 and 05 are the work of [alesha-pro/llm.asm](https://github.com/alesha-pro/llm.asm) (MIT). Their sources are in this repository unchanged apart from the x86 engine and exporter changes listed above (the model checks are in `shared/transformer.asm`, which the bare-metal OS shares), and this repository follows upstream's `main`. Upstream keeps its `main` to x86-64 and asks for ports and wrappers to live in their own repositories ([CONTRIBUTING.md](CONTRIBUTING.md)), which is why the ARM64 engine, the server and the images live here.
 
 For the bare-metal OS, the trainer, the hypervisor and eBPF work, their benchmarks and screenshots, see the upstream README and the per-phase READMEs below. The sizes and results in this table are upstream's claims for upstream's builds.
 

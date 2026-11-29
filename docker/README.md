@@ -56,17 +56,47 @@ them.
 ## Weights
 
 The build never downloads weights unless asked. Give it a directory with the
-Qwen3-0.6B Hugging Face files:
+Hugging Face files of a Qwen3 model with tied embeddings: Qwen3-0.6B (the
+default everywhere), Qwen3-1.7B or Qwen3-4B, i.e. `config.json`,
+`tokenizer.json` and either `model.safetensors` or the shards
+`model-0000N-of-0000M.safetensors` (with or without
+`model.safetensors.index.json`):
 
 ```bash
 hf download Qwen/Qwen3-0.6B config.json model.safetensors tokenizer.json \
   --local-dir models/qwen3-0.6b-bf16
+hf download Qwen/Qwen3-1.7B --include "*.json" "*.safetensors" --local-dir models/qwen3-1.7b-bf16
 ```
 
 or a directory holding exactly one already exported `.asmbin`. The directory
 is passed as a named build context (`--build-context hf-weights=DIR`), so it
 is not part of the main build context. `--build-arg HF_DOWNLOAD=1` fetches
-the three files from huggingface.co inside the build instead.
+the files of `HF_REPO` (default `Qwen/Qwen3-0.6B`) from huggingface.co
+inside the build instead: `config.json`, `tokenizer.json`, then the shards
+listed in `model.safetensors.index.json` when the repository has one, else
+`model.safetensors` (`HF_ENDPOINT` in `docker/export_weights.sh` selects a
+mirror). Qwen3-8B and larger have an untied LM head and are refused by the
+exporter.
+
+### Images for another model
+
+Tags follow the pattern `eval-<model>` / `server-<model>`, e.g.
+`eval-qwen3-1.7b`. Set `MODEL_NAME` so the server reports the right model id
+(`/v1/models`, the `model` field of responses):
+
+```bash
+make image-eval   WEIGHTS=models/qwen3-1.7b-bf16 TAG=qwen3-1.7b                        # -> asm-llm:qwen3-1.7b-eval
+make image-server WEIGHTS=models/qwen3-1.7b-bf16 TAG=qwen3-1.7b MODEL_NAME=qwen3-1.7b
+make image-server-multi WEIGHTS=models/qwen3-4b-bf16 MODEL_NAME=qwen3-4b IMAGE=registry.example.com/llm.asm:server-qwen3-4b
+docker buildx build --platform linux/amd64,linux/arm64 --target eval \
+  --build-arg HF_DOWNLOAD=1 --build-arg HF_REPO=Qwen/Qwen3-1.7B \
+  -t registry.example.com/llm.asm:eval-qwen3-1.7b --push .
+```
+
+The images carry the weights: about 1.8 GB per platform for Qwen3-1.7B and
+4.3 GB for Qwen3-4B. None has been built yet for a model other than
+Qwen3-0.6B (`docker/export_weights.sh` itself was run with sharded and
+single-file directories and with a download from a local mirror).
 
 ## Build
 
@@ -103,7 +133,9 @@ docker buildx build --platform linux/amd64,linux/arm64 --target server \
 ```
 
 Other build arguments: `SCALE_DTYPE` (`fp16` default, `fp32` for `.asmbin`
-v1), `HF_REPO` (`Qwen/Qwen3-0.6B`), `HF_REVISION` (`main`).
+v1), `HF_REPO` (`Qwen/Qwen3-0.6B`), `HF_REVISION` (`main`), `MODEL_NAME`
+(`qwen3-0.6b`, server image only). `make` passes `HF_REPO` and `MODEL_NAME`
+when they are set.
 
 ## Run the eval image
 
@@ -155,7 +187,19 @@ copy. The copy also adds load time: 0.18-0.37 s instead of 0.08-0.15 s for a
 The KV cache is an anonymous mapping sized for the full context (`-c`,
 `CTX_LEN`, default 2048: about 470 MB for Qwen3-0.6B); its pages become
 resident as the context fills, so a long conversation adds up to that much
-to the numbers above. The ECS template in [deploy/aws](../deploy/aws/README.md)
+to the numbers above.
+
+Larger models (estimates, not measured: the mapped file, plus the KV cache
+at the default context of 2048, plus the embedding again when the weights
+are copied):
+
+| model | no copy, short prompt | no copy, full context | with copy, full context |
+|---|---:|---:|---:|
+| Qwen3-1.7B | 1.9 GB | 2.3 GB | 2.6 GB |
+| Qwen3-4B | 4.3 GB | 4.9 GB | 5.3 GB |
+
+Give the container that much memory (for example `--memory 3g` / `6g`, and
+raise the ECS template's reservation). The ECS template in [deploy/aws](../deploy/aws/README.md)
 reserves 2048 MiB.
 
 ## Run the server image

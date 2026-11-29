@@ -90,7 +90,7 @@ Every flag has an environment variable; the flag wins.
 | `-engine` | `ENGINE_PATH` | `/asm-llm` | engine binary |
 | `-engine-run` | `ENGINE_RUN` | empty | runner prefix (e.g. qemu) |
 | `-model` | `MODEL_PATH` | `/model/model.asmbin` | model file |
-| `-model-name` | `MODEL_NAME` | `qwen3-0.6b` | model id in the API |
+| `-model-name` | `MODEL_NAME` | `qwen3-0.6b` | model id in the API (`/v1/models`, the `model` field); set it when serving another model, e.g. `MODEL_NAME=qwen3-4b` |
 | `-threads` | `THREADS` | 0 | engine `-t`, 0..64; 0 = automatic (usable CPUs - 1, at most 32), see below (always passed to the engine as `-t`) |
 | `-ctx` | `CTX_LEN` | 2048 | engine `-c` (capped by the model's max sequence length) |
 | `-queue` | `QUEUE_SIZE` | 4 | waiting requests |

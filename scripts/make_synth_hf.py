@@ -13,11 +13,11 @@ Weights are BF16 (or --dtype F16 / F32), deterministic for a given --seed and
 shape, so the single-file and sharded variants of a shape hold the same bytes.
 
 Usage:
-  make_synth_hf.py --out DIR [--shape tiny|s4|q17|q4] [--shards N] [--no-index]
+  make_synth_hf.py --out DIR [--shape tiny|s4|q06|q17|q4] [--shards N] [--no-index]
                    [--lm-head] [--untied] [--dtype BF16|F16|F32] [--seed N]
 
-Shapes: tiny/s4 are small (seconds); q17 and q4 are full Qwen3-1.7B / Qwen3-4B
-sizes (4 / 8 GB of BF16 written in streaming fashion; the 4B export is > 4 GiB).
+Shapes: tiny/s4 are small (seconds); q06, q17 and q4 are full Qwen3-0.6B / 1.7B / 4B
+sizes (1.5 / 4 / 8 GB of BF16, written a block of rows at a time).
 """
 
 import argparse
@@ -36,6 +36,7 @@ SHAPES = {
     # dim, hidden, layers, heads, kv_heads, head_dim
     "tiny": dict(dim=64, hidden=96, layers=2, heads=4, kv_heads=2, head_dim=32),
     "s4": dict(dim=160, hidden=608, layers=4, heads=8, kv_heads=2, head_dim=32),
+    "q06": dict(dim=1024, hidden=3072, layers=28, heads=16, kv_heads=8, head_dim=128),
     "q17": dict(dim=2048, hidden=6144, layers=28, heads=16, kv_heads=8, head_dim=128),
     "q4": dict(dim=2560, hidden=9728, layers=36, heads=32, kv_heads=8, head_dim=128),
 }

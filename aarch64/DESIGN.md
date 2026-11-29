@@ -135,6 +135,12 @@ References are recorded on x86 only, and every comparison is by bytes:
    timing lines and three kernel-test vectors with random inputs differ).
    All four items were run on 2026-11-29 before merging upstream 47808f6 and
    again after it.
+5. Larger models (see "Model shapes and the larger Qwen3 models"): the
+   matrix of item 2 includes models with the Qwen3-1.7B and Qwen3-4B
+   structure and the load-time shape errors; `make test-bigfile` runs a model
+   file larger than 4 GiB; `make test-export` checks the exporter. The
+   real Qwen3-1.7B and Qwen3-4B weights were run on Graviton2-5, the M5 and
+   the EPYC: same exact-mode output everywhere, all fast kernels identical.
 
 Native test runs: `make golden-pack` (x86) writes `build/golden-a64.tar.gz`
 with `golden/` (kernel vectors), `golden-e2e/` (recordings and synthetic
@@ -279,9 +285,12 @@ never x18). Callers (`transformer_forward`, `main.s`) rely on nothing else.
 ### End-to-end comparison (`aarch64/tests/e2e.py`)
 
 - `make golden-e2e-x86` (x86 host: nasm, AVX2): `gen_synth_model.py` writes
-  six models (shapes s1 dim64/4h/2kv/hd32/2L, s2 dim96/3h/1kv/hd64/3L with
-  boosted EOS rows, s3 dim32/2h/2kv/hd32/1L; each v1 fp32 and v2 fp16 scales;
-  real 151936 vocab, synthesized BPE tokenizer) plus broken files into
+  ten models (shapes s1 dim64/4h/2kv/hd32/2L, s2 dim96/3h/1kv/hd64/3L with
+  boosted EOS rows, s3 dim32/2h/2kv/hd32/1L, s4 dim160/hidden608/32h/8kv/
+  hd32/36L (Qwen3-4B structure), s5 dim512/hidden1536/4h/2kv/hd128/28L
+  (Qwen3-1.7B structure); each v1 fp32 and v2 fp16 scales; real 151936
+  vocab, synthesized BPE tokenizer) plus broken files (bad magic / version,
+  and 16 header edits of s1 that the shape check must reject) into
   `build/golden-e2e/models/`, then records the x86 binary over the matrix
   (argv, stdin, stdout, stderr, exit code, `--dump-logits` file) into
   `build/golden-e2e/{MANIFEST.json,cases/}`. `make golden-e2e-pack` ->
@@ -1097,7 +1106,106 @@ Graviton3 (67.6 against 72.1) and Graviton5 (88.8 against 90.3; Graviton2
 121.9). The x86 engine ties at 16 threads. On every ARM machine this engine
 is ahead from 8 threads up.
 
+## Model shapes and the larger Qwen3 models
+
+Both engines take every dimension from the `.asmbin` header; nothing in the
+forward pass, the kernels, the thread pool or the worker protocol is sized
+for Qwen3-0.6B. Audit for Qwen3-1.7B (dim 2048, hidden 6144, 28 layers,
+16/8 heads) and Qwen3-4B (dim 2560, hidden 9728, 36 layers, 32/8 heads,
+q_dim 4096 > dim), both engines:
+
+- File offsets and sizes: the header stores the section offsets, the layer
+  stride and the file size as u64 (only the dimensions are u32); both
+  loaders add them to the mapping base with 64-bit arithmetic, `fstat`'s
+  64-bit `st_size` is the mmap length, and every `row * stride`, `layer *
+  stride` and KV-cache product is a 64-bit multiply. The Qwen3-4B v2 file
+  (4,284,422,336 B) is just under 2^32 bytes, the v1 file over it; offsets
+  above 2^31 occur in both. Nothing needed a change.
+- q / k / v widths: the fused Q+K+V matmul uses M = q_dim + 2 kv_dim and
+  K = dim; o_proj uses M = dim, K = q_dim; the attention reads
+  `n_heads * head_dim` from buf_q. Arena buffers are sized from q_dim and
+  kv_dim. Already correct for q_dim != dim (0.6B has q_dim 2048 > dim 1024).
+- Fused matmuls assume q/k/v and gate/up are contiguous in the file. The
+  exporter pads each matrix to 64 bytes, so this holds when every matrix
+  size is a multiple of 64: true whenever head_dim and hidden_dim are
+  multiples of 32 (the row stride K + K/16 or K + K/8 is even), which the
+  load check enforces.
+- Row alignment: v2 row strides of Qwen3-4B (2720 for K = 2560, 10336 for
+  K = 9728) are multiples of 32, not 64; every kernel loads weights with
+  unaligned loads (x86 `vmovdqu`, A64 `ldp`/`ld1`), and the kernel tests
+  already covered strides that are not even multiples of 32 (K = 1056).
+- K multiples: the exact kernels (x86 and A64) do 128-value steps plus a
+  32-value tail, the fast kernels likewise; K = 2048 / 2560 / 4096 / 6144 /
+  9728 are all multiples of 128, the synthetic shapes use K = 160 and 608
+  to keep the tail paths covered. The activation buffer `q8_xq` holds
+  Q8_MAX_K = 16384 values on both engines: enough for every Qwen3 up to 4B
+  (largest K 9728); larger K is now refused at load time instead of
+  overrunning the buffer.
+- Thread pool: rows (x86 static ceil(M/N), A64 claim word with M < 2^23)
+  and heads (32 for 4B) are 64-bit counts; M up to 151,936.
+- Copy table (`q8il.inc`, 1024 entries): 4 matrices per layer plus the LM
+  head, 145 for 36 layers. A full table would only skip the copy (same
+  bytes); the load check caps layers at 255 so that it never fills.
+- KV cache: `n_layers * max_seq * kv_dim * 4` per K and V, anonymous,
+  64-bit size (4B at the default context of 2048: 576 MiB together).
+- Worker protocol: no field depends on the model size beyond u32 vocab,
+  context length and token ids.
+- Exporter: read only `model.safetensors`; wrote untied models as if
+  tied (the header flag was cleared but the engines ignored it); held whole
+  tensors and several float32 temporaries in memory (several GB for the 4B
+  embedding). Now: shards via each shard's own header (index file
+  optional and cross-checked), row-block streaming (peak RSS 148 MB for a
+  full-size 4B checkpoint), refusal of untied, non-Qwen3, rope-scaled,
+  sliding-window and out-of-limit configs. Output for 0.6B byte-identical.
+
+`model_check` (shared/transformer.asm, aarch64/transformer.s) runs in
+`model_init` after the magic / version check; on failure `model_init`
+unmaps the file and returns -5 and `main` prints the check's line on stderr
+and exits with status 2 (other load failures keep "error: failed to load
+.asmbin model", status 2). Checks, in order, with identical text on both
+engines:
+
+| check | message |
+|---|---|
+| header file size <= actual size | `error: model file is shorter than its header says (truncated or incomplete copy)` |
+| `HDR_FLAG_TIED_EMB` set | `error: model has an untied lm_head (tie_word_embeddings false), which is not supported` |
+| `HDR_FLAG_QK_NORM` set | `error: model header lacks the QK-norm flag: not a Qwen3 .asmbin` |
+| hash mask = 2^19 - 1 | `error: tokenizer merge table is not 2^19 slots` |
+| no zero dimension, vocab or max_seq | `error: model header has a zero dimension` |
+| n_layers <= 255 | `error: model has more than 255 layers` |
+| dim, hidden_dim % 32 = 0 | `error: dim and hidden_dim must be multiples of 32` |
+| head_dim % 32 = 0 (saxpy / rope / rmsnorm steps) | `error: head_dim must be a multiple of 32` |
+| n_heads % n_kv_heads = 0 | `error: n_heads must be a multiple of n_kv_heads` |
+| dim, hidden_dim, q_dim <= 16384 | `error: dim, hidden_dim and n_heads*head_dim must be at most 16384` |
+| vocab > 151668, EOS ids < vocab | `error: vocab_size is too small for the Qwen3 special tokens` |
+| layer_stride >= one layer's tensors | `error: layer_stride is smaller than one layer's tensors` |
+| tokenizer header, embedding, layers, final norm inside the file | `error: a tensor in the model header lies outside the file` |
+
+None of this is in the per-token path: the kernels' objects (`matmul.o`,
+`threads.o`, `math.o`) assemble to the same `.text` as before on both
+architectures, and `transformer_forward` / `gqa_attn_range` to the same
+instructions (only their addresses moved).
+
+Tests: e2e cases `s4*`, `s5*`, `tdet-s4-*`, `tdet-s5-*` (all suites that
+run the e2e matrix: exact, fast, rt with every kernel, NUMA copy, repack),
+`err-shape-*` (one per check); kernel tests with K = 608, 2560, 4096, 6144
+and 9728; `make test-bigfile` (`tests/bigfile_test.py`: a sparse 4.3 GB copy
+of synth-s1-v2 with the embedding straddling 2^32 and the layers above it,
+x86, exact and every fast kernel plus the NUMA copy, identical to the
+original; the copy cut short is rejected); `make test-export`
+(`scripts/test_export.py` on checkpoints from `scripts/make_synth_hf.py`).
+`scripts/make_synth_hf.py --shape q4 --shards 3` writes a full-size
+random-weight Qwen3-4B checkpoint (8 GB BF16) for an end-to-end export and
+run outside the test suites. `scripts/verify_real_model.sh` is the
+procedure for real weights.
+
 ## Not tested, or open
+
+- Kernel choice for Qwen3-1.7B and Qwen3-4B: the kernel table was tuned
+  with Qwen3-0.6B, where a layer's weights are a third of 4B's, and has not
+  been retuned. On Graviton3 llama.cpp is faster on the larger models up to
+  32 threads (26-29% at one thread); the cause is open. It is not SVE:
+  llama.cpp built without SVE and i8mm is as fast as its native build.
 
 - cgroup v1 hosts: the `/proc/self/cgroup` walk is covered there by fake trees
   only. On cgroup v2 it was confirmed on hardware before the merge of
