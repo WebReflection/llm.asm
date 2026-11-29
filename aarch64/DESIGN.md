@@ -296,7 +296,7 @@ collapsing from ~250 to 4.4 tok/s at `-t 18` on 18 vCPUs):
    `A64_SPIN_LIMIT` polls or a time budget measured with the generic timer
    (`cntvct_el0`, frequency from `cntfrq_el0`), whichever comes first, so the
    bound does not depend on how long `isb` takes on a given core: workers
-   `A64_SPIN_US` (default 50 us), main join `A64_JOIN_SPIN_US` (default 50 us).
+   `A64_SPIN_US` (default 500 us), main join `A64_JOIN_SPIN_US` (default 500 us).
 3. **Main-thread join sleep path**: after its spin budget the main thread
    blocks on a second futex word (`tp_join.JOIN_WORD`) that the thread
    completing the job wakes.
@@ -510,7 +510,7 @@ uses head_dim in {32, 64, 96, 128}.
 
 ### Tuning knobs (assemble time; Makefile passes `--defsym`)
 
-`A64_SPIN_LIMIT` (1000000), `A64_SPIN_US` (50), `A64_JOIN_SPIN_US` (50),
+`A64_SPIN_LIMIT` (1000000), `A64_SPIN_US` (500), `A64_JOIN_SPIN_US` (500),
 `A64_STATIC_PARTITION` (0), `A64_MM_CHUNK_MIN` (16), `A64_CHUNKS_PER_THREAD`
 (4), `A64_ATTN_CHUNK` (1). `make ... NAME=value` for the main build (a stamp
 file rebuilds `threads.o` when the set changes); the `build/a64/tiny/`
@@ -522,6 +522,13 @@ compared (decode tok/s at -t 2/4/8/16: 20 us flattest when oversubscribed,
 300 us collapses to 0.5x; 50 us within noise of the best at -t 2 and close to
 flat beyond the core count); chunk minimum 8/16/32 and chunks-per-thread
 2/4/8 were within noise. They must be re-tuned natively.
+
+Native correction (Graviton2, reported measurement, not reproduced here): with
+the 50 us spin budgets decode throughput collapsed at 56-64 threads (56 tok/s,
+against 190 tok/s with 500 us), and 500 us was no worse at 32 threads. Both
+spin defaults are now 500 us. Note the qemu result above (300 us halving
+throughput when oversubscribed): with more threads than cores the longer spin
+can cost; that case was not measured natively.
 
 ### Deviations from the pre-phase-4 plan / from x86
 

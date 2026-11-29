@@ -52,8 +52,10 @@
 // first: A64_SPIN_LIMIT polls (ldar + isb), or a time budget measured with the
 // generic timer (cntvct_el0 / cntfrq_el0), so the default does not depend on
 // how long `isb` takes on a given core:
-//   A64_SPIN_US       worker waiting for the next job        (default 50 us)
-//   A64_JOIN_SPIN_US  main thread waiting for a done slot    (default 50 us)
+//   A64_SPIN_US       worker waiting for the next job        (default 500 us)
+//   A64_JOIN_SPIN_US  main thread waiting for a done slot    (default 500 us)
+//                     (500, not 50: on Graviton2 at 56-64 threads 50 us gave
+//                     56 tok/s against 190 with 500; 500 was no worse at 32)
 //   A64_SPIN_LIMIT    poll-count cap for both                (default 1000000;
 //                     the tiny-spin test builds use 2 to force the futex paths;
 //                     0 = straight to the futex path after one poll)
@@ -62,10 +64,10 @@
         .equ    A64_SPIN_LIMIT, 1000000
         .endif
         .ifndef A64_SPIN_US
-        .equ    A64_SPIN_US, 50
+        .equ    A64_SPIN_US, 500
         .endif
         .ifndef A64_JOIN_SPIN_US
-        .equ    A64_JOIN_SPIN_US, 50
+        .equ    A64_JOIN_SPIN_US, 500
         .endif
 
 // Work distribution. Default: dynamic chunk claiming -- every participant

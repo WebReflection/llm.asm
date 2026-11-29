@@ -323,8 +323,8 @@ $(A64_VDIR)/matmul_t-v%.o: $(A64_VDIR)/matmul-v%.o
 
 # Thread-pool knobs (assemble time, defaults in threads.s; DESIGN.md "Tuning knobs"):
 #   A64_SPIN_LIMIT=N         poll-count cap, workers and join (default 1000000)
-#   A64_SPIN_US=N            worker spin budget, microseconds (default 50)
-#   A64_JOIN_SPIN_US=N       main-thread join spin budget, microseconds (default 50)
+#   A64_SPIN_US=N            worker spin budget, microseconds (default 500)
+#   A64_JOIN_SPIN_US=N       main-thread join spin budget, microseconds (default 500)
 #   A64_STATIC_PARTITION=1   x86 static per-tid partition instead of dynamic claiming
 #   A64_MM_CHUNK_MIN=N       min rows per matmul chunk (default 16)
 #   A64_CHUNKS_PER_THREAD=N  target matmul chunks per thread (default 4)
