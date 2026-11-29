@@ -201,7 +201,7 @@ Phase 2 compiles the exact same `shared/math.asm`, `shared/matmul.asm`, `shared/
 
 ## Qwen3.5-2B
 
-Qwen3.5-2B is a hybrid model: 18 Gated DeltaNet layers (linear attention with a recurrent state and a short causal convolution) and 6 full-attention layers with an output gate and partial RoPE, tied embeddings, 248k vocabulary. It runs on a second kernel that is selected at build time, like `FAST_Q8`: `make os-qwen35` (equivalent to `make os MODEL_ARCH=qwen35`) assembles the shared sources with `-DQWEN35=1` and writes `build/asm-llm-os-qwen35.elf` (28,680 bytes). The default build is unchanged: it produces the same 24,252-byte kernel as before, byte for byte, and reads `.asmbin` v1/v2. The qwen35 kernel reads only `.asmbin` v3 (layout in [scripts/ASMBIN_V3.md](../scripts/ASMBIN_V3.md)) and rejects other versions.
+Qwen3.5-2B is a hybrid model: 18 Gated DeltaNet layers (linear attention with a recurrent state and a short causal convolution) and 6 full-attention layers with an output gate and partial RoPE, tied embeddings, 248k vocabulary. It runs on a second kernel that is selected at build time, like `FAST_Q8`: `make os-qwen35` (equivalent to `make os MODEL_ARCH=qwen35`) assembles the shared sources with `-DQWEN35=1` and writes `build/asm-llm-os-qwen35.elf` (29,768 bytes). The default build is unchanged: it produces the same 25,404-byte kernel as before, byte for byte, and reads `.asmbin` v1/v2. The qwen35 kernel reads only `.asmbin` v3 (layout in [scripts/ASMBIN_V3.md](../scripts/ASMBIN_V3.md)) and rejects other versions.
 
 ```bash
 # Export (Qwen3.5 is detected from config.json and written as v3, about 2.0 GB)
@@ -234,7 +234,7 @@ Limits:
 - Needs 4 GiB of guest RAM.
 - Prefill is not batched.
 - Tested at positions up to about 190. Sampling with `temp` > 0 was not tested for this model.
-- `FAST_Q8=1` (the default) is the configuration that was tested.
+- `FAST_Q8=1` (the default) is the configuration that was tested. `FAST_Q8=0` builds and links but was not run on the model.
 
 ---
 
