@@ -151,18 +151,20 @@ def chosen(runner, binary, model, extra):
 
 # (MIDR_EL1, -t, expected kernel) with i8mm present (qemu -cpu max)
 SEL_CASES = [
-    ("0x413fd0c1", 1, "r1legacy"), ("0x413fd0c1", 32, "r1legacy"), ("0x413fd0c1", 64, "r1legacy"),
-    ("0x411fd401", 1, "il16sdot"), ("0x411fd401", 8, "il16sdot"), ("0x411fd401", 9, "r2pf512"),
-    ("0x411fd401", 64, "r2pf512"),
-    ("0x410fd4f1", 1, "il8mmla"), ("0x410fd4f1", 64, "il8mmla"),
-    ("0x410fd840", 1, "il16sdot"), ("0x410fd840", 2, "il16sdot"), ("0x410fd840", 3, "r1none"),
+    ("0x413fd0c1", 1, "il16sdot"), ("0x413fd0c1", 16, "il16sdot"), ("0x413fd0c1", 17, "r1legacy"),
+    ("0x413fd0c1", 64, "r1legacy"),
+    ("0x411fd401", 1, "il16sdot"), ("0x411fd401", 8, "il16sdot"), ("0x411fd401", 9, "il16sdot"),
+    ("0x411fd401", 64, "il16sdot"),
+    ("0x410fd4f1", 1, "il16sdot"), ("0x410fd4f1", 8, "il16sdot"), ("0x410fd4f1", 9, "il8mmla"),
+    ("0x410fd4f1", 64, "il8mmla"),
+    ("0x410fd840", 1, "il16sdot"), ("0x410fd840", 4, "il16sdot"), ("0x410fd840", 5, "r1none"),
     ("0x410fd840", 64, "r1none"),
-    ("0x610f0220", 1, "r2pf512"), ("0x611f0390", 16, "r2pf512"),       # Apple, any part
+    ("0x610f0220", 1, "il16sdot"), ("0x611f0390", 16, "il16sdot"),     # Apple, any part
     ("0x410fd0b0", 1, "r2pf512"),                                       # Cortex-A76: unknown
     ("0x480fd010", 4, "r2pf512"),                                       # other implementer
     ("0x0", 1, "r2pf512"), ("junk", 1, "r2pf512"),                      # unreadable -> MIDR 0
     ("0x410fd840", 0, "il16sdot"),                                      # -t 0 = automatic; run with --cpus 2 -> 1 thread
-    ("0x411fd401", 1000, "r2pf512"),                                    # -t 1000 counts as 64
+    ("0x410fd840", 1000, "r1none"),                                     # -t 1000 counts as 64
     ("0x411fd401", 18446744073709551615, "il16sdot"),                   # -t -1 (signed) -> 1
     ("0X410FD84F", 2, "il16sdot"),                                      # upper-case hex
 ]

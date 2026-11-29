@@ -1,6 +1,6 @@
 # llm.asm for ARM64 and x86-64
 
-**Qwen3 inference in pure assembly, for AWS Graviton, Apple silicon and x86-64.** No libc, no runtime dependencies, one static binary of about 31 KB on ARM64. On Graviton it decodes faster than llama.cpp from 8 threads up.
+**Qwen3 inference in pure assembly, for AWS Graviton, Apple silicon and x86-64.** No libc, no runtime dependencies, one static binary of about 31 KB on ARM64. On Graviton2 to Graviton5 it decodes as fast as llama.cpp or faster at every thread count measured, on Qwen3-0.6B, 1.7B and 4B.
 
 This is the ARM64 home of llm.asm: a pure A64-assembly port of the Qwen3 inference engine from [alesha-pro/llm.asm](https://github.com/alesha-pro/llm.asm), together with the original x86-64 engine, an OpenAI-compatible HTTP server for both, and container images for both architectures under one tag.
 
@@ -44,90 +44,77 @@ python3 scripts/export_weights.py --model-dir models/qwen3-4b-bf16 --out models/
 
 ## AArch64 vs llama.cpp
 
-Decode throughput in tok/s, `Qwen3-0.6B Q8_0`, this engine / llama.cpp. All benchmark numbers in this README were measured on 2026-11-29 on the code as it was before merging upstream 47808f6. Median of 3 interleaved rounds (5 on the M5). "best" is the highest median over the thread counts measured, with its thread count.
+Decode throughput in tok/s, Q8_0, this engine / llama.cpp, measured on 2026-11-29. Median of 3 interleaved rounds. Graviton: `.16xlarge` instances (64 vCPU).
 
-| Machine | CPU | 1 thread | 16 threads | best (threads) |
-|---|---|---:|---:|---:|
-| Graviton2 c6g.16xlarge | Neoverse N1 | 26.8 / 27.6 | 199.5 / 170.7 | 200.5 (32) / 172.9 (32) |
-| Graviton3 c7g.16xlarge | Neoverse V1 | 37.9 / 40.2 | 224.4 / 217.5 | 266.9 (48) / 223.7 (32) |
-| Graviton4 c8g.16xlarge | Neoverse V2 | 43.8 / 43.9 | 301.1 / 263.3 | 346.5 (32) / 280.5 (32) |
-| Graviton5 c9g.16xlarge | Neoverse V3, 2 NUMA nodes | 49.9 / 50.3 | 321.8 / 193.8 | 321.8 (16) / 193.8 (16) |
-| Apple M5 (Linux VM) | | 90.1 / 93.8 | n/a (12 threads: 325.3 / 242.6) | 325.3 (12) / 253.5 (8) |
-| x86 c7a.4xlarge (original x86 engine) | AMD EPYC 9R14 | 40.6 / 32.1 | 103.4 / 104.3 | 113.0 (8) / 104.3 (16) |
+Qwen3-0.6B:
 
-From 8 threads up this engine is faster than llama.cpp on every Graviton generation. At the best thread count of each it is ahead by 16% (Graviton2), 19% (Graviton3), 24% (Graviton4) and 66% (Graviton5). On Graviton5 most of that gap is memory placement across the two NUMA nodes: llama.cpp started under `numactl --interleave=all` reached 284 tok/s at 16 threads in an earlier run the same day, against 319-322 for this engine. On the M5 the engine is 28% ahead at the best thread count. The x86 row is the original x86 engine on a newer EPYC than upstream's: 26% ahead at one thread, a tie at 16.
-
-All thread counts, same measurement (this engine with the automatic kernel / llama.cpp):
-
-| Threads | Graviton2 | Graviton3 | Graviton4 | Graviton5 | x86 c7a |
-|---:|---:|---:|---:|---:|---:|
-| 1 | 26.8 / 27.6 | 37.9 / 40.2 | 43.8 / 43.9 | 49.9 / 50.3 | 40.6 / 32.1 |
-| 2 | 50.1 / 50.3 | 67.6 / 72.1 | 82.4 / 74.1 | 88.8 / 90.3 | 78.5 / 50.4 |
-| 4 | 90.3 / 84.3 | 117.3 / 121.9 | 135.3 / 131.1 | 142.6 / 135.1 | 111.4 / 86.4 |
-| 8 | 149.6 / 131.1 | 186.7 / 182.3 | 214.0 / 189.5 | 239.0 / 190.0 | 113.0 / 104.0 |
-| 16 | 199.5 / 170.7 | 224.4 / 217.5 | 301.1 / 263.3 | 321.8 / 193.8 | 103.4 / 104.3 |
-| 32 | 200.5 / 172.9 | 262.3 / 223.7 | 346.5 / 280.5 | 304.9 / 180.9 | |
-| 48 | 197.2 / 158.2 | 266.9 / 214.9 | 312.7 / 253.8 | 271.1 / 167.3 | |
-| 64 | 187.0 / 142.4 | 247.3 / 190.5 | 284.9 / 212.8 | 233.3 / 156.0 | |
-
-Apple M5 (Linux VM): 4 threads 220.9 / 204.1, 8 threads 286.7 / 253.5, 12 threads 325.3 / 242.6.
-
-### Larger models: Qwen3-1.7B and Qwen3-4B
-
-Same method and date, real weights, Q8_0, this engine with the automatic kernel / llama.cpp, median of 3 rounds.
+| Threads | Graviton2 (N1) | Graviton3 (V1) | Graviton4 (V2) | Graviton5 (V3, 2 NUMA nodes) |
+|---:|---:|---:|---:|---:|
+| 1 | 28.0 / 27.9 | 41.5 / 40.5 | 39.3 / 38.0 | 55.8 / 53.9 |
+| 2 | 52.4 / 49.6 | 75.8 / 70.2 | 73.0 / 69.5 | 100.3 / 97.5 |
+| 4 | 94.8 / 85.1 | 133.5 / 122.1 | 125.8 / 119.5 | 168.0 / 142.6 |
+| 8 | 150.1 / 131.0 | 199.1 / 186.3 | 205.7 / 187.7 | 264.5 / 209.4 |
+| 16 | 194.7 / 171.5 | 242.1 / 214.1 | 284.8 / 257.2 | 345.5 / 215.6 |
+| 32 | 195.4 / 175.8 | 261.3 / 227.5 | 338.4 / 277.2 | 327.9 / 199.7 |
+| 64 | 182.9 / 141.2 | 240.6 / 188.7 | 264.9 / 200.4 | 232.6 / 161.7 |
 
 Qwen3-1.7B:
 
-| Threads | Graviton2 | Graviton3 | Graviton4 | Graviton5 | x86 c7a | Apple M5 |
-|---:|---:|---:|---:|---:|---:|---:|
-| 1 | 10.0 / 10.1 | 11.5 / 14.5 | 14.3 / 15.0 | 16.9 / 18.5 | 14.2 / 11.4 | 27.5 / 30.0 |
-| 4 | | | | | 37.8 / 34.7 | 76.3 / 79.1 |
-| 8 | 60.6 / 54.9 | 65.7 / 76.6 | 83.0 / 74.3 | 97.3 / 73.1 | 39.4 / 39.7 | 114.3 / 107.3 |
-| 12 | | | | | | 128.7 / 107.3 |
-| 16 | 79.4 / 73.6 | 85.4 / 94.3 | 129.5 / 119.9 | 136.9 / 72.8 | 38.9 / 40.4 | |
-| 32 | 79.3 / 75.6 | 101.7 / 104.8 | 161.2 / 152.7 | 133.8 / 73.7 | | |
-| 48 | 78.8 / 73.5 | 112.8 / 110.6 | 153.5 / 145.9 | 130.1 / 74.1 | | |
-| 64 | 78.3 / 70.3 | 117.3 / 105.8 | 147.4 / 134.6 | 126.7 / 75.7 | | |
+| Threads | Graviton2 | Graviton3 | Graviton4 | Graviton5 |
+|---:|---:|---:|---:|---:|
+| 1 | 10.3 / 10.1 | 15.0 / 14.8 | 14.2 / 13.9 | 19.6 / 19.9 |
+| 2 | 19.3 / 18.6 | 28.1 / 28.1 | 25.8 / 25.4 | 36.7 / 32.8 |
+| 4 | 36.3 / 33.4 | 51.3 / 47.6 | 49.0 / 45.9 | 58.9 / 52.4 |
+| 8 | 58.4 / 54.2 | 80.1 / 69.3 | 82.4 / 78.2 | 103.2 / 82.6 |
+| 16 | 80.0 / 74.2 | 97.6 / 95.5 | 121.1 / 115.8 | 150.2 / 84.9 |
+| 32 | 79.4 / 75.8 | 110.8 / 106.1 | 163.5 / 147.8 | 144.4 / 83.0 |
+| 64 | 78.7 / 70.5 | 117.2 / 104.6 | 144.2 / 131.9 | 136.4 / 80.6 |
 
 Qwen3-4B:
 
-| Threads | Graviton2 | Graviton3 | Graviton4 | Graviton5 | x86 c7a | Apple M5 |
-|---:|---:|---:|---:|---:|---:|---:|
-| 1 | 4.3 / 4.3 | 4.8 / 6.2 | 6.0 / 6.4 | 7.3 / 7.7 | 5.6 / 4.7 | 12.4 / 13.1 |
-| 4 | | | | | 16.2 / 15.3 | 36.9 / 32.0 |
-| 8 | 26.5 / 24.6 | 28.6 / 34.8 | 32.6 / 31.9 | 42.3 / 32.4 | 17.6 / 17.5 | 52.4 / 47.8 |
-| 12 | | | | | | 57.4 / 48.8 |
-| 16 | 36.0 / 33.9 | 38.9 / 43.4 | 57.6 / 55.3 | 62.0 / 31.5 | 17.6 / 17.7 | |
-| 32 | 35.6 / 34.7 | 46.5 / 49.2 | 78.5 / 75.9 | 59.5 / 32.4 | | |
-| 48 | 36.0 / 34.2 | 52.6 / 52.8 | 71.9 / 71.8 | 58.8 / 33.1 | | |
-| 64 | 35.9 / 33.7 | 54.2 / 51.4 | 72.3 / 69.2 | 60.0 / 33.8 | | |
+| Threads | Graviton2 | Graviton3 | Graviton4 | Graviton5 |
+|---:|---:|---:|---:|---:|
+| 1 | 4.3 / 4.3 | 6.3 / 6.3 | 6.2 / 6.0 | 8.6 / 8.2 |
+| 8 | 25.9 / 24.4 | 35.6 / 34.9 | 35.4 / 35.4 | 45.1 / 35.1 |
+| 16 | 35.8 / 33.8 | 45.2 / 44.1 | 56.0 / 53.3 | 66.1 / 36.2 |
+| 32 | 35.5 / 34.7 | 51.0 / 49.5 | 73.6 / 69.1 | 65.3 / 35.9 |
+| 64 | 36.0 / 33.8 | 54.9 / 51.8 | 71.7 / 65.9 | 64.8 / 37.1 |
 
-The lead is smaller than on Qwen3-0.6B. At the best thread count of each engine this one is ahead by 5% / 4% (1.7B / 4B) on Graviton2, 6% / 3% on Graviton3, 6% / 3% on Graviton4, 81% / 83% on Graviton5 (two NUMA nodes; llama.cpp was not run under `numactl` here) and 20% / 18% on the M5. On the EPYC the two are level from 8 threads up. llama.cpp is faster at one thread on every ARM machine, and on Graviton3 up to 32 threads (next section). The kernel table was tuned on Qwen3-0.6B and has not been retuned for the larger models.
+Of the 76 points above this engine is ahead or level in 74. The two others are one-thread points about 1% behind (Graviton5 on 1.7B, 19.6 vs 19.9; Graviton3 on 4B, 6.26 vs 6.31). At one thread both engines wait on memory and are within a few percent of each other everywhere. At the best thread count of each engine this one is ahead by 11% / 6% / 4% (0.6B / 1.7B / 4B) on Graviton2, 15% / 10% / 6% on Graviton3, 22% / 11% / 6% on Graviton4 and 60% / 77% / 78% on Graviton5. On Graviton5 most of the gap is memory placement across the two NUMA nodes: llama.cpp started under `numactl --interleave=all` reached 284 tok/s at 16 threads on Qwen3-0.6B in an earlier run the same day.
 
-Resident memory with a short prompt, measured on Graviton: Qwen3-1.7B 1.8 GB (2.2 GB with a kernel that copies the weights), Qwen3-4B 4.2 GB (4.7 GB).
+Other machines (this engine / llama.cpp):
+
+| Machine | Model | 1 thread | 4 | 8 | 12 | 16 |
+|---|---|---:|---:|---:|---:|---:|
+| Apple M5 (Linux VM) | Qwen3-0.6B | 95.2 / 80.8 | 260.9 / 190.6 | 321.2 / 248.3 | 320.4 / 254.4 | |
+| Apple M5 (Linux VM) | Qwen3-1.7B | 34.5 / 29.4 | 99.2 / 73.8 | 118.1 / 111.1 | 127.7 / 110.6 | |
+| x86 c7a.4xlarge, EPYC 9R14 (x86 engine) | Qwen3-0.6B | 40.6 / 32.1 | 111.4 / 86.4 | 113.0 / 104.0 | | 103.4 / 104.3 |
+| x86 c7a.4xlarge | Qwen3-1.7B | 14.2 / 11.4 | 37.8 / 34.7 | 39.4 / 39.7 | | 38.9 / 40.4 |
+| x86 c7a.4xlarge | Qwen3-4B | 5.6 / 4.7 | 16.2 / 15.3 | 17.6 / 17.5 | | 17.6 / 17.7 |
+
+Resident memory with a short prompt, measured on Graviton: Qwen3-0.6B 0.63 GB (0.85 GB with a kernel that copies the weights), Qwen3-1.7B 1.8 GB (2.2 GB), Qwen3-4B 4.2 GB (4.7 GB).
 
 ### Method
 
 - Date: 2026-11-29. Both engines built on the machine they ran on, the same day.
-- This engine: `asm-llm -m qwen3-0.6b-q8_0.asmbin -p "Explain how a CPU cache works in 3 concise sentences." -n 64 -t N`. Greedy, fast mode, kernel chosen automatically at startup. Decode tok/s from the engine's statistics line; the engine reports 25 prompt tokens.
-- llama.cpp: built from master with `-DGGML_NATIVE=ON -DGGML_OPENMP=OFF` and the GCC of Amazon Linux 2023, run as `llama-bench -m Qwen3-0.6B-Q8_0.gguf -ngl 0 -p 0 -n 64 -r 1 -t N`.
+- This engine: `asm-llm -m qwen3-<size>-q8_0.asmbin -p "Explain how a CPU cache works in 3 concise sentences." -n 64 -t N`. Greedy, fast mode. On the Gravitons every kernel was run with `--kernel` in each round and the kernel table was set from those runs afterwards; the tables show the kernel that the shipped table selects for that CPU and thread count, so the automatic choice itself was not re-run there. On the M5 the kernel was forced to `il16sdot`, which the table selects for Apple. Decode tok/s from the engine's statistics line; the engine reports 25 prompt tokens.
+- llama.cpp: built from master with `-DGGML_NATIVE=ON -DGGML_OPENMP=OFF` and the GCC of Amazon Linux 2023, run as `llama-bench -m Qwen3-<size>-Q8_0.gguf -ngl 0 -p 0 -n 64 -r 1 -t N`.
 - The two engines alternate within each round; the table shows the median of 3 rounds.
 - AWS: c6g, c7g, c8g and c9g `.16xlarge` (64 vCPU), us-west-2, Amazon Linux 2023, threads not pinned, nothing else running. x86: c7a.4xlarge (AMD EPYC 9R14, 16 vCPU).
-- Apple M5: a MacBook running a Linux arm64 VM (Docker Desktop, 18 CPUs visible, container limited to 12), 5 rounds. llama.cpp built with `-DGGML_NATIVE=OFF -DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod+i8mm`.
+- Apple M5: a MacBook running a Linux arm64 VM (Docker Desktop, 18 CPUs visible, container limited to 12), 3 rounds. llama.cpp built with `-DGGML_NATIVE=OFF -DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod+i8mm`.
 
 `make bench-a64` runs the same kind of interleaved sweep (see `scripts/bench_compare.sh`); its default prompt differs from the one above, set `PROMPT=...` in the environment and `BENCH_ROUNDS=3` to match.
 
-### Where llama.cpp still wins, and other caveats
+### Where llama.cpp wins or ties, and other caveats
 
-- One thread, on every ARM machine: by 3% on Graviton2, 6% on Graviton3, under 1% on Graviton4 and Graviton5, 4% on the M5.
-- A few points at 2-4 threads: Graviton2 at 2 threads (50.1 vs 50.3), Graviton3 at 2 (67.6 vs 72.1) and 4 (117.3 vs 121.9), Graviton5 at 2 (88.8 vs 90.3).
-- x86 at 16 threads is a tie (103.4 vs 104.3).
-- Qwen3-1.7B and Qwen3-4B at one thread, on every ARM machine: by 1% and 0% on Graviton2, 26% and 29% on Graviton3, 5% and 7% on Graviton4, 9% and 5% on Graviton5, 9% and 6% on the M5.
-- Graviton3 (Neoverse V1) with the larger models: llama.cpp leads up to 32 threads (1.7B at 8 threads: 65.7 vs 76.6; at 16: 85.4 vs 94.3), and this engine only passes it from 48 threads (1.7B) or 64 (4B). The cause is not known yet. It is not SVE: on a c7g.4xlarge, llama.cpp built without SVE, and without SVE and i8mm (checked in the disassembly), ran 1.7B at one thread at 13.1 and 13.3 tok/s against 13.4 for the native build and 10.5 for the best kernel here.
-- The M5 numbers come from a Linux VM on a laptop with other work running. Treat them as indicative.
-- On Graviton4 the five kernels are within run-to-run noise of each other, so the kernel table entry for it rests on small differences.
-- llama.cpp was built without OpenMP. It also degrades badly when given more threads than cores (0.13 tok/s with 12 threads on 8 cores); that case is not in the table.
-- Single day, one instance per type. An earlier run on another c8g host measured 42.3 tok/s at one thread for the kernel that gave 44.0 here.
+- Two one-thread points on Graviton, about 1% (above). One-thread results differ by a few percent between instances of the same type, so treat one thread as a tie.
+- x86 from 8 threads up is a tie on all three models (the x86 engine is upstream's, with a worker mode added).
+- The M5 numbers come from a Linux VM on a laptop with other work running. Treat them as indicative. Qwen3-4B was not re-run there after the layout change below; before it, 12 threads gave 57.4 vs 48.8.
+- The x86 rows were measured before the ARM layout change; the x86 engine did not change.
+- llama.cpp was built without OpenMP. It also degrades badly when given more threads than cores (0.13 tok/s with 12 threads on 8 cores); that case is not in the tables.
+- Single day, one instance per type.
+
+How the one-thread gap closed. Until 2026-11-29 llama.cpp was faster at one thread on every ARM machine, by up to 26-29% on Graviton3 with the larger models. It was not the instruction set: llama.cpp built without SVE, and without SVE and i8mm, was as fast as its native build. A profile showed this engine stalled on memory, 29% of the time on one load: the per-block scale factors, which the interleaved weight copy kept after all the weights of a row group, a second stream that restarts in every group. The copy now stores each block's scales right after its weights. Output bytes are unchanged; Graviton3 on Qwen3-1.7B at one thread went from 11.6 to 14.6 tok/s on the same instance.
 
 ---
 
@@ -141,7 +128,7 @@ Resident memory with a short prompt, measured on Graviton: Qwen3-1.7B 1.8 GB (2.
 6. The x86-64 engine (`01-qwen3-inference/`, `shared/`) from upstream, with three changes: on a CPU without AVX2, FMA or F16C it prints one error line and exits with status 4 instead of crashing; upstream's automatic thread count (one less than the CPUs in the affinity mask, at most 32) also respects a cgroup CPU quota; a model file whose shape the engine cannot run, or that is shorter than its header says, is rejected at load time with one error line and exit status 2 (the same check and text as the ARM engine).
 7. Upstream's exporter (`scripts/export_weights.py`), extended: it reads sharded checkpoints (`model-0000N-of-0000M.safetensors`, with or without the index file), quantizes a block of rows at a time (peak RSS 148 MB on a full-size 4B checkpoint), and refuses models the format cannot hold, such as the untied LM head of Qwen3-8B and larger. Its output for Qwen3-0.6B is byte-identical to upstream's exporter (`make test-export`).
 
-On AWS Graviton2 to Graviton5 the ARM engine decodes faster than llama.cpp from 8 threads up on every generation, by 16-24% at the best thread count on Graviton2-4 and by 66% on Graviton5. llama.cpp is still slightly faster at one thread. Numbers and method: [AArch64 vs llama.cpp](#aarch64-vs-llamacpp). What was tested and what was not: [Verification](#verification).
+On AWS Graviton2 to Graviton5 the ARM engine decodes as fast as llama.cpp or faster at every thread count measured, on Qwen3-0.6B, 1.7B and 4B: level at one thread, 4-22% ahead at the best thread count on Graviton2-4 and 60-78% on Graviton5. Numbers and method: [AArch64 vs llama.cpp](#aarch64-vs-llamacpp). What was tested and what was not: [Verification](#verification).
 
 With the worker mode, the CPU check, the quota cap and the model checks the x86 binary is 20,296 B, up from upstream's 15,064 B. The AArch64 fast binary is 33,256 B, the exact one 24,240 B.
 
@@ -156,7 +143,7 @@ Qwen3 dense text models with tied embeddings. All share the vocabulary (151,936)
 | [Qwen3-4B](https://huggingface.co/Qwen/Qwen3-4B) | 2560 / 9728 / 36 / 32 / 8 | 4,284,422,336 B | 4,535,814,336 B | verified on hardware with the real weights (Graviton2-5, Apple M5, EPYC) |
 | Qwen3-8B and larger | untied LM head | - | - | not supported: the exporter and the engines refuse them |
 
-"Verified on synthetic shapes" means: random-weight models with the 1.7B and 4B structure at reduced width (36 layers, 32 query / 8 KV heads with a query width larger than `dim`, head_dim 128 with 28 layers, row lengths that are not multiples of 128), byte-identical between the x86 engine and ARM exact mode and across all ARM fast kernels and thread counts; a model file larger than 4 GiB with its tensors above the 2^32-byte mark; and a full-size random-weight Qwen3-4B checkpoint (three BF16 shards, 8 GB) exported to a 4,283,449,344-byte file (the real tokenizer makes it 4,284,422,336) that the x86 engine and ARM exact mode run to the same bytes, and every ARM fast kernel to the same bytes as each other. The real Qwen3-1.7B and Qwen3-4B weights were then run on hardware, see [Larger models](#larger-models-qwen3-17b-and-qwen3-4b) and [Verification](#verification); `scripts/verify_real_model.sh` is the procedure (prompts, hashes to compare between machines, optional comparison with llama.cpp).
+"Verified on synthetic shapes" means: random-weight models with the 1.7B and 4B structure at reduced width (36 layers, 32 query / 8 KV heads with a query width larger than `dim`, head_dim 128 with 28 layers, row lengths that are not multiples of 128), byte-identical between the x86 engine and ARM exact mode and across all ARM fast kernels and thread counts; a model file larger than 4 GiB with its tensors above the 2^32-byte mark; and a full-size random-weight Qwen3-4B checkpoint (three BF16 shards, 8 GB) exported to a 4,283,449,344-byte file (the real tokenizer makes it 4,284,422,336) that the x86 engine and ARM exact mode run to the same bytes, and every ARM fast kernel to the same bytes as each other. The real Qwen3-1.7B and Qwen3-4B weights were then run on hardware, see [AArch64 vs llama.cpp](#aarch64-vs-llamacpp) and [Verification](#verification); `scripts/verify_real_model.sh` is the procedure (prompts, hashes to compare between machines, optional comparison with llama.cpp).
 
 Export a sharded checkpoint the same way as a single file (the directory holds `config.json`, `tokenizer.json` and `model-0000N-of-0000M.safetensors`; `model.safetensors.index.json` is used when present):
 
@@ -216,11 +203,12 @@ The fast build picks its matmul kernel at startup from the CPU (MIDR_EL1, read f
 
 | CPU | AWS | kernel |
 |---|---|---|
-| Neoverse N1 | Graviton2 | `r1legacy` |
-| Neoverse V1 | Graviton3 | `il16sdot` up to 8 threads, `r2pf512` above |
-| Neoverse V2 | Graviton4 | `il8mmla` |
-| Neoverse V3 | Graviton5 | `il16sdot` up to 2 threads, `r1none` above |
-| Apple, or any other / unreadable | - | `r2pf512` |
+| Neoverse N1 | Graviton2 | `il16sdot` up to 16 threads, `r1legacy` above |
+| Neoverse V1 | Graviton3 | `il16sdot` |
+| Neoverse V2 | Graviton4 | `il16sdot` up to 8 threads, `il8mmla` above |
+| Neoverse V3 | Graviton5 | `il16sdot` up to 4 threads, `r1none` above |
+| Apple | - | `il16sdot` |
+| any other / unreadable | - | `r2pf512` |
 
 `--kernel <name>` forces one of `r1legacy`, `r1none`, `r2pf512`, `il16sdot`, `il8mmla`. `il8mmla` needs i8mm; without it `--kernel il8mmla` exits with status 4, and a table row that picks it gets `il16sdot`. The `il16sdot` and `il8mmla` kernels work on an interleaved copy of the weights made at load time.
 
@@ -289,7 +277,7 @@ Comparisons against Python and PyTorch references are upstream's and are documen
 
 Larger models, synthetic shapes, on the x86 development host (2 cores, AVX2; A64 under `qemu-aarch64`): every suite named in [Tests](#tests) passes with the 1.7B- and 4B-shaped synthetic models in the matrix, `test-bigfile` and `test-export` pass, and a full-size random-weight Qwen3-4B checkpoint (three BF16 shards) exports in 34 s with a peak RSS of 148 MB to a 4,283,449,344-byte file that the x86 engine and ARM exact mode run to the same bytes (and the five fast kernels and the NUMA copy to the same bytes as each other).
 
-Larger models, real weights (2026-11-29): exact mode on Graviton2, 3, 4 and 5 and in the M5 Linux VM and the x86 engine on the EPYC give the same output for Qwen3-0.6B, 1.7B and 4B (48 tokens, 8 threads; exact mode also at 32 threads on the Gravitons). In fast mode every kernel, with the NUMA copy on and off, gives the same bytes as every other on each Graviton. The real Qwen3-4B v2 file is under 2^32 bytes, so files over 4 GiB are covered by `test-bigfile` only. The code as published was then checked once more on Graviton2, 3, 4 and 5 (c6g, c7g and c8g `.4xlarge`, c9g.16xlarge) and the EPYC: the same hashes for all three models, `make test-a64-native` with the `bigfile` suite added (thirteen suites pass; `export` needs a git checkout and is skipped from a source tarball), and on the EPYC the x86 targets plus the over-4-GiB file test for the x86 engine. `test-export` itself ran on the x86 development host only.
+Larger models, real weights (2026-11-29): exact mode on Graviton2, 3, 4 and 5 and in the M5 Linux VM and the x86 engine on the EPYC give the same output for Qwen3-0.6B, 1.7B and 4B (48 tokens, 8 threads; exact mode also at 32 threads on the Gravitons). In fast mode every kernel, with the NUMA copy on and off, gives the same bytes as every other on each Graviton. The real Qwen3-4B v2 file is under 2^32 bytes, so files over 4 GiB are covered by `test-bigfile` only. The code as published was then checked once more on Graviton2, 3, 4 and 5 (c6g, c7g and c8g `.4xlarge`, c9g.16xlarge) and the EPYC: the same hashes for all three models, `make test-a64-native` with the `bigfile` suite added (thirteen suites pass; `export` needs a git checkout and is skipped from a source tarball), and on the EPYC the x86 targets plus the over-4-GiB file test for the x86 engine. `test-export` itself ran on the x86 development host only. After the interleaved copy got its scales inline, the result was checked again on Graviton2, 3, 4 and 5 (`.16xlarge`): for all three models every kernel at 1 and 32 threads, with the NUMA copy on and off, gives the bytes of the plain kernel (48-60 combinations per chip, none differing), exact mode gives the hashes recorded before, and the thirteen native suites pass. The kernel table was changed after that run, from its measurements; the new table is covered by `test-rt-sel-a64` under emulation only. The inline layout ran on the M5 for speed only.
 
 Not tested:
 

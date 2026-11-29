@@ -30,7 +30,7 @@
         .equ    Q8K_IL16SDOT, 3
         .equ    Q8K_IL8MMLA, 4
         .equ    Q8K_N, 5
-        .equ    Q8K_DEFAULT, Q8K_R2PF512        // unknown CPU, MIDR unreadable, Apple
+        .equ    Q8K_DEFAULT, Q8K_R2PF512        // unknown CPU, MIDR unreadable
         .equ    Q8_HWCAP2_I8MM_BIT, 13          // arch/arm64/include/uapi/asm/hwcap.h
         .equ    Q8_SEL_ANY, 0xFFFF
         .equ    Q8_SYS_SET_MEMPOLICY, 237       // include/uapi/asm-generic/unistd.h
@@ -59,11 +59,10 @@
 // part), T, kernel when threads <= T, kernel when threads > T. First match
 // wins; no match -> Q8K_DEFAULT. "threads" is the -t value clamped to [1, 64]
 // (the pool size asked for). Each row comes from measurement: native decode
-// throughput (real Qwen3-0.6B weights) of these kernels forced with
-// --kernel, on AWS Graviton2 (N1), Graviton3 (V1), Graviton4 (V2) and
-// Graviton5 (V3) instances (table in DESIGN.md); the Apple row from
-// the Apple M5 one-thread measurements in DESIGN.md "Variants" (2 rows with
-// 512 B prefetch best). Summary in DESIGN.md "Run-time kernel selection".
+// throughput (real Qwen3-0.6B, 1.7B and 4B weights) of these kernels forced
+// with --kernel, at 1 to 64 threads on AWS Graviton2 (N1), Graviton3 (V1),
+// Graviton4 (V2) and Graviton5 (V3) and at 1 to 12 threads in a Linux VM on
+// an Apple M5. Summary in DESIGN.md "Run-time kernel selection".
 // If il8mmla is chosen on a CPU without HWCAP2_I8MM, il16sdot is used.
 // ----------------------------------------------------------------------------
 .macro  Q8SEL impl, part, t, k_le, k_gt
@@ -73,11 +72,11 @@
         .section .rodata
         .balign 8
 q8_sel_tab:
-        Q8SEL   0x41, 0xd0c, 64, Q8K_R1LEGACY, Q8K_R1LEGACY  // Neoverse N1 (Graviton2): r1legacy
-        Q8SEL   0x41, 0xd40,  8, Q8K_IL16SDOT, Q8K_R2PF512   // Neoverse V1 (Graviton3): il16sdot <= 8 threads
-        Q8SEL   0x41, 0xd4f, 64, Q8K_IL8MMLA,  Q8K_IL8MMLA   // Neoverse V2 (Graviton4): il8mmla
-        Q8SEL   0x41, 0xd84,  2, Q8K_IL16SDOT, Q8K_R1NONE    // Neoverse V3 (Graviton5): il16sdot <= 2 threads
-        Q8SEL   0x61, Q8_SEL_ANY, 64, Q8K_R2PF512, Q8K_R2PF512 // Apple: r2pf512
+        Q8SEL   0x41, 0xd0c, 16, Q8K_IL16SDOT, Q8K_R1LEGACY  // Neoverse N1 (Graviton2): il16sdot <= 16 threads
+        Q8SEL   0x41, 0xd40, 64, Q8K_IL16SDOT, Q8K_IL16SDOT  // Neoverse V1 (Graviton3): il16sdot
+        Q8SEL   0x41, 0xd4f,  8, Q8K_IL16SDOT, Q8K_IL8MMLA   // Neoverse V2 (Graviton4): il16sdot <= 8 threads
+        Q8SEL   0x41, 0xd84,  4, Q8K_IL16SDOT, Q8K_R1NONE    // Neoverse V3 (Graviton5): il16sdot <= 4 threads
+        Q8SEL   0x61, Q8_SEL_ANY, 64, Q8K_IL16SDOT, Q8K_IL16SDOT // Apple: il16sdot
         .hword  0, 0                                         // end
         .byte   0, 0, 0, 0
 

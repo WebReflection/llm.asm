@@ -818,10 +818,18 @@ driver) takes the plain A5 path. `dequant_row_q8_0` (embedding lookup) keeps
 reading the file mapping. Every other build links no-op stubs, so the shared
 objects (transformer.o, q8_bench.o) call them unconditionally.
 
-Layout: each group of 4 rows holds K*4 bytes of weights, with block b at
-b*128 and chunk c (Q8T_IL = 8/16/32 bytes) of row r at (c*4+r)*IL. The
-scales follow at 4K, in the file format, with block b of row r at
-(b*4+r)*ss. The group stride is 4 * row_stride. When M is not a multiple of
+Layout: each group of 4 rows is K/32 blocks of 128 + 4*ss bytes (ss = 2 for
+fp16 scales, 4 for fp32). Block b holds its 128 weight bytes, chunk c
+(Q8T_IL = 8/16/32 bytes) of row r at (c*4+r)*IL, then the four rows' scales
+in the file format, row r at 128 + r*ss. The scales used to follow all
+weights of the group, at 4K. On Neoverse V1 with Qwen3-1.7B at one thread a
+profile then showed 62% of cycles stalled in the back end and 29% of the
+time on the scale load alone: a second memory stream that restarts in every
+group. With the scales next to their weights the kernel reads one stream
+(Graviton3, Qwen3-1.7B, one thread: 11.6 to 14.6 tok/s; output bytes
+unchanged). Software prefetch of the scale stream recovered about half of
+that, prefetching the weights further ahead nothing. The group stride is
+4 * row_stride. When M is not a multiple of
 4, the last group is padded with zero rows; their outputs are computed and
 discarded. A range may start or end inside a group: the kernel computes the
 whole group and stores only the rows inside [r0, r1), so any [r0, r1) works.
@@ -871,37 +879,67 @@ only for `il16sdot` and `il8mmla`. The table is `q8_sel_tab` in `q8sel.inc`:
 
 | CPU (MIDR implementer / part) | AWS | kernel |
 |---|---|---|
-| Arm 0x41 / Neoverse N1 0xd0c | Graviton2 | `r1legacy` |
-| Arm 0x41 / Neoverse V1 0xd40 | Graviton3 | `il16sdot` at <= 8 threads, else `r2pf512` |
-| Arm 0x41 / Neoverse V2 0xd4f | Graviton4 | `il8mmla` |
-| Arm 0x41 / Neoverse V3 0xd84 | Graviton5 | `il16sdot` at <= 2 threads, else `r1none` |
-| Apple 0x61 / any | - | `r2pf512` |
+| Arm 0x41 / Neoverse N1 0xd0c | Graviton2 | `il16sdot` at <= 16 threads, else `r1legacy` |
+| Arm 0x41 / Neoverse V1 0xd40 | Graviton3 | `il16sdot` |
+| Arm 0x41 / Neoverse V2 0xd4f | Graviton4 | `il16sdot` at <= 8 threads, else `il8mmla` |
+| Arm 0x41 / Neoverse V3 0xd84 | Graviton5 | `il16sdot` at <= 4 threads, else `r1none` |
+| Apple 0x61 / any | - | `il16sdot` |
 | anything else, unreadable MIDR | - | `r2pf512` |
 
-The rows come from native sweeps of the forced kernels (Qwen3-0.6B decode
-tok/s, 64-vCPU instances, median of 3 interleaved rounds):
+The rows come from native sweeps of the forced kernels with the inline-scale
+copy (decode tok/s, 64-vCPU instances, median of 3 interleaved rounds; the
+last column is the table's choice):
 
-| chip | threads | r1legacy | r1none | r2pf512 | il16sdot | il8mmla | automatic |
-|---|---|---|---|---|---|---|---|
-| Graviton2 (no i8mm) | 1 | 27.0 | 21.1 | 19.6 | 18.9 | - | 26.8 |
-| | 16 | 198.3 | 183.6 | 179.2 | 171.1 | - | 199.5 |
-| | 32 | 200.7 | 199.3 | 200.1 | 196.5 | - | 200.5 |
-| Graviton3 | 1 | 32.9 | 33.0 | 26.7 | 37.9 | 36.7 | 37.9 |
-| | 8 | 179.5 | 174.3 | 158.6 | 188.4 | 184.8 | 186.7 |
-| | 32 | 253.4 | 239.0 | 262.1 | 238.6 | 241.5 | 262.3 |
-| | 48 | 259.1 | 245.8 | 267.7 | 252.1 | 256.4 | 266.9 |
-| Graviton4 | 1 | 41.8 | 46.4 | 35.1 | 44.0 | 44.0 | 43.8 |
-| | 16 | 296.6 | 292.7 | 278.5 | 293.1 | 297.4 | 301.1 |
-| | 32 | 356.7 | 341.9 | 343.4 | 347.5 | 347.1 | 346.5 |
-| Graviton5 | 1 | 48.8 | 49.1 | 46.3 | 49.3 | 50.2 | 49.9 |
-| | 2 | 89.2 | 87.3 | 83.7 | 81.9 | 87.5 | 88.8 |
-| | 16 | 321.3 | 312.9 | 315.0 | 241.9 | 245.2 | 321.8 |
+| chip | model | threads | r1legacy | r1none | r2pf512 | il16sdot | il8mmla | table |
+|---|---|---|---|---|---|---|---|---|
+| Graviton2 | 0.6B | 1 | 25.3 | 20.3 | 19.5 | 28.0 | - | il16sdot |
+| | | 8 | 149.0 | 121.6 | 119.6 | 150.1 | - | il16sdot |
+| | | 16 | 195.1 | 178.3 | 179.3 | 194.7 | - | il16sdot |
+| | | 32 | 195.4 | 199.9 | 196.8 | 196.9 | - | r1legacy |
+| | | 64 | 182.9 | 184.3 | 180.6 | 182.2 | - | r1legacy |
+| | 1.7B | 1 | 10.2 | 6.1 | 6.9 | 10.3 | - | il16sdot |
+| | | 8 | 60.6 | 41.9 | 45.2 | 58.4 | - | il16sdot |
+| | | 16 | 78.9 | 69.4 | 70.3 | 80.0 | - | il16sdot |
+| | | 32 | 79.4 | 80.4 | 79.0 | 79.4 | - | r1legacy |
+| | | 64 | 78.7 | 77.5 | 77.6 | 77.8 | - | r1legacy |
+| Graviton3 | 0.6B | 1 | 32.9 | 32.8 | 26.9 | 41.5 | 41.3 | il16sdot |
+| | | 8 | 174.8 | 172.3 | 160.9 | 199.1 | 201.1 | il16sdot |
+| | | 16 | 234.3 | 236.9 | 225.6 | 242.1 | 235.4 | il16sdot |
+| | | 32 | 257.0 | 240.6 | 261.7 | 261.3 | 259.4 | il16sdot |
+| | | 64 | 237.6 | 245.9 | 248.0 | 240.6 | 243.5 | il16sdot |
+| | 1.7B | 1 | 8.5 | 10.1 | 9.5 | 15.0 | 14.9 | il16sdot |
+| | | 8 | 54.7 | 62.2 | 57.8 | 80.1 | 71.4 | il16sdot |
+| | | 16 | 81.4 | 87.2 | 86.5 | 97.6 | 97.5 | il16sdot |
+| | | 32 | 101.1 | 96.2 | 101.4 | 110.8 | 110.7 | il16sdot |
+| | | 64 | 113.4 | 111.5 | 117.2 | 117.2 | 117.8 | il16sdot |
+| Graviton4 | 0.6B | 1 | 36.5 | 37.5 | 33.2 | 39.3 | 38.9 | il16sdot |
+| | | 8 | 198.3 | 205.8 | 188.3 | 205.7 | 206.9 | il16sdot |
+| | | 16 | 283.0 | 280.6 | 262.6 | 283.6 | 284.8 | il8mmla |
+| | | 32 | 339.3 | 336.4 | 322.1 | 338.2 | 338.4 | il8mmla |
+| | | 64 | 281.7 | 281.4 | 267.4 | 274.8 | 264.9 | il8mmla |
+| | 1.7B | 1 | 13.4 | 13.3 | 10.8 | 14.2 | 14.2 | il16sdot |
+| | | 8 | 78.1 | 77.5 | 67.6 | 82.4 | 78.9 | il16sdot |
+| | | 16 | 128.0 | 119.4 | 109.9 | 122.3 | 121.1 | il8mmla |
+| | | 32 | 158.4 | 160.7 | 145.2 | 146.2 | 163.5 | il8mmla |
+| | | 64 | 146.6 | 149.3 | 145.9 | 144.6 | 144.2 | il8mmla |
+| Graviton5 | 0.6B | 1 | 54.7 | 53.6 | 50.4 | 55.8 | 54.7 | il16sdot |
+| | | 8 | 269.4 | 264.5 | 254.9 | 264.9 | 261.6 | r1none |
+| | | 16 | 349.2 | 345.5 | 342.2 | 286.3 | 282.6 | r1none |
+| | | 32 | 344.0 | 327.9 | 329.8 | 278.6 | 283.5 | r1none |
+| | | 64 | 237.9 | 232.6 | 239.3 | 233.1 | 240.4 | r1none |
+| | 1.7B | 1 | 15.8 | 15.8 | 12.9 | 19.6 | 19.6 | il16sdot |
+| | | 8 | 103.9 | 103.2 | 80.0 | 104.2 | 103.6 | r1none |
+| | | 16 | 149.2 | 150.2 | 125.1 | 129.7 | 129.7 | r1none |
+| | | 32 | 143.4 | 144.4 | 152.5 | 129.3 | 128.6 | r1none |
+| | | 64 | 136.8 | 136.4 | 135.1 | 128.4 | 127.3 | r1none |
 
-On Graviton4 the kernels are within run-to-run noise of each other (another
-c8g host gave il8mmla 42.3 against r1none 40.7 at one thread). On Graviton5
-the interleaved kernels fall behind from 8 threads on. The Apple row follows
-the M5 one-thread measurements under "Variants" (two rows with 512 B prefetch
-best). Change a row, not the code, when new measurements disagree.
+The table is not the best kernel at every point (Graviton4 at 64 threads,
+Graviton5 at 16-32): rows have one threshold, and several differences are
+within run-to-run noise. On Graviton5 the interleaved kernels fall behind
+from 16 threads on. The Apple row comes from an M5 Linux VM, 1 to 12 threads,
+Qwen3-0.6B and 1.7B: `il16sdot` 95 / 261 / 321 / 320 and 34.5 / 99 / 118 /
+128 tok/s at 1 / 4 / 8 / 12 threads against 89 / 221 / 290 / 324 and 28.1 /
+79 / 112 / 124 for `r2pf512`. Change a row, not the code, when new measurements disagree.
 
 CLI (fast default build only): `--kernel <name>` forces a kernel (unknown
 name: message listing the names, exit 1); `--midr <hex>` replaces the sysfs
@@ -1201,11 +1239,9 @@ procedure for real weights.
 
 ## Not tested, or open
 
-- Kernel choice for Qwen3-1.7B and Qwen3-4B: the kernel table was tuned
-  with Qwen3-0.6B, where a layer's weights are a third of 4B's, and has not
-  been retuned. On Graviton3 llama.cpp is faster on the larger models up to
-  32 threads (26-29% at one thread); the cause is open. It is not SVE:
-  llama.cpp built without SVE and i8mm is as fast as its native build.
+- The kernel table as shipped on hardware: it was set from the forced-kernel
+  sweeps above after they ran, so the automatic choice with this table is
+  covered by `test-rt-sel-a64` under emulation only.
 
 - cgroup v1 hosts: the `/proc/self/cgroup` walk is covered there by fake trees
   only. On cgroup v2 it was confirmed on hardware before the merge of
