@@ -10,6 +10,11 @@ default rel
 
 %include "constants.inc"
 
+; CPU features the shared kernels need (checked at startup, see _start)
+%define CPUID1_ECX_NEED     ((1 << 12) | (1 << 27) | (1 << 28) | (1 << 29)) ; FMA, OSXSAVE, AVX, F16C
+%define CPUID7_EBX_AVX2     (1 << 5)
+%define EXIT_CPU            4
+
 ; ---- Worker mode (--worker): framed protocol on stdin/stdout ----
 ; Same wire protocol as the AArch64 port (aarch64/DESIGN.md, "Worker mode").
 ; All integers are little-endian. Frame = 8-byte header {u32 payload_len,
@@ -86,6 +91,27 @@ _start:
     mov     r12, [rsp]                  ; argc
     lea     r13, [rsp + 8]              ; argv
     and     rsp, -16                    ; 16-byte align stack for all calls
+
+    ; CPU feature check: AVX2, FMA, F16C and AVX state enabled by the OS
+    xor     eax, eax
+    cpuid
+    cmp     eax, 7
+    jb      .err_cpu
+    mov     eax, 1
+    cpuid
+    and     ecx, CPUID1_ECX_NEED
+    cmp     ecx, CPUID1_ECX_NEED
+    jne     .err_cpu
+    xor     ecx, ecx
+    xgetbv                              ; XCR0: bit 1 SSE, bit 2 AVX state
+    and     eax, 6
+    cmp     eax, 6
+    jne     .err_cpu
+    mov     eax, 7
+    xor     ecx, ecx
+    cpuid
+    test    ebx, CPUID7_EBX_AVX2
+    jz      .err_cpu
 
     ; Initialize default CLI options
     mov     qword [rel opt_model], 0
@@ -574,6 +600,13 @@ _start:
     lea     rsi, [rel msg_err_prompt]
     call    write_cstr
     mov     edi, 3
+    call    sys_exit_group
+
+.err_cpu:
+    mov     edi, 2
+    lea     rsi, [rel msg_err_cpu]
+    call    write_cstr
+    mov     edi, EXIT_CPU
     call    sys_exit_group
 
 ; ============================================================================
@@ -1598,6 +1631,7 @@ msg_think_on:   db "[mode] think=1", 10, 0
 msg_think_off:  db "[mode] think=0", 10, 0
 msg_err_model:  db "error: failed to load .asmbin model", 10, 0
 msg_err_prompt: db "error: empty prompt", 10, 0
+msg_err_cpu:    db "error: this CPU lacks AVX2, FMA and/or F16C, required by asm-llm", 10, 0
 msg_usage:
     db "asm-llm (pure x86-64 AVX2/FMA Qwen3-0.6B Q8_0, zero libc)", 10
     db "Usage: asm-llm -m <model.asmbin> [options]", 10
