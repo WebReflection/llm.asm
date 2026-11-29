@@ -48,7 +48,7 @@
 //     x86, which returns at once) waits until every worker has acknowledged on
 //     its done slot that it is leaving, then unmaps the worker stacks. After a
 //     worker's ack it touches no stack and nothing tp_init resets (only the
-//     join-wake check on static tp_join), so tp_init may be called again. See DESIGN.md "Phase 4: ordering argument".
+//     join-wake check on static tp_join), so tp_init may be called again. See DESIGN.md "Ordering argument".
 // ============================================================================
 
         .arch   armv8.2-a+dotprod       // ARMv8.1+ includes LSE (ldaddal)
@@ -61,10 +61,11 @@
 //
 // The time budgets are chosen by tp_init from the pool size n and the usable
 // CPU count U (tp_usable_cpus: affinity mask and cgroup CPU quota):
-//   n <= U  A64_SPIN_US_FIT  (500 us; on Graviton2 at 56-64 threads on 64
-//                             cores 50 us gave 56 tok/s against 190 with 500)
-//   n >  U  A64_SPIN_US_OVER (50 us; 8 usable cores: 12 threads 212 vs 188
-//                             tok/s with 500, 16 threads 174 vs 113)
+//   n <= U  A64_SPIN_US_FIT  (500 us; Graviton2, 64 threads on 64 cores:
+//                             192.3 tok/s, against 56.8 with 50 us)
+//   n >  U  A64_SPIN_US_OVER (50 us; Graviton4 taskset to 8 cores: 16
+//                             threads 152.7 tok/s, against 102.9 with 500 us)
+// (all measurements: DESIGN.md "Spin budget and usable CPUs")
 // for both the worker wait (next job) and the main-thread join.
 // A64_SPIN_US / A64_JOIN_SPIN_US given explicitly (as --defsym NAME=N, or
 // make ... NAME=N) force a fixed worker / join budget instead.
@@ -163,7 +164,7 @@
         // CLAIM_WORD bits: [63:49] tag = gen & 0x7FFF, [48] 1 = attention,
         // [47:24] M, [23:0] next. Self-describing: a claimant never uses
         // M / chunk read from tp_ctl, and reads the job fields only after a
-        // successful casal on a word of that job (DESIGN.md phase 4, fix 1).
+        // successful casal on a word of that job (DESIGN.md "Ordering argument").
         .equ    CLAIM_WORD, 0
         .equ    CW_TAG_SHIFT, 49
         .equ    CW_TAG_MASK,  0x7FFF

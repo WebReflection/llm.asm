@@ -59,9 +59,9 @@
 // part), T, kernel when threads <= T, kernel when threads > T. First match
 // wins; no match -> Q8K_DEFAULT. "threads" is the -t value clamped to [1, 64]
 // (the pool size asked for). Each row comes from measurement: native decode
-// throughput (real Qwen3-0.6B weights) of the tune-a64 builds of these
-// kernels, on AWS Graviton2 (N1), Graviton3 (V1), Graviton4 (V2) and
-// Graviton5 (V3) instances, done outside this repository; the Apple row from
+// throughput (real Qwen3-0.6B weights) of these kernels forced with
+// --kernel, on AWS Graviton2 (N1), Graviton3 (V1), Graviton4 (V2) and
+// Graviton5 (V3) instances (table in DESIGN.md); the Apple row from
 // the Apple M5 one-thread measurements in DESIGN.md "Variants" (2 rows with
 // 512 B prefetch best). Summary in DESIGN.md "Run-time kernel selection".
 // If il8mmla is chosen on a CPU without HWCAP2_I8MM, il16sdot is used.

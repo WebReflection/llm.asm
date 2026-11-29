@@ -30,7 +30,7 @@ FAST_Q8_STAMP := $(BUILD)/.fast_q8_$(FAST_Q8)
 SHARED_DIR := shared
 AFLAGS     := -f elf64 -DFAST_Q8=$(FAST_Q8) -I$(SHARED_DIR)/
 
-# --- Phase 1: Qwen3-0.6B Linux Inference Engine (12 KB static ELF) ---
+# --- Phase 1: Qwen3-0.6B Linux Inference Engine (static ELF) ---
 P1_DIR  := 01-qwen3-inference
 TARGET  := $(BUILD)/asm-llm
 TEST    := $(BUILD)/test_math
@@ -51,7 +51,7 @@ TEST_OBJS := \
 	$(BUILD)/matmul.o \
 	$(BUILD)/test_math.o
 
-# --- Phase 2: Bare-Metal Bootable LLM OS (22 KB Multiboot 1 kernel) ---
+# --- Phase 2: Bare-Metal Bootable LLM OS (Multiboot 1 kernel) ---
 P2_DIR     := 02-baremetal-os
 OS_BUILD   := $(BUILD)/os
 OS_ELF64   := $(OS_BUILD)/asm-llm-os.elf64
@@ -71,7 +71,7 @@ OS_OBJS := \
 	$(OS_BUILD)/tokenizer.o \
 	$(OS_BUILD)/transformer.o
 
-# --- Phase 3: Pure x86-64 Mini-GPT Training & Inference Engine (32 KB ELF) ---
+# --- Phase 3: Pure x86-64 Mini-GPT Training & Inference Engine (static ELF) ---
 P3_DIR       := 03-minigpt-train
 TRAIN_BUILD  := $(BUILD)/train
 TRAIN_TARGET := $(BUILD)/asm-gpt-train

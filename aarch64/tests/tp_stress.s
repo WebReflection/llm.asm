@@ -1,5 +1,5 @@
 // ============================================================================
-// tp_stress.s -- thread-pool stress driver for aarch64/threads.s (phase 4).
+// tp_stress.s -- thread-pool stress driver for aarch64/threads.s.
 // Static, no libc, raw syscalls. Links with threads.o, matmul.o, math.o,
 // syscalls.o and transformer.o (for gqa_attn_range / g_ctx; no model is loaded:
 // the g_ctx fields gqa_attn_range reads are set per job).
@@ -29,7 +29,7 @@
 //       thread asleep forever) and exits 4. It uses nanosleep, not signals:
 //       a signal would interrupt the stuck futex_wait and the pool's re-check
 //       loop would then "recover", hiding the bug.
-// Diagnostics (see DESIGN.md phase 4): arenas alternate between two pairs per
+// Diagnostics (see DESIGN.md "Diagnostics and isolation builds"): arenas alternate between two pairs per
 // job, so after job j passes, the pair of job j-1 is compared AGAIN (catches a
 // late write into a job that already returned). On a mismatch / late write /
 // watchdog the driver prints the job parameters, the pool state
@@ -672,7 +672,7 @@ job_attn:
         // head_dim 32, 64, 96, 128. Must be a multiple of 32: saxpy_f32_avx2
         // (as x86) works in 32-float chunks, so a smaller remainder overruns
         // into the NEXT head's att_out slice -- harmless sequentially, a data
-        // race when that head belongs to another thread (DESIGN.md phase 4).
+        // race when that head belongs to another thread (DESIGN.md "Kernel precondition found by the stress driver").
         mov     x0, #4
         bl      rnd_mod
         add     x0, x0, #1

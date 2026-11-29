@@ -1,8 +1,10 @@
-# AArch64 Linux port of 01-qwen3-inference: design brief
+# AArch64 Linux port of 01-qwen3-inference: design
 
 Port of the x86-64 NASM Qwen3-0.6B inference engine (`shared/*.asm`,
 `01-qwen3-inference/main.asm`) to a static, zero-libc AArch64 Linux ELF in
-pure A64 assembly. Pinned to upstream commit 9389c88.
+pure A64 assembly. Pinned to upstream commit 9389c88. The x86 engine stays
+the reference: every A64 build is tested against recordings of it, and the
+two share the CLI, the worker protocol, the server and the container images.
 
 ## Hard requirements
 
@@ -10,12 +12,17 @@ pure A64 assembly. Pinned to upstream commit 9389c88.
 - Same `.asmbin` model format (v1 fp32 scales and v2 fp16 scales), same CLI
   flags and `--chat` REPL behaviour as the x86 binary.
 - Only the `FAST_Q8=1` path is ported. The legacy `FAST_Q8=0` path is dropped.
-- **Bit-exact with the x86 build**: every kernel must produce byte-identical
-  output to the x86 kernel on the same input, and the full binary must produce
-  byte-identical stdout on the same model + prompt + seed.
-- Output identical at every thread count.
+- **Exact build bit-exact with the x86 build** (`A64_EXACT=1`): every kernel
+  produces byte-identical output to the x86 kernel on the same input, and the
+  full binary byte-identical stdout on the same model + prompt + seed. The
+  default build uses faster kernels with a different float summation order
+  (see "Exact and fast kernels"); its kernels are byte-identical with each
+  other.
+- Output identical at every thread count, in every build.
 - Baseline ISA: ARMv8.2-A + NEON + dotprod (`sdot`) + LSE atomics. No SVE,
-  no i8mm, no SME, no FP16 arithmetic. (`fcvtl` half->single is base NEON.)
+  no SME, no FP16 arithmetic (`fcvtl` half->single is base NEON). i8mm
+  (`smmla`) is used only by one run-time selected kernel, and only when
+  `HWCAP2_I8MM` is set.
 - Source must assemble with BOTH `aarch64-linux-gnu-as` and clang's
   integrated assembler (`clang --target=aarch64-linux-gnu -c`). Plain `.s`
   files, GAS `.macro` / `.equ`; no C preprocessor.
@@ -37,13 +44,16 @@ and low 64 bits of v8-v15):
     aarch64/transformer.s   <- shared/transformer.asm
     aarch64/main.s          <- 01-qwen3-inference/main.asm
     aarch64/test_math.s     <- 01-qwen3-inference/test_math.asm
-    aarch64/tests/          <- test harnesses, golden-vector tooling
+    aarch64/q8il.inc        interleaved weight copies, copy table (matmul.s)
+    aarch64/q8sel.inc       run-time kernel selection, NUMA copy (matmul.s)
+    aarch64/tests/          test harnesses, drivers, golden-vector tooling
 
-Makefile targets (added to the top-level Makefile, x86 targets untouched):
+Makefile targets (top-level Makefile, next to the x86 targets):
 `inference-a64` -> `build/a64/asm-llm`, `test-math-a64`, `check-a64`,
-`bench-a64`. Variable `A64_PREFIX ?= aarch64-linux-gnu-` selects tools;
-`A64_RUN ?= qemu-aarch64 -cpu max` is the runner used by test targets when
-the host is not aarch64.
+`bench-a64`, and the `test-*-a64` suites below. On an aarch64 host
+`inference`, `test-math`, `check` and `all` build the A64 engine. Variable
+`A64_PREFIX ?= aarch64-linux-gnu-` selects tools; `A64_RUN ?= qemu-aarch64
+-cpu max` is the runner used by test targets when the host is not aarch64.
 
 ## AArch64 Linux syscall numbers (asm-generic)
 
@@ -79,7 +89,7 @@ sched_getaffinity 123. Number in x8, args x0..x5, `svc #0`, result in x0
 - FPCR is left at its default (round-to-nearest, no flush-to-zero), matching
   the x86 default MXCSR.
 
-## Thread pool (aarch64/threads.s)
+## Memory ordering mapping
 
 x86 relies on TSO and on `lock`-prefixed instructions being full barriers.
 On ARM:
@@ -93,43 +103,54 @@ On ARM:
 | Sleep/wake (Dekker) re-check      | lock inc; re-read  | atomic; `dmb ish`; `ldar`        |
 | Spin hint                         | pause              | `isb`                            |
 
-Same static row partitioning as x86 so output is identical across thread
-counts. 64-byte cache-line-isolated done slots. Worker stacks via mmap.
+Rows are independent, so output is identical across thread counts whatever
+the partition; the pool claims chunks dynamically (see "Thread pool").
+Shared words sit on their own 128-byte lines. Worker stacks via mmap.
 
 ## Verification
 
-1. Kernel golden vectors: for each exported kernel, a harness runs the x86
-   kernel natively (host has AVX2/FMA/F16C) and the A64 kernel under
-   `qemu-aarch64 -cpu max` on the same deterministic inputs and compares raw
-   output bytes. Inputs must include edge cases (zeros, negative zero,
-   denormals, large magnitudes, tails that are not multiples of the unroll).
-2. Synthetic model fixture: a script writes a small random-weight `.asmbin`
-   (real vocab size and tokenizer tables, tiny dim/layers) valid for both
-   binaries. x86 stdout must equal A64 stdout byte for byte, greedy and
-   seeded sampling, single-shot and `--chat`.
-3. Thread determinism: same output for -t 1,2,3,4,8,16 under QEMU.
+References are recorded on x86 only, and every comparison is by bytes:
 
-Real Qwen3 weights are not reachable from the build workspace; real-hardware
-soak and benchmarks happen later on Graviton.
+1. Kernel golden vectors (`make golden-x86`, `make test-kernels-a64`): the
+   x86 kernels run natively on deterministic inputs (edge cases included:
+   zeros, negative zero, denormals, large magnitudes, tails that are not
+   multiples of the unroll); the A64 kernels must give the same bytes.
+2. End-to-end (`make golden-e2e-x86`, `make test-e2e-a64`): small
+   random-weight `.asmbin` models (real vocab size and tokenizer tables, tiny
+   dim/layers) valid for both binaries; the x86 binary is recorded over a
+   matrix of 246 invocations (greedy, seeded sampling, `--chat`, errors,
+   usage, logit dumps) and the exact A64 binary must reproduce stdout, stderr
+   (rules below), exit code and dump files.
+3. Thread determinism: the same invocations at -t 1 2 3 4 5 7 8 16 64 must
+   give the same bytes (checked on x86 at recording time, on A64 by the
+   comparison).
+4. Real weights on hardware: exact mode on all four Gravitons and the x86
+   engine on an EPYC instance (native and inside the amd64 image) give the
+   same bytes on Qwen3-0.6B at 1, 8 and 16 threads, greedy and with `--temp
+   0.8 --seed 7`. Fast mode: all five kernels at 1, 8 and 64 threads, NUMA
+   copy on and off, give identical bytes on every chip (30-36 combinations
+   per chip); fast output differs from exact output (summation order). x86
+   references recorded on the EPYC instance match those recorded on the dev
+   host (all 246 stdout files, 65 logit dumps and the models; only stderr
+   timing lines and three kernel-test vectors with random inputs differ).
 
-Native test runs: references are recorded on x86 only. `make golden-pack`
-(x86) writes `build/golden-a64.tar.gz` with `golden/` (kernel vectors),
-`golden-e2e/` (recordings and synthetic models) and `golden-rss/` (the
-`test-rss-a64` model); `make test-a64-native GOLDEN=<tarball>` on aarch64
-unpacks it to `build/golden-native/` and runs every a64 suite through
-`scripts/test_a64_native.sh` with `A64_PREFIX= A64_RUN=` and the unpacked
-directories (one PASS / FAIL / SKIP line per suite, logs in
-`build/native-logs/`, exit 1 on any failure). On non-x86 hosts the suites
-depend on `golden-check` / `golden-e2e-check`, which name the missing
-directory instead of trying to record. qemu-only checks (`rt_sel.py numa`'s
-`-strace` of set_mempolicy, `rt_sel.py sel`'s no-i8mm runner) print SKIP;
-without i8mm the `il8mmla` rows of the selection test expect the il16sdot
-fallback and the script leaves il8mmla and the smmla tunables out.
+Native test runs: `make golden-pack` (x86) writes `build/golden-a64.tar.gz`
+with `golden/` (kernel vectors), `golden-e2e/` (recordings and synthetic
+models) and `golden-rss/` (the `test-rss-a64` model); `make test-a64-native
+GOLDEN=<tarball>` on aarch64 unpacks it to `build/golden-native/` and runs
+every a64 suite through `scripts/test_a64_native.sh` with `A64_PREFIX=
+A64_RUN=` and the unpacked directories (one PASS / FAIL / SKIP line per
+suite, logs in `build/native-logs/`, exit 1 on any failure). On non-x86 hosts
+the suites depend on `golden-check` / `golden-e2e-check`, which name the
+missing directory instead of trying to record. qemu-only checks (`rt_sel.py
+numa`'s `-strace` of set_mempolicy, `rt_sel.py sel`'s no-i8mm runner) print
+SKIP; without i8mm the `il8mmla` rows of the selection test expect the
+il16sdot fallback and the script leaves il8mmla and the smmla tunables out.
+Without `HOME` (cloud-init) the Go build cache goes to `build/gocache`.
 
-## Phase 1-2 findings (kernels; verified by `make test-kernels-a64`)
+## Exactness notes (kernels; `make test-kernels-a64`)
 
-Corrections / additions to the mapping rules above, found while making the
-kernels byte-exact:
+Additions to the mapping rules above:
 
 - **`sdot` is not exact for weight byte -128.** x86 computes
   `|x| * vpsignb(w, x)`; `vpsignb(-128, x<0)` wraps to -128, so the product
@@ -166,14 +187,14 @@ kernels byte-exact:
   writes `build/golden/`; `make test-kernels-a64` only needs that directory,
   the A64 toolchain and python3 (stdlib).
 
-## Phase 3 findings (full binary; verified by `make test-e2e-a64`)
+## Full binary (`make test-e2e-a64`)
 
-Files: `transformer.s`, `tokenizer.s`, `main.s` (full ports, same symbols,
-same CLI / REPL / stdout / stderr), `threads.s` (single-thread stub),
-`tests/gen_synth_model.py`, `tests/e2e.py`. Binary: `make inference-a64` ->
-`build/a64/asm-llm` (static, stripped, no dynamic section).
+`transformer.s`, `tokenizer.s`, `main.s` are full ports (same symbols, same
+CLI / REPL / stdout / stderr); test tooling in `tests/gen_synth_model.py` and
+`tests/e2e.py`. Binary: `make inference-a64` -> `build/a64/asm-llm` (static,
+stripped, no dynamic section).
 
-### Thread-pool contract (what phase 4 must keep)
+### Pool interface
 
 All entry points are plain AAPCS64 (clobber only x0-x17, v0-v7, v16-v31;
 never x18). Callers (`transformer_forward`, `main.s`) rely on nothing else.
@@ -181,8 +202,7 @@ never x18). Callers (`transformer_forward`, `main.s`) rely on nothing else.
 - `tp_init(x0 = n_threads)`: x86 clamps to [1, MAX_THREADS] with SIGNED
   compares (so `-t 0` -> 1, `-t 1000` -> 64) and spawns n-1 workers. The CLI
   prints the user's raw `-t` value in the `threads=` field, never the clamped
-  count, so the pool must not write back to `opt_threads`. The stub stores the
-  clamped value in a private `tp_n_req` and spawns nothing.
+  count, so the pool must not write back to `opt_threads`.
 - `tp_shutdown()`: called once from the `.Lshutdown` path before
   `model_free`; never on error exits (usage / model / prompt errors exit via
   `sys_exit_group` directly, before or without `tp_init`).
@@ -225,10 +245,12 @@ never x18). Callers (`transformer_forward`, `main.s`) rely on nothing else.
   stderr and exit code 4, before argument parsing. QEMU 8.2: passes on
   `max`, `neoverse-n1`, `neoverse-v1`, `cortex-a76`, `cortex-a55`; fails on
   `a64fx` (LSE but no dotprod), `cortex-a72/a57/a53` (neither).
-- Intentional text difference: usage banner
+- Intentional text differences: usage banner
   `asm-llm (pure AArch64 NEON Qwen3-0.6B Q8_0, zero libc)` instead of
-  `asm-llm (pure x86-64 AVX2/FMA Qwen3-0.6B Q8_0, zero libc)`; plus the
-  A64-only CPU-check message. Everything else is byte-identical.
+  `asm-llm (pure x86-64 AVX2/FMA Qwen3-0.6B Q8_0, zero libc)`, the `-t`
+  usage line (`max 64` instead of `max 32`), the A64-only CPU-check message,
+  and in the default fast build `, kernel=<name>` on the decode statistics
+  line. Everything else is byte-identical.
 - x86 quirks reproduced on purpose: QK-norm loops and the KV-copy head loop are
   do-while (n_heads / n_kv_heads = 0 would wrap); KV copies and the attention
   zeroing work in 32-byte chunks (head_dim not a multiple of 8 overruns exactly
@@ -242,8 +264,9 @@ never x18). Callers (`transformer_forward`, `main.s`) rely on nothing else.
   float rounding, and is caught only by the `--dump-logits` cases. Keep plenty
   of dump-logits cases in the matrix.
 - With x86 thread counts above the host's core count the x86 pool spins and
-  runs very slowly (2-core host: `-t 64` ~25 s for a few tokens). Recording is
-  a one-time cost; keep high `-t` cases short.
+  runs very slowly (2-core host: `-t 64` ~25 s for a few tokens; `docker run
+  --cpus=4` with the old fixed default of 32: 0.28 tok/s). Recording is a
+  one-time cost; keep high `-t` cases short.
 
 ### End-to-end comparison (`aarch64/tests/e2e.py`)
 
@@ -268,36 +291,40 @@ never x18). Callers (`transformer_forward`, `main.s`) rely on nothing else.
      clock_gettime deltas) become `#`. `<N>`, `<T>` and all other bytes are
      compared. The number of masked lines must match on both sides and the
      manifest.
-  2. Banner: the x86 banner line in the golden stderr is replaced by the A64
-     banner line before comparing.
-  3. Default thread count (phase 4), only for cases whose argv has no `-t`
-     element: the golden decode line's `threads=32` is rewritten to
-     `threads=<D>` with D = the usable CPUs (affinity mask and cgroup quota,
-     same rule as the engine) of the harness process clamped to [1, 64] (the
-     binary inherits mask and cgroup), and the number of
-     rewritten lines must equal the number of decode lines. The `-t` usage
-     line is rewritten like the banner (rule 2). See "Phase 4".
+  2. Usage text: the x86 banner line and the x86 `-t` usage line (`default:
+     usable CPUs, max 32`, or `default: 32` in recordings of older x86
+     binaries) in the golden stderr are replaced by the A64 lines before
+     comparing.
+  3. Default thread count, only for cases whose argv has no `-t` element:
+     the recording stores the x86 default of the recording host in the
+     manifest (`x86_default_threads`; absent = 32). The golden decode lines'
+     `threads=<that value>` is rewritten to `threads=<D>` with D = the usable
+     CPUs of the harness process (same rule as the engine, its own copy in
+     e2e.py) clamped to [1, 64] (the binary inherits mask and cgroup), and the
+     number of rewritten lines must equal the number of decode lines. See
+     "Default thread count".
 
-## Phase 4: real thread pool (`aarch64/threads.s`)
+## Thread pool (`aarch64/threads.s`)
 
-Files: `threads.s` (pool), `main.s` (default `-t`), `tests/tp_stress.s`
-(pool stress driver), `tests/e2e.py` (thread-determinism groups, paced chat
-stdin, default-`-t` rule, `soak`), Makefile targets `inference-a64-tiny`,
+Files: `threads.s` (pool, usable CPUs), `main.s` (default `-t`),
+`tests/tp_stress.s` (pool stress driver), `tests/cpus_probe.s` (usable-CPU
+driver), `tests/e2e.py` (thread-determinism groups, paced chat stdin,
+default-`-t` rule, `soak`), Makefile targets `inference-a64-tiny`,
 `test-e2e-a64-tiny`, `test-tp-stress-a64`, `test-tp-stress-a64-all`,
-`soak-a64`.
+`test-cpus-a64`, `soak-a64`.
 
 ### Pool structure
 
 Like `shared/threads.asm`: `n-1` workers from raw `clone`, private 64 KiB
 mmap'd stacks, a generation word that is also the workers' futex word,
 spin-then-futex waiting. Differences, all for performance under real core
-counts (native measurements by the coordinator showed the x86 design
-collapsing from ~250 to 4.4 tok/s at `-t 18` on 18 vCPUs):
+counts (the x86 design, measured natively on ARM, fell from ~250 to 4.4 tok/s
+at `-t 18` on 18 vCPUs):
 
 1. **Dynamic chunk claiming (default).** Every participant, main thread
    included, claims the next chunk of rows (matmul) or heads (attention) from
    a shared counter until the job is exhausted; a slow or descheduled thread
-   holds at most one chunk. Rows and heads are independent (Phase 3), so who
+   holds at most one chunk. Rows and heads are independent, so who
    computes which row cannot change the output bytes. Matmul chunk =
    `max(A64_MM_CHUNK_MIN, ceil(M / (N * A64_CHUNKS_PER_THREAD)))` (defaults
    16 and 4: LM head 151936 rows at 18 threads -> 2111-row chunks, 72 claims;
@@ -341,7 +368,7 @@ stack top differ), so nothing is popped from the new stack; the stack top is
 page aligned, so `sp` is 16-byte aligned at the first instruction. The worker
 zeroes `x29`/`x30` and keeps its state in x19-x27 across AAPCS64 calls.
 
-### Phase 4: ordering argument
+### Ordering argument
 
 Rules used (ARMv8, other-multi-copy-atomic): an acquire (`ldar`, or the
 read half of `ldaddal`/`casal`/`swpal`) that reads the value written by a
@@ -355,18 +382,18 @@ RMWs on one location are totally ordered and never lose updates.
 `g_fp16_scales`, `g_ctx`), plain stores of `W x out M K chunk`,
 `CLAIM_WORD = G<<32`, `CLAIM_DONE = 0`, then `ldaddal gen` (G-1 -> G).
 
-**Fix 1 (found on Apple M5 hardware; the version in commit 5db362a was wrong).**
-The first claiming protocol read `M` and `chunk` from `tp_ctl` with plain
-loads right after the `ldar gen` that returned G, and main published the
-claim word with a plain store. A worker that latched G but arrived late
+**Why the claim word is self-describing (a failure seen on Apple M5).**
+A simpler protocol reads `M` and `chunk` from `tp_ctl` with plain loads right
+after the `ldar gen` that returned G, with the claim word published by a
+plain store. A worker that latched G but arrived late
 (main had finished G without it: M_G = 0, or the others drained it) could
 then see job G+1's `M`/`chunk` while its `ldar CLAIM_WORD` still returned G's
 final word `(G<<32)|next` with `next >= M_G`. Since `next < M_{G+1}`, its
-`casal` on the OLD word succeeded: it computed rows of "job G" using G+1's
+`casal` on the OLD word succeeds: it computes rows of "job G" using G+1's
 fields with no synchronisation on G+1's inputs (wrong bytes, e.g. the first
-head of an attention job), and added them to `CLAIM_DONE` after main had reset
-it for G+1, so the count overshot M and the join never finished (watchdog,
-matmul jobs: the chunk >= 16 makes the stale range large). qemu could not show
+head of an attention job), and adds them to `CLAIM_DONE` after main has reset
+it for G+1, so the count overshoots M and the join never finishes (watchdog,
+matmul jobs: the chunk >= 16 makes the stale range large). qemu cannot show
 it: on a TSO host the window is the few instructions between main's `M` store
 and its claim-word store. Widening exactly that window
 (`plant_bugs.py b13w_claim_trusts_ctl_M_widened`) reproduces both the hang
@@ -374,7 +401,7 @@ and its claim-word store. Widening exactly that window
 within seconds, while the fixed protocol with the same delay passes
 (`b13w_fixed_widened`); `b13_claim_trusts_ctl_M` is the unwidened bug.
 
-Fixed protocol: the claim word is self-describing,
+The protocol used: the claim word is self-describing,
 `[63:49] tag = G & 0x7FFF | [48] attention | [47:24] M | [23:0] next`
 (jobs with M >= 2^23 run on the caller), and main publishes it with `stlr`
 AFTER the job fields, `CLAIM_DONE = 0` and all inputs, then bumps `gen`.
@@ -412,8 +439,8 @@ ordered before them by the `stlr` publish, and the counter only grows); each
 increment is an `ldaddal` (acquire read of the previous one, release write),
 so the chain carries happens-before from every claimant to main. No add can
 belong to an older job: an add follows a successful claim of the job it is
-counted in (2), and that job cannot end before the add. The pre-fix protocol
-broke exactly this (fix 1). A worker that never woke for a job claims nothing
+counted in (2), and that job cannot end before the add. The simpler protocol
+above breaks exactly this. A worker that never woke for a job claims nothing
 and is not waited for. Static mode keeps per-tid `stlr done[t] = G` / `ldar`.
 
 **5. Never a job twice / never a stale job.** A worker latches `my_gen = G`
@@ -467,10 +494,10 @@ polling); at the latest the one returning G_s is followed by a read of the
 stop word that sees it (edge 1). The worker acknowledges with `stlr done[t] =
 low32(stop)` = G_s, NOT with the generation it just read: with dynamic
 claiming a worker can be late for the last job G, read `gen = G`, and then
-already see the stop store (which precedes the bump). An earlier version
-acked with the generation read and hung in tp_shutdown (main waits for G_s);
-`tp_stress` found it within seconds (tiny-spin, `-t 33 -r 50`, watchdog
-reporting stage = shutdown), and it is kept as planted bug b12. In static
+already see the stop store (which precedes the bump). Acking with the
+generation read hangs tp_shutdown (main waits for G_s); `tp_stress` finds
+that within seconds (tiny-spin, `-t 33 -r 50`, watchdog reporting stage =
+shutdown), and it is kept as planted bug b12. In static
 mode (and on x86) it cannot happen because main joins every worker on every
 job, so no worker can still latch G at shutdown. Then the worker runs the join-wake check (static `.bss` only, no
 stack), and calls `SYS_exit`. Main waits for `done[t] == G_s` for every t with
@@ -493,7 +520,7 @@ worker; thread creation orders them before the child's first instruction
 is lowered with a plain store, read by running workers only after a later
 publish (edge 1). x86 leaks the stack of a failed clone; A64 unmaps it.
 
-### Diagnostics and isolation builds (after the hardware failures)
+### Diagnostics and isolation builds
 
 - Stress binaries link `A64_TP_DEBUG=1` pools: per-thread state word
   (spinning-for-job / sleeping-on-gen / claiming / computing [lo,hi) / left-job
@@ -529,24 +556,14 @@ uses head_dim in {32, 64, 96, 128}.
 
 `A64_SPIN_LIMIT` (1000000), `A64_SPIN_US` / `A64_JOIN_SPIN_US` (unset: chosen
 at run time, see below; set: that fixed budget in us), `A64_SPIN_US_FIT` (500),
-`A64_SPIN_US_OVER` (50), `A64_STATIC_PARTITION` (0), `A64_MM_CHUNK_MIN` (16), `A64_CHUNKS_PER_THREAD`
-(4), `A64_ATTN_CHUNK` (1). `make ... NAME=value` for the main build (a stamp
-file rebuilds `threads.o` when the set changes); the `build/a64/tiny/`
-binaries use `A64_SPIN_LIMIT=$(A64_TINY_SPIN)` (2), which sends nearly every
-wait through both futex paths. `tp_spin_limit` (.rodata) exposes the poll cap.
-Defaults were chosen under qemu on a 2-core x86 host (where time runs ~10-30x
-slow), so they are a starting point: spin budgets of 20/50/100/300 us were
-compared (decode tok/s at -t 2/4/8/16: 20 us flattest when oversubscribed,
-300 us collapses to 0.5x; 50 us within noise of the best at -t 2 and close to
-flat beyond the core count); chunk minimum 8/16/32 and chunks-per-thread
-2/4/8 were within noise. They must be re-tuned natively.
-
-Native correction (Graviton2, reported measurement, not reproduced here): with
-the 50 us spin budgets decode throughput collapsed at 56-64 threads (56 tok/s,
-against 190 tok/s with 500 us), and 500 us was no worse at 32 threads. Both
-spin defaults became 500 us. The qemu result above (300 us halving throughput
-when oversubscribed) then showed up natively too, which led to the run-time
-choice below.
+`A64_SPIN_US_OVER` (50), `A64_STATIC_PARTITION` (0), `A64_MM_CHUNK_MIN` (16),
+`A64_CHUNKS_PER_THREAD` (4), `A64_ATTN_CHUNK` (1). `make ... NAME=value` for
+the main build (a stamp file rebuilds `threads.o` when the set changes); the
+`build/a64/tiny/` binaries use `A64_SPIN_LIMIT=$(A64_TINY_SPIN)` (2), which
+sends nearly every wait through both futex paths. `tp_spin_limit` (.rodata)
+exposes the poll cap. Chunk minimum 8/16/32 and chunks-per-thread 2/4/8 were
+within noise of each other; the spin budgets are set by the measurements
+below.
 
 ### Spin budget and usable CPUs
 
@@ -556,64 +573,104 @@ Rule: `U` = usable CPUs = min(CPUs in the affinity mask, cgroup CPU quota).
 join. Without `-t` the thread count is `U` clamped to [1, 64], so the default
 always gets 500 us.
 
-Measured on Graviton (decode tok/s, `taskset` to 8 cores, reported, not
-reproduced here): 500 us against 50 us was 188 vs 212 at 12 threads, 113 vs
-174 at 16, 45-64 vs 74-96 at 32; with threads <= cores 500 us is the better
-one (Graviton2, 56-64 threads on 64 cores: 190 vs 56). A container with a CPU
-quota is the realistic oversubscribed case: its affinity mask still shows
-every host CPU.
+Measured (Qwen3-0.6B decode tok/s; fixed 50 us / fixed 500 us / automatic):
+
+| case | 50 us | 500 us | automatic |
+|---|---|---|---|
+| Graviton2, 64 cores, 32 threads | 198.8 | 204.0 | 203.3 |
+| Graviton2, 48 threads | 187.5 | 200.2 | 198.7 |
+| Graviton2, 56 threads | 180.3 | 197.8 | 195.9 |
+| Graviton2, 64 threads | 56.8 | 192.3 | 189.8 |
+| Graviton3, 64 threads | 234.8 | 248.5 | 244.9 |
+| Graviton4, 64 threads | 259.4 | 291.1 | 279.8 |
+| Graviton5, 64 threads | 230.9 | 235.1 | 238.7 |
+
+More threads than cores (`taskset` to 8 cores):
+
+| chip | 12 threads | 16 threads | 32 threads |
+|---|---|---|---|
+| Graviton2 | 142.3 / 125.7 / 141.2 | 121.9 / 83.3 / 123.2 | 71.7 / 44.6 / 74.7 |
+| Graviton3 | 147.1 / 132.6 / 146.8 | 131.0 / 83.7 / 129.2 | 79.8 / 46.7 / 77.6 |
+| Graviton4 | 175.4 / 157.5 / 174.0 | 152.7 / 102.9 / 153.0 | 96.7 / 56.2 / 101.2 |
+| Graviton5 | 211.9 / 185.5 / 209.6 | 169.6 / 110.0 / 178.7 | 111.8 / 61.4 / 117.1 |
+
+So 500 us is right when every thread has a core (50 us collapses Graviton2 at
+full core count), 50 us when they do not (500 us loses up to 45%), and the
+automatic choice tracks the better one in both cases. For comparison,
+llama.cpp (built without OpenMP) with 12 threads on 8 cores ran at 0.13
+tok/s. A container with a CPU quota is the realistic oversubscribed case: its
+affinity mask still shows every host CPU.
 
 `tp_usable_cpus` (computed once, cached):
 - affinity: raw `sched_getaffinity(0, 1024, buf)` + popcount (failure:
   unknown);
-- cgroup v2: `/sys/fs/cgroup/cpu.max`, `max <period>` = no limit,
-  `<quota> <period>` -> ceil(quota / period);
-- cgroup v1: `/sys/fs/cgroup/cpu/cpu.cfs_quota_us` (-1 = no limit) and
-  `cpu.cfs_period_us`, same rounding;
-- an unreadable or malformed file, a zero quota or period: no limit; both
-  readable: the smaller limit. `/proc/self/cgroup` is not consulted: inside a
-  container `/sys/fs/cgroup` is the container's own cgroup; on a host the
-  root cgroup has no quota file, so no limit applies;
+- quota files: cgroup v2 `cpu.max` (`max <period>` = no limit, `<quota>
+  <period>` -> ceil(quota / period)); cgroup v1 `cpu.cfs_quota_us` (-1 = no
+  limit) with `cpu.cfs_period_us`, same rounding, under both `cpu/` and
+  `cpu,cpuacct/`;
+- where (`tp_cgroup_cpus`): at the mount root `/sys/fs/cgroup` (what a
+  container with its own cgroup namespace sees; `docker run --cpus=4` works
+  through this), and in the process's own cgroup and every parent up to the
+  root, from `/proc/self/cgroup`: the v2 line `0::<path>` gives
+  `/sys/fs/cgroup<dir>/cpu.max`, the v1 line whose controller list holds
+  `cpu` gives `/sys/fs/cgroup/cpu<dir>/...` and
+  `/sys/fs/cgroup/cpu,cpuacct<dir>/...`, for `<dir>` = the path and each
+  parent. This finds a quota set on the host, e.g. `systemd-run --scope -p
+  CPUQuota=400%` (measured before the walk existed: that quota was not seen,
+  64 threads ran at 11.7-17 tok/s). At most 4095 bytes of
+  `/proc/self/cgroup` are read; a line cut there still names an ancestor or a
+  missing directory;
+- every readable limit counts and the smallest wins; an unreadable or
+  malformed file, a zero quota or period, a missing directory: no limit;
 - `U` = min(affinity, limit); affinity unknown: the limit, or 32 without one.
 
-`A64_SPIN_US` / `A64_JOIN_SPIN_US` given on the build line keep the old
-behaviour (that budget, fixed). Test hooks, not in the usage text:
-`--cpus <n>` replaces `U`, `--cgroup-root <dir>` reads the quota files under
-`<dir>`. `make test-cpus-a64` (`tests/cpus_test.py`, driver
-`tests/cpus_probe.s`) covers quota parsing (v2 max, whole and fractional
-quotas, malformed, v1, v1 -1, both, missing), the 500/50 choice, a fixed-budget
-build, and the default `-t` of `asm-llm`. The server (`server/cpus.go`)
-applies the same rule when `THREADS` is 0.
+`A64_SPIN_US` / `A64_JOIN_SPIN_US` given on the build line fix the budgets.
+Test hooks, not in the usage text: `--cpus <n>` replaces `U`,
+`--cgroup-root <dir>` reads the quota files under `<dir>` instead of
+`/sys/fs/cgroup`, `--proc-cgroup <file>` replaces `/proc/self/cgroup`.
+`make test-cpus-a64` (`tests/cpus_test.py`, driver `tests/cpus_probe.s`)
+covers quota parsing (v2 max, whole and fractional quotas, malformed, v1, v1
+-1, both, missing), the path walk (leaf, parent only, smallest of several
+levels, v1 `cpu` and `cpu,cpuacct`, missing directories, missing or malformed
+proc file), the 500/50 choice, a fixed-budget build, and the default `-t` of
+`asm-llm`, each against the harness's own copy of the rule. The x86 engine
+(`shared/threads.asm`) and the server (`server/cpus.go`) implement the same
+rule.
 
-### Deviations from the pre-phase-4 plan / from x86
+### Differences from the x86 pool
 
 - Dynamic chunk claiming by default, static x86 partition behind a switch.
-- Bounded spins with a timer budget on both sides and a main-thread join
-  futex (x86: unbounded main spin).
+- Bounded spins with a timer budget on both sides, chosen from the usable CPU
+  count, and a main-thread join futex (x86: unbounded main spin).
 - `clone` flags are x86's `CLONE_THREAD_FLAGS | CLONE_SYSVSEM`: qemu-user's
   `do_fork()` returns EINVAL for a `CLONE_VM` clone without the full glibc set
   (VM|FS|FILES|SIGHAND|THREAD|SYSVSEM). CLONE_SYSVSEM only shares SysV
   semaphore undo state, which nothing uses. (With x86's exact flags the pool
-  silently ran single-threaded under qemu: `n` dropped to 1.)
+  silently runs single-threaded under qemu: `n` drops to 1.)
 - tp_shutdown joins the workers and unmaps their stacks (8).
 - 128-byte line stride.
-- New A64-only symbols: `tp_default_threads` (main.s), `tp_usable_cpus`,
-  `tp_set_cpus`, `tp_set_cgroup_root` (main.s test hooks), `tp_get_nthreads`,
-  `tp_get_spin_us`, `tp_affinity_cpus`, `tp_cgroup_cpus`, `tp_spin_limit`
-  (drivers).
+- Both pools have `tp_default_threads`, `tp_usable_cpus`, `tp_set_cpus`,
+  `tp_set_cgroup_root`, `tp_set_proc_cgroup` (main test hooks). A64 only:
+  `tp_get_nthreads`, `tp_get_spin_us`, `tp_affinity_cpus`, `tp_cgroup_cpus`,
+  `tp_spin_limit` (drivers).
 
-### Intentional behaviour difference: default `-t`
+### Default thread count
 
-Without `-t`, x86 uses 32 threads; A64 uses the usable CPU count `U`
-(affinity mask and cgroup CPU quota, "Spin budget and usable CPUs"), clamped
-to [1, 64]. `-t N` behaves exactly as on x86 (signed clamp to [1, 64], raw
-value printed in `threads=`). The usage line reads `-t <threads>  Thread
-count (default: usable CPUs, max 64)`. e2e rule 3 is the only comparison change for it, and applies only
-to cases without `-t`.
+Without `-t`, both engines use the usable CPU count `U` ("Spin budget and
+usable CPUs"): the A64 engine clamps it to [1, 64], the x86 engine to [1, 32]
+(its pool spins without a time bound, and its best measured thread count on
+a 16-vCPU EPYC was 8). `-t N` behaves as before on both (signed clamp to [1,
+64], raw value printed in `threads=`). Usage lines: `-t <threads>  Thread
+count (default: usable CPUs, max 64)` (A64) and `... max 32)` (x86). The
+server passes `-t` explicitly (`min(U, 64)` when `THREADS` is 0). Measured
+before this rule existed on x86: `docker run --cpus=4` of the amd64 eval
+image ran 32 threads at 0.28 tok/s; the arm64 image picked 4 threads by
+itself. `make test-threads-x86` (`tests/x86_threads_test.py`) checks the x86
+default under fake cgroup trees, `--cpus` and `taskset`.
 
-### Tests (phase 4)
+### Pool tests
 
-- e2e matrix: 147 phase-3 cases plus 99 thread-determinism cases:
+- e2e matrix: 147 single-run cases plus 99 thread-determinism cases:
   for each shape s1/s2/s3, `greedy` (`--dump-logits`), `sample`, and `chat`
   (paced stdin, 0.25 s per line, so the pool sleeps on the futex between
   turns) at `-t 1 2 3 4 5 7 8 16`, plus `short` at those and `-t 64`. Recording
@@ -631,14 +688,14 @@ to cases without `-t`.
 `matmul_q8_0_range` exists in two modes, chosen at assemble time with
 `--defsym` (upstream's `FAST_Q8` convention):
 
-- `A64_EXACT=1`: the phase 1-3 kernel, unchanged (identical instructions;
-  bit-exact with x86 for any weight byte including -128). `make
+- `A64_EXACT=1`: the kernel that is bit-exact with x86 for any weight byte
+  including -128. `make
   test-kernels-a64` and `make test-e2e-a64` always build and test this mode
   (`build/a64/exact/`, `build/a64/kt_a64`, `build/a64/test_math`), whatever
   the default is. `matmul.s` assembled without any `--defsym` is exact.
-- `A64_EXACT=0` (the Makefile default): fast kernel, `Q8_VARIANT=n`
-  (default 15). Contract: weight bytes in [-127, 127] (what the exporter
-  writes).
+- `A64_EXACT=0` (the Makefile default): fast kernels, `Q8_VARIANT=rt`
+  (default: run-time selection, below) or a fixed variant `Q8_VARIANT=n`.
+  Contract: weight bytes in [-127, 127] (what the exporter writes).
 
 Builds (only `matmul.o` depends on the mode; it is assembled per mode into its
 own directory, so modes cannot mix):
@@ -647,11 +704,12 @@ own directory, so modes cannot mix):
 |---|---|
 | `build/a64/asm-llm` | the `A64_EXACT`-selected binary (relinked when the mode changes) |
 | `build/a64/exact/asm-llm`, `build/a64/fast/asm-llm` | both modes side by side (`inference-a64-exact`, `inference-a64-fast`; fast uses `Q8_VARIANT`) |
+| `build/a64/rt/asm-llm` | the run-time selection build, whatever `Q8_VARIANT` is |
 | `build/a64/var/{asm-llm,q8_bench,kt_a64}-vN` | every variant in `Q8_VARIANTS` (`make a64-variants`); `q8_bench-exact` too |
 
 Targets: `test-fast-kernels-a64`, `test-fast-e2e-a64`, `test-fast-a64` (both),
 `test-fast-bugs-a64` (planted bugs), `test-a64-modes` (exact golden tests +
-fast tests), `check-a64-clang` (now also assembles every fast variant).
+fast tests), `check-a64-clang` (assembles every build and variant with clang).
 All comparison scripts are python3 stdlib only; native runs use
 `A64_PREFIX= A64_RUN=`.
 
@@ -789,11 +847,30 @@ only for `il16sdot` and `il8mmla`. The table is `q8_sel_tab` in `q8sel.inc`:
 | Apple 0x61 / any | - | `r2pf512` |
 | anything else, unreadable MIDR | - | `r2pf512` |
 
-The Graviton rows come from native decode throughput measurements of the
-tune-a64 builds of these kernels (real Qwen3-0.6B weights) made outside this
-repository; they are not reproduced here. The Apple row
-follows the M5 one-thread measurements under "Variants" (two rows with 512 B
-prefetch best). Change a row, not the code, when new measurements disagree.
+The rows come from native sweeps of the forced kernels (Qwen3-0.6B decode
+tok/s, 64-vCPU instances, median of 3 interleaved rounds):
+
+| chip | threads | r1legacy | r1none | r2pf512 | il16sdot | il8mmla | automatic |
+|---|---|---|---|---|---|---|---|
+| Graviton2 (no i8mm) | 1 | 27.0 | 21.1 | 19.6 | 18.9 | - | 26.8 |
+| | 16 | 198.3 | 183.6 | 179.2 | 171.1 | - | 199.5 |
+| | 32 | 200.7 | 199.3 | 200.1 | 196.5 | - | 200.5 |
+| Graviton3 | 1 | 32.9 | 33.0 | 26.7 | 37.9 | 36.7 | 37.9 |
+| | 8 | 179.5 | 174.3 | 158.6 | 188.4 | 184.8 | 186.7 |
+| | 32 | 253.4 | 239.0 | 262.1 | 238.6 | 241.5 | 262.3 |
+| | 48 | 259.1 | 245.8 | 267.7 | 252.1 | 256.4 | 266.9 |
+| Graviton4 | 1 | 41.8 | 46.4 | 35.1 | 44.0 | 44.0 | 43.8 |
+| | 16 | 296.6 | 292.7 | 278.5 | 293.1 | 297.4 | 301.1 |
+| | 32 | 356.7 | 341.9 | 343.4 | 347.5 | 347.1 | 346.5 |
+| Graviton5 | 1 | 48.8 | 49.1 | 46.3 | 49.3 | 50.2 | 49.9 |
+| | 2 | 89.2 | 87.3 | 83.7 | 81.9 | 87.5 | 88.8 |
+| | 16 | 321.3 | 312.9 | 315.0 | 241.9 | 245.2 | 321.8 |
+
+On Graviton4 the kernels are within run-to-run noise of each other (another
+c8g host gave il8mmla 42.3 against r1none 40.7 at one thread). On Graviton5
+the interleaved kernels fall behind from 8 threads on. The Apple row follows
+the M5 one-thread measurements under "Variants" (two rows with 512 B prefetch
+best). Change a row, not the code, when new measurements disagree.
 
 CLI (fast default build only): `--kernel <name>` forces a kernel (unknown
 name: message listing the names, exit 1); `--midr <hex>` replaces the sysfs
@@ -821,16 +898,19 @@ to fail for it and pass for the other kernels.
 
 ### NUMA weight copy (run-time selection build)
 
-Reported measurement (not reproduced here): on a 2-node Graviton5 with kernel
-`r1none`, `numactl --interleave=all` raised peak decode throughput from 228
-to 303 tok/s; without it the weights sat on one node (page cache of the
-model file). The engine now does the equivalent itself.
+On a 2-node Graviton5 the weights sit in one node's page cache (the model
+file): without any spreading the machine plateaued at about 228 tok/s at 32
+threads, and with everything bound to one node at about 230. `numactl
+--interleave=all` around the engine lifted that to about 303. The engine
+does the equivalent itself, so no wrapper is needed.
 
 Measured with the engine's own copy (2-node Graviton5, decode tok/s, copy
 off / on): 1 thread 49.7 / 46.1, 2 threads 88.5 / 83.0, 3 threads 104.2 /
 119.6, 4 threads 129.8 / 147.0, 8 threads 196.7 / 241.8, 16 threads 191.2 /
 320.4. The copy costs 6-7% at one and two threads and wins from three up,
 hence the thread threshold of the automatic rule: at least 3 threads.
+llama.cpp on the same machine: 193.8 tok/s at 16 threads, 284 under `numactl
+--interleave=all`.
 
 - `q8_numa_init(mode, list)` (main.s, before `model_init`): counts the nodes
   in `/sys/devices/system/node/online` ("0", "0-1", "0,2-3"; unreadable =
@@ -855,20 +935,20 @@ hence the thread threshold of the automatic rule: at least 3 threads.
   runs the selected plain kernel on the copy. Interleaved kernels: their
   repacked copy is the only copy, made under the same policy (and
   `MADV_HUGEPAGE`, as before).
-- `q8_tab` is now kept sorted by W and the dispatcher does a binary search
+- `q8_tab` is kept sorted by W and the dispatcher does a binary search
   (113 entries for Qwen3-0.6B: 7 steps instead of a scan of up to 113 on
   every call; the plain kernels are called per chunk, often with few rows).
   The tunable repack build still scans it linearly, which works on a sorted
   table too.
 - Single node, option not forced: no copy, no syscall, table empty: the plain
-  kernels run exactly as before. Memory cost when on: see "Releasing the
-  copied file pages".
+  kernels read the file mapping. Memory cost when on: see "Releasing the
+  copied file pages". On Graviton5, strace shows set_mempolicy called twice
+  when the copy is made and never at one thread.
 
 ### Releasing the copied file pages
 
-Reported measurement (Graviton, not reproduced here): with a copy (NUMA or
-the interleaved repack) peak RSS went from 629 to 1248 MB, because the file
-mapping stayed resident next to the copy. Now `q8_prepare_model` calls
+Keeping the file mapping resident next to a copy (NUMA or the interleaved
+repack) doubles the weights in memory. `q8_prepare_model` therefore calls
 `q8_release_src(W, M, K)` right after each layer matrix's copy is made:
 `madvise(MADV_DONTNEED)` on the pages lying wholly inside the matrix's M rows
 (`[roundup(W, page), rounddown(W + M * row_stride, page))`). Pages shared
@@ -879,10 +959,12 @@ The mapping is private and never written, so a stray later read would only
 fault the same bytes back in. The page size is not looked up: 4 KiB
 alignment first, then 16 and 64 KiB while madvise returns EINVAL. Releasing
 per matrix (not after all copies) keeps the peak at about one copy plus one
-matrix. Expected for Qwen3-0.6B: every layer matrix released, the embedding
-(151936 x 1088 bytes, about 165 MB) resident twice; not measured on
-hardware yet. `--keep-mapped-weights` (test hook, every build) skips the
-release.
+matrix. For Qwen3-0.6B every layer matrix is released and the embedding
+(151936 x 1088 bytes, about 165 MB) stays resident twice. Measured peak RSS
+(Qwen3-0.6B, 8 threads): no copy 631 MB; NUMA copy or interleaved copy 849
+MB (787 MB on Graviton5); without the release 1250 MB. Load time for a
+16-token run: 0.08-0.15 s wall without a copy, 0.18-0.37 s with one.
+`--keep-mapped-weights` (test hook, every build) skips the release.
 
 `make test-rss-a64` (`tests/rss_test.py`, model from `gen_synth_model.py
 --shapes rss`: 12 layers of 1.9 MB next to a 41 MB embedding) starts the
@@ -896,7 +978,7 @@ single-shot run is the same. The e2e suites with copies (`test-numa-a64`,
 
 Tests: `make test-numa-a64` (`rt_sel.py numa`: copy made or not, seen as
 peak RSS growth over a no-copy run at the same thread count, for the auto
-rule through `--numa-online` at -t 1, 2, 3, 4, 8, 16 and for the overrides; under qemu `-strace` that
+rule through `--numa-online` at -t 1, 2, 3, 8, 16 and for the overrides; under qemu `-strace` that
 set_mempolicy is called as interleave then default exactly when on; the
 exact build's refusal; then the e2e matrix with `--numa-interleave=1` for
 every kernel and without `--kernel`, byte-identical with V19).
@@ -960,9 +1042,63 @@ check and counted. Observed worst case: 0.15 of the bound (A2), 0.20 (A5).
   per row, V1 hi/lo mix-up); each must fail the kernel tests and, where the
   bug is numeric, the e2e test.
 
+## Measured performance
+
+Qwen3-0.6B Q8_0, decode tok/s, `-n 64`, greedy, 25-token prompt, default
+fast build with the automatic kernel; llama.cpp built from master the same
+day (`-DGGML_NATIVE=ON -DGGML_OPENMP=OFF`, `llama-bench -ngl 0 -p 0 -n 64`).
+AWS c6g/c7g/c8g/c9g.16xlarge (64 vCPU) and c7a.4xlarge (16 vCPU), Amazon
+Linux 2023, unpinned; median of 3 interleaved rounds. M5: Linux arm64 VM
+under Docker Desktop, 12 CPUs, 5 rounds, other work running on the host.
+
+| machine | 1 thread | 16 threads | best (threads) |
+|---|---|---|---|
+| Graviton2 (Neoverse N1) | 26.8 / 27.6 | 199.5 / 170.7 | 200.5 (32) / 172.9 (32) |
+| Graviton3 (Neoverse V1) | 37.9 / 40.2 | 224.4 / 217.5 | 266.9 (48) / 223.7 (32) |
+| Graviton4 (Neoverse V2) | 43.8 / 43.9 | 301.1 / 263.3 | 346.5 (32) / 280.5 (32) |
+| Graviton5 (Neoverse V3, 2 NUMA nodes) | 49.9 / 50.3 | 321.8 / 193.8 | 321.8 (16) / 193.8 (16) |
+| Apple M5 (Linux VM) | 90.1 / 93.8 | 325.3 / 242.6 at 12 | 325.3 (12) / 253.5 (8) |
+| EPYC 9R14, x86 engine | 40.6 / 32.1 | 103.4 / 104.3 | 113.0 (8) / 104.3 (16) |
+
+(ours / llama.cpp). M5 also: 4 threads 220.9 / 204.1, 8 threads 286.7 /
+253.5. x86 engine by thread count: 1 40.6, 2 78.5, 4 111.4, 8 113.0, 16
+103.4 (llama.cpp 32.1, 50.4, 86.4, 104.0, 104.3).
+
+Where llama.cpp is still faster: one thread on every ARM machine (Graviton2
+3%, Graviton3 6%, Graviton4 even, Graviton5 1%, M5 4%), two threads on
+Graviton3 (67.6 against 72.1) and Graviton5 (88.8 against 90.3; Graviton2
+50.1 against 50.3 is within noise), four threads on Graviton3 (117.3 against
+121.9). The x86 engine ties at 16 threads. On every ARM machine this engine
+is ahead from 8 threads up.
+
+## Not tested, or open
+
+- The `/proc/self/cgroup` walk on hardware: under `systemd-run --scope -p
+  CPUQuota=400%` on a cgroup v2 host (it was measured to fail before the
+  walk existed), and on a cgroup v1 host. Covered here by fake trees only.
+- The x86 default thread count in `docker run --cpus=4` of the amd64 image
+  (it ran 32 threads before; covered here by fake trees and `taskset`).
+- The NUMA threshold of 3 as shipped (the 3- and 4-thread numbers above were
+  taken with the copy forced on and off), machines with more than two nodes,
+  and the actual page placement (qemu-user has no set_mempolicy; the dev host
+  has one node).
+- The native `test-numa-a64` and `test-server` runs on the Gravitons after
+  the last fixes (a test-detection bug and the missing Go build cache under
+  cloud-init made them fail there; everything else passed natively on
+  Graviton2/3/4/5 and the M5 VM).
+- The x86 engine's CPU check on real pre-AVX2 hardware (tested under qemu CPU
+  models Westmere, SandyBridge, IvyBridge only: exit status 4, one line).
+- Graviton5 at two threads: forcing `il16sdot` measured 81.9 tok/s while the
+  automatic choice (also `il16sdot`) measured 88.8; not explained beyond
+  run-to-run variation.
+- More than 64 CPUs in one process (the pool caps at 64 threads; the affinity
+  buffer holds 8192 CPUs).
+
 ## Worker mode (`--worker`)
 
-`asm-llm -m MODEL [-t N] [-c CTX] --worker` turns the binary into a
+Both engines implement it (x86: `01-qwen3-inference/main.asm`, tested by
+`make test-worker-x86`). `asm-llm -m MODEL [-t N] [-c CTX] --worker` turns
+the binary into a
 long-lived worker that a front end (`server/`) drives over stdin/stdout with
 binary frames, one request at a time. The flag is additive: without it the
 CLI and REPL are unchanged (all e2e cases byte-identical; the usage text does

@@ -2,7 +2,7 @@
 
 A complete inference engine for **Qwen/Qwen3-0.6B** written in **100% pure x86-64 NASM assembly** for Linux.
 
-- **14,712 bytes** stripped static ELF executable (`FAST_Q8=1`, default) or **14,008 bytes** (`FAST_Q8=0`, legacy FP32-activation mode).
+- **14,712 bytes** stripped static ELF executable (`FAST_Q8=1`, default) or **14,008 bytes** (`FAST_Q8=0`, legacy FP32-activation mode) as originally released; with worker mode and usable-CPU detection the `FAST_Q8=1` build is now 18,728 bytes.
 - **Zero runtime dependencies:** no `gcc`, no `libc`, no `libm`, no dynamic linker, no `.so` files.
 - **Full Qwen3 architecture:** GQA (`16Q / 8KV`, `head_dim = 128`), per-head QK-Norm (`RMSNorm` on Q and K before RoPE), split-half NeoX RoPE (`rope_theta = 1e6`), SwiGLU MLP, tied embeddings / LM head, persistent multi-turn KV-cache (`--chat`), greedy and temperature/top-p sampling.
 - **Built-in BPE tokenizer in assembly:** Fibonacci-hashed open-addressing merge table (`524,288` slots, 100% token-exact match with HuggingFace `AutoTokenizer`), UTF-8 prompt encoding (English, Cyrillic, code, numbers), Qwen3 chat template (default no-think and `--think` reasoning mode), and raw `write()` streaming to stdout.
@@ -82,7 +82,7 @@ There is no dynamic section in this file.
 
 ### AArch64 (ARM64) Build
 
-On an ARMv8.2-A + dotprod + LSE host (e.g. AWS Graviton2 or newer) `make inference` builds the pure A64 port (`aarch64/`) to the same `build/asm-llm` path; `make inference-a64` is the explicit target, also for cross builds. `A64_EXACT=1` selects the kernel that is bit-exact with the x86 `FAST_Q8=1` build, `A64_EXACT=0` (default) the fast kernel. The CLI below applies unchanged, except that the default `-t` is the number of usable CPUs (affinity mask capped by a cgroup CPU quota), and `--worker` turns the binary into a long-lived worker for the HTTP front end (`server/`). Details: [aarch64/DESIGN.md](../aarch64/DESIGN.md) and the top-level [README](../README.md).
+On an ARMv8.2-A + dotprod + LSE host (e.g. AWS Graviton2 or newer) `make inference` builds the pure A64 port (`aarch64/`) to the same `build/asm-llm` path; `make inference-a64` is the explicit target, also for cross builds. `A64_EXACT=1` selects the kernel that is bit-exact with the x86 `FAST_Q8=1` build, `A64_EXACT=0` (default) the fast kernel. The CLI below applies unchanged; the default `-t` is the number of usable CPUs as on x86, but capped at 64 instead of 32. Details: [aarch64/DESIGN.md](../aarch64/DESIGN.md) and the top-level [README](../README.md).
 
 ### 4. Run Inference
 
@@ -117,7 +117,7 @@ On an ARMv8.2-A + dotprod + LSE host (e.g. AWS Graviton2 or newer) `make inferen
 | `-m <path>` | *(required)* | Path to `.asmbin` weight file |
 | `-p <text>` | built-in | User prompt (UTF-8) |
 | `-n <int>` | `128` | Maximum generated tokens |
-| `-t <int>` | `32` | Worker thread count (`clone()` + `futex()` pool); AArch64 build: usable CPUs (affinity mask, cgroup CPU quota) |
+| `-t <int>` | usable CPUs, max 32 | Worker thread count (`clone()` + `futex()` pool). Default: min(CPUs in the affinity mask, cgroup CPU quota), the quota read at `/sys/fs/cgroup` and in the process's own cgroup and its parents (from `/proc/self/cgroup`); AArch64 build: max 64 |
 | `-c <int>` | `2048` | KV-cache context length |
 | `--chat` | off | Interactive multi-turn chat via raw Linux `read(0)`/`write(1)` syscalls; preserves KV-cache across turns, supports `/clear` (`/new`, `/reset`), `/think`, `/nothink`, `/quit` (`/exit`, Ctrl-D), and prints `ctx=X/2048` |
 | `--think` | off | Enable Qwen3 `<think>...</think>` reasoning mode |
@@ -128,7 +128,7 @@ On an ARMv8.2-A + dotprod + LSE host (e.g. AWS Graviton2 or newer) `make inferen
 | `--seed <uint>` | `42` | PRNG seed for sampling |
 | `--dump-logits <path>` | none | Dump final prefill logits (`[vocab_size]` FP32) to file |
 | `--print-tokens` | off | Print `PROMPT_TOKENS:` and `GEN_TOKENS:` CSV lines to stderr |
-| `--worker` | off | AArch64 build only: framed stdin/stdout worker for `server/` (protocol in `aarch64/DESIGN.md`) |
+| `--worker` | off | Framed stdin/stdout worker for the HTTP front end `server/` (both engines; protocol in `aarch64/DESIGN.md`) |
 | `-h`, `--help` | - | Print usage and exit |
 
 ---

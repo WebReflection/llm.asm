@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 gen_synth_model.py -- deterministic synthetic .asmbin fixtures for the
-end-to-end x86 <-> AArch64 comparison (see aarch64/DESIGN.md, phase 3).
+end-to-end x86 <-> AArch64 comparison (see aarch64/DESIGN.md, "Verification").
 
 Writes small random-weight models that BOTH build/asm-llm (x86) and
 build/a64/asm-llm accept:

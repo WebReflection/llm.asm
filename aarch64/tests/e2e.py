@@ -464,7 +464,7 @@ def build_matrix():
         stdin="".join(f"turn {i}\n" for i in range(12)))
     add("chat-threads-3", ["-m", s1b, "--chat", "-n", "4", "-t", "3"], stdin="hi\n/clear\nyo\n",
         timeout_scale=2)
-    # --- phase 4: thread determinism (same invocation at many -t) ---
+    # --- thread determinism (same invocation at many -t) ---
     # Shapes s1 (4 heads), s2 (3 heads), s3 (2 heads): at -t > heads some
     # workers get empty attention ranges; M < N never happens for matmuls here
     # (dim >= 32) but does for attention. v1 / v2 alternate per kind.
@@ -788,7 +788,7 @@ def cmd_soak(a):
         rx = re.compile(a.filter)
         groups = {g: v for g, v in groups.items() if rx.search(g)}
     if not groups:
-        sys.exit("soak: no thread-determinism groups selected (re-record goldens with phase-4 e2e.py?)")
+        sys.exit("soak: no thread-determinism groups selected (re-record the goldens with this e2e.py?)")
     # reference golden per group: its -t 1 case
     refs = {}
     for g, cs in groups.items():
