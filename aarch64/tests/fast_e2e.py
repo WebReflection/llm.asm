@@ -6,6 +6,10 @@ the x86 recordings of e2e.py (build/golden-e2e). Python 3 stdlib only.
 The fast kernel changes float rounding, so only part of the matrix can be
 byte-identical. Rules (see DESIGN.md "Exact and fast kernels"):
 
+0. A run-time kernel selection build ends every decode statistics line with
+   ", kernel=<name>"; that suffix is removed from the fast stderr first (it
+   must then be on every decode line).
+
 1. Non-numeric cases = recordings with no prefill/decode statistics line on
    stderr (timing_lines == 0 in the MANIFEST: usage, argument and model errors,
    chat sessions that never run the model, ...). These must be byte-identical
@@ -221,6 +225,9 @@ def main():
 
     def job(c):
         r = e2e.run_case(c, a.fast, a.run, models_dir, a.timeout)
+        # run-time selection build: drop ", kernel=<name>" (one per decode line)
+        n_dec = r["stderr"].count(b"[asm-llm] decode : ")
+        r["stderr"], knames = e2e.strip_kernel_suffix(r["stderr"])
         base = os.path.join(cdir, c["name"])
         g_out = open(f"{base}.stdout", "rb").read()
         g_err = open(f"{base}.stderr", "rb").read()
@@ -230,6 +237,8 @@ def main():
         am_err, a_nm = e2e.mask_timing(r["stderr"])
         numeric = c["timing_lines"] > 0
         problems, notes = [], []
+        if knames and len(knames) != n_dec:
+            problems.append(f"{len(knames)} kernel suffixes for {n_dec} decode lines")
         if not e2e.passes_t(c["args"]):
             gm_err, n_rw, n_dec = e2e.set_decode_threads(gm_err, e2e.X86_DEFAULT_THREADS, e2e.a64_default_threads())
             if n_rw != n_dec:

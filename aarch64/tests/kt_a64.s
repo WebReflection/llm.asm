@@ -51,7 +51,13 @@
 
         .text
         .global _start
+        .weak   q8_test_setup                   // tests/kt_sel.s (run-time selection build)
 _start:
+        mov     x0, sp
+        ldr     x9, =q8_test_setup              // 0 unless kt_sel.o is linked
+        cbz     x9, 0f
+        blr     x9
+0:
         ADDR    x20, inbuf
         mov     x21, #0                         // total read
 1:

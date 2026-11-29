@@ -19,7 +19,7 @@ CMDLINE ?=
 #
 # Compile-time kernel toggles:
 #   FAST_Q8=1|0    x86 only: INT8xINT8 AVX2 kernel (default) or FP32 activations
-#   A64_EXACT=0|1  AArch64 only: fast kernel (default, Q8_VARIANT=n) or the kernel
+#   A64_EXACT=0|1  AArch64 only: fast kernel (default, Q8_VARIANT=rt|n) or the kernel
 #                  that is bit-exact with the x86 FAST_Q8=1 build
 HOST_ARCH := $(shell uname -m)
 
@@ -273,21 +273,26 @@ $(A64_BUILD)/%.o: $(A64_DIR)/tests/%.s $(A64_DIR)/constants.inc | $(A64_BUILD)
 # --- 2. Engine build modes ---------------------------------------------------
 # Q8 kernel (only matmul.o depends on it; assembled per mode into its own dir):
 #   A64_EXACT=1   bit-exact with x86 for any input           -> build/a64/exact/
-#   A64_EXACT=0   fast kernel Q8_VARIANT=n (default 15)       -> build/a64/fast/
+#   A64_EXACT=0   fast kernel Q8_VARIANT=rt|n                 -> build/a64/fast/
+#                 rt (default): run-time kernel selection (matmul.s Q8_RTSEL,
+#                 q8sel.inc); n: one fixed variant
 #   every variant in Q8_VARIANTS                              -> build/a64/var/
+#   the run-time selection build, whatever Q8_VARIANT is      -> build/a64/rt/
 # The golden tests (test-kernels-a64, test-e2e-a64) always use the exact kernel.
 A64_EXACT   ?= 0
-Q8_VARIANT  ?= 15
+Q8_VARIANT  ?= rt
 Q8_VARIANTS := 1 2 15 16 19
 A64_MODE    := $(if $(filter 1,$(A64_EXACT)),exact,fast)
 A64_XDIR    := $(A64_BUILD)/exact
 A64_FDIR    := $(A64_BUILD)/fast
 A64_VDIR    := $(A64_BUILD)/var
-A64_MM_DEPS := $(A64_DIR)/matmul.s $(A64_DIR)/q8il.inc $(A64_DIR)/constants.inc
+A64_RDIR    := $(A64_BUILD)/rt
+A64_MM_DEPS := $(A64_DIR)/matmul.s $(A64_DIR)/q8il.inc $(A64_DIR)/q8sel.inc $(A64_DIR)/constants.inc
+Q8_FAST_DEFSYM := $(if $(filter rt,$(Q8_VARIANT)),--defsym Q8_RTSEL=1,--defsym Q8_VARIANT=$(Q8_VARIANT))
 # objcopy makes matmul's file-local shared state visible to the test drivers only
 KT_GLOBALS  := --globalize-symbol=q8_xq --globalize-symbol=q8_xs --globalize-symbol=g_fp16_scales
 
-$(A64_XDIR) $(A64_FDIR) $(A64_VDIR):
+$(A64_XDIR) $(A64_FDIR) $(A64_VDIR) $(A64_RDIR):
 	mkdir -p $@
 
 $(A64_XDIR)/matmul.o: $(A64_MM_DEPS) | $(A64_XDIR)
@@ -297,7 +302,13 @@ $(A64_FDIR)/.variant_$(Q8_VARIANT): | $(A64_FDIR)
 	rm -f $(A64_FDIR)/.variant_* && touch $@
 
 $(A64_FDIR)/matmul.o: $(A64_MM_DEPS) $(A64_FDIR)/.variant_$(Q8_VARIANT) | $(A64_FDIR)
-	$(A64_AS) $(A64_ASFLAGS) --defsym A64_EXACT=0 --defsym Q8_VARIANT=$(Q8_VARIANT) $< -o $@
+	$(A64_AS) $(A64_ASFLAGS) --defsym A64_EXACT=0 $(Q8_FAST_DEFSYM) $< -o $@
+
+$(A64_RDIR)/matmul.o: $(A64_MM_DEPS) | $(A64_RDIR)
+	$(A64_AS) $(A64_ASFLAGS) --defsym A64_EXACT=0 --defsym Q8_RTSEL=1 $< -o $@
+
+$(A64_RDIR)/matmul_t.o: $(A64_RDIR)/matmul.o
+	$(A64_OBJCOPY) $(KT_GLOBALS) $< $@
 
 $(A64_VDIR)/matmul-v%.o: $(A64_MM_DEPS) | $(A64_VDIR)
 	$(A64_AS) $(A64_ASFLAGS) --defsym A64_EXACT=0 --defsym Q8_VARIANT=$* $< -o $@
@@ -370,6 +381,27 @@ $(A64_FAST_TARGET): $(subst @MM@,$(A64_FDIR)/matmul.o,$(A64_P1_TMPL))
 
 $(A64_VDIR)/asm-llm-v%: $(subst @MM@,$(A64_VDIR)/matmul-v%.o,$(A64_P1_TMPL))
 	$(A64_LD) $(A64_P1_LDFLAGS) $^ -o $@
+
+$(A64_RDIR)/asm-llm: $(subst @MM@,$(A64_RDIR)/matmul.o,$(A64_P1_TMPL))
+	$(A64_LD) $(A64_P1_LDFLAGS) $^ -o $@
+
+# Kernel-test drivers of the run-time selection build: kt_a64 with every call
+# forced to one kernel (tests/kt_sel.s, KT_KERNEL = index in RT_KERNELS, which
+# is the kernel id order of q8sel.inc).
+RT_KERNELS := r1legacy r1none r2pf512 il16sdot il8mmla
+RT_KID_r1legacy := 0
+RT_KID_r1none   := 1
+RT_KID_r2pf512  := 2
+RT_KID_il16sdot := 3
+RT_KID_il8mmla  := 4
+
+$(A64_RDIR)/kt_sel-%.o: $(A64_DIR)/tests/kt_sel.s $(A64_DIR)/constants.inc | $(A64_RDIR)
+	$(A64_AS) $(A64_ASFLAGS) --defsym KT_KERNEL=$(RT_KID_$*) $< -o $@
+
+$(A64_RDIR)/kt_a64-%: $(A64_BUILD)/kt_a64.o $(A64_RDIR)/kt_sel-%.o $(A64_BUILD)/syscalls.o $(A64_BUILD)/math.o $(A64_RDIR)/matmul_t.o
+	$(A64_LD) $(A64_LDFLAGS) $^ -o $@
+
+.PRECIOUS: $(A64_RDIR)/kt_sel-%.o
 
 $(A64_VDIR)/q8_bench-v%: $(A64_BUILD)/q8_bench.o $(A64_BUILD)/syscalls.o $(A64_VDIR)/matmul-v%.o
 	$(A64_LD) $(A64_LDFLAGS) $^ -o $@
@@ -449,6 +481,9 @@ check-a64-clang-fast: | $(A64_BUILD)
 			-Wa,-defsym,A64_EXACT=0 -Wa,-defsym,Q8_VARIANT=$$v -c $(A64_DIR)/matmul.s \
 			-o $(A64_BUILD)/clang/matmul-v$$v.o; \
 	done
+	@echo "clang -c $(A64_DIR)/matmul.s (A64_EXACT=0 Q8_RTSEL=1)"
+	@$(A64_CLANG) --target=aarch64-linux-gnu -march=armv8.2-a+dotprod -I$(A64_DIR) \
+		-Wa,-defsym,A64_EXACT=0 -Wa,-defsym,Q8_RTSEL=1 -c $(A64_DIR)/matmul.s -o $(A64_BUILD)/clang/matmul-rt.o
 	@set -e; for c in $(TUNE_TESTS); do \
 		echo "clang -c $(A64_DIR)/matmul.s (tunable $$c)"; \
 		$(A64_CLANG) --target=aarch64-linux-gnu -march=armv8.2-a+dotprod -I$(A64_DIR) \
@@ -783,6 +818,71 @@ test-tune-a64: $(A64_KT) $(A64_VDIR)/kt_a64-v2 $(A64_VDIR)/kt_a64-v19 \
 	$(PYTHON) $(FAST_PY) --exact-kt $(A64_KT) --var-dir $(A64_VDIR) --variants "2 19" --tuned "$$ex" \
 		--a64-run "$(A64_RUN)" --golden $(GOLDEN)
 
+# Run-time kernel selection build (build/a64/rt): every kernel it can select
+# must give V19's bytes. Kernel level: fast_kernels.py parts A and B on kt_a64
+# forced to each kernel (family A5, byte-identical with V19). End to end: the
+# whole e2e matrix with --kernel <each> and without, against the V19 engine.
+# Selection: the MIDR table via --midr, the i8mm fallback and error paths
+# (RT_RUN_NOI8MM: runner for a CPU without i8mm; empty skips those checks).
+ifeq ($(strip $(A64_RUN)),)
+RT_RUN_NOI8MM ?=
+else
+RT_RUN_NOI8MM ?= qemu-aarch64 -cpu neoverse-n1
+endif
+RT_SEL_PY := $(A64_DIR)/tests/rt_sel.py
+.PHONY: inference-a64-rt test-rt-kernels-a64 test-rt-e2e-a64 test-rt-sel-a64 test-rt-a64 test-rt-plant-a64
+inference-a64-rt: $(A64_RDIR)/asm-llm
+
+test-rt-kernels-a64: $(A64_KT) $(A64_VDIR)/kt_a64-v2 $(A64_VDIR)/kt_a64-v19 \
+                     $(foreach k,$(RT_KERNELS),$(A64_RDIR)/kt_a64-$(k)) $(GOLDEN_DEP)
+	$(PYTHON) $(FAST_PY) --exact-kt $(A64_KT) --var-dir $(A64_VDIR) --variants "2 19" \
+		--tuned "$(foreach k,$(RT_KERNELS),rt-$(k):5:$(A64_RDIR)/kt_a64-$(k))" \
+		--a64-run "$(A64_RUN)" --golden $(GOLDEN)
+
+test-rt-e2e-a64: $(A64_RDIR)/asm-llm $(A64_VDIR)/asm-llm-v19 $(GOLDEN_E2E_DEP)
+	$(PYTHON) $(RT_SEL_PY) e2e --rt $(A64_RDIR)/asm-llm --v19 $(A64_VDIR)/asm-llm-v19 \
+		--kernels "$(RT_KERNELS)" --run "$(A64_RUN)" --golden $(GOLDEN_E2E) --filter "$(E2E)" \
+		--timeout $(E2E_TIMEOUT) $(if $(E2E_JOBS),-j $(E2E_JOBS))
+
+test-rt-sel-a64: $(A64_RDIR)/asm-llm $(A64_EXACT_TARGET) $(GOLDEN_E2E_DEP)
+	$(PYTHON) $(RT_SEL_PY) sel --rt $(A64_RDIR)/asm-llm --exact $(A64_EXACT_TARGET) \
+		--model $(GOLDEN_E2E)/models/synth-s3-v2.asmbin --run "$(A64_RUN)" \
+		$(if $(strip $(RT_RUN_NOI8MM)),--run-noi8mm "$(RT_RUN_NOI8MM)")
+
+test-rt-a64: test-rt-sel-a64 test-rt-kernels-a64 test-rt-e2e-a64
+
+# Planted bug in one selectable kernel (il16sdot: one sdot reads the wrong
+# activation half). test-rt-kernels-a64 and test-rt-e2e-a64 must fail for
+# il16sdot and pass for the other kernels; the target fails if they do not.
+RT_PLANT_OLD := sdot    v26.4s, v6.16b, v1.16b
+RT_PLANT_NEW := sdot    v26.4s, v6.16b, v0.16b
+test-rt-plant-a64: $(A64_BUILD)/kt_a64.o $(A64_COMMON_OBJS) $(A64_KT) $(A64_VDIR)/kt_a64-v2 \
+                   $(A64_VDIR)/kt_a64-v19 $(A64_VDIR)/asm-llm-v19 $(GOLDEN_DEP) $(GOLDEN_E2E_DEP)
+	@set -e; d=$(A64_BUILD)/rtplant; rm -rf $$d; mkdir -p $$d; \
+	cp $(A64_DIR)/matmul.s $(A64_DIR)/q8sel.inc $$d/; \
+	test "$$(grep -c '$(RT_PLANT_OLD)' $(A64_DIR)/q8il.inc)" = 1; \
+	sed 's/$(RT_PLANT_OLD)/$(RT_PLANT_NEW)/' $(A64_DIR)/q8il.inc > $$d/q8il.inc; \
+	$(A64_AS) $(A64_MARCH) -I$$d -I$(A64_DIR) --defsym A64_EXACT=0 --defsym Q8_RTSEL=1 $$d/matmul.s -o $$d/matmul.o; \
+	$(A64_OBJCOPY) $(KT_GLOBALS) $$d/matmul.o $$d/matmul_t.o; \
+	$(A64_LD) $(A64_P1_LDFLAGS) $(subst @MM@,$$d/matmul.o,$(A64_P1_TMPL)) -o $$d/asm-llm; \
+	for k in $(RT_KERNELS); do \
+		$(MAKE) --no-print-directory $(A64_RDIR)/kt_sel-$$k.o; \
+		$(A64_LD) $(A64_LDFLAGS) $(A64_BUILD)/kt_a64.o $(A64_RDIR)/kt_sel-$$k.o $(A64_BUILD)/syscalls.o \
+			$(A64_BUILD)/math.o $$d/matmul_t.o -o $$d/kt_a64-$$k; done; \
+	echo "== planted: il16sdot only, kernel level (must FAIL for rt-il16sdot only)"; \
+	for k in $(RT_KERNELS); do \
+		if $(PYTHON) $(FAST_PY) --exact-kt $(A64_KT) --var-dir $(A64_VDIR) --variants "2 19" \
+			--tuned "rt-$$k:5:$$d/kt_a64-$$k" --a64-run "$(A64_RUN)" --golden $(GOLDEN) > $$d/kt-$$k.log 2>&1; \
+		then r=pass; else r=fail; fi; echo "   kernel test rt-$$k: $$r"; \
+		if [ $$k = il16sdot ]; then [ $$r = fail ]; else [ $$r = pass ]; fi; done; \
+	echo "== planted: e2e (must FAIL for --kernel il16sdot only)"; \
+	if $(PYTHON) $(RT_SEL_PY) e2e --rt $$d/asm-llm --v19 $(A64_VDIR)/asm-llm-v19 --kernels "$(RT_KERNELS)" \
+		--run "$(A64_RUN)" --golden $(GOLDEN_E2E) --filter '$(if $(E2E),$(E2E),^tdet-)' --timeout $(E2E_TIMEOUT) \
+		$(if $(E2E_JOBS),-j $(E2E_JOBS)) > $$d/e2e.log 2>&1; then echo "   e2e passed (wrong)"; exit 1; fi; \
+	grep '^PASS\|^FAIL' $$d/e2e.log | sed 's/^/   /'; \
+	test "$$(grep -c '^FAIL' $$d/e2e.log)" = 1; grep -q '^FAIL  --kernel il16sdot' $$d/e2e.log; \
+	echo "test-rt-plant-a64: the planted il16sdot bug is caught by both tests, the other kernels pass"
+
 # Each mutant of matmul.s must make the fast tests fail.
 test-fast-bugs-a64: $(A64_KT) $(A64_EXACT_TARGET) $(A64_BUILD)/kt_a64.o $(A64_COMMON_OBJS) $(GOLDEN_DEP) $(GOLDEN_E2E_DEP)
 	$(PYTHON) $(BUGS_PY) --src $(A64_DIR)/matmul.s --out $(A64_BUILD)/bugs --as "$(A64_AS) $(A64_ASFLAGS)" \
@@ -828,7 +928,7 @@ VARIANTS      ?=
 LLAMA_BENCH   ?=
 GGUF          ?=
 OVERSUB       ?= 0
-A64_MODE_NAME := $(if $(filter 1,$(A64_EXACT)),exact,fast-v$(Q8_VARIANT))
+A64_MODE_NAME := $(if $(filter 1,$(A64_EXACT)),exact,$(if $(filter rt,$(Q8_VARIANT)),fast-rt,fast-v$(Q8_VARIANT)))
 BENCH_BINS    := $(if $(strip $(VARIANTS)),$(foreach v,$(VARIANTS),$(if $(filter exact,$(v)),$(A64_EXACT_TARGET),$(if $(filter fast,$(v)),$(A64_FAST_TARGET),$(A64_VDIR)/asm-llm-v$(v)))),$(A64_TARGET))
 
 bench-a64: $(BENCH_BINS)

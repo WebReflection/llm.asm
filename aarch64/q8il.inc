@@ -1,6 +1,7 @@
 // ============================================================================
 // q8il.inc -- row-interleaved Q8_0 copy and its kernels (included by matmul.s
-// in the tunable fast build with Q8T_REPACK=1; see DESIGN.md "Interleaved").
+// in the tunable fast build with Q8T_REPACK=1, and in the run-time selection
+// build, Q8_RTSEL=1, for il16sdot / il8mmla; see DESIGN.md "Interleaved").
 //
 // Layout of one group of 4 rows (4g .. 4g+3) of a matrix with K columns:
 //   K*4 bytes of weights: block b (32 weights) of the 4 rows at b*128; inside
@@ -18,8 +19,8 @@
 // ============================================================================
 
         .include "constants.inc"
-        .if     Q8_MMLA
-        .arch_extension i8mm
+        .if     Q8_MMLA || Q8_RTSEL
+        .arch_extension i8mm                    // Q8_RTSEL: smmla only runs with HWCAP2_I8MM
         .endif
 
         .equ    Q8_TAB_MAX, 1024
@@ -206,8 +207,11 @@
 8:
 .endm
 
-        .type q8i_range, %function
-q8i_range:
+// Q8IL_FUNCS sfx: q8i_range<sfx> and q8_repack_rows<sfx> for the current
+// Q8_IL / Q8_MMLA (expanded once per interleave in the Q8_RTSEL build).
+.macro  Q8IL_FUNCS sfx
+        .type q8i_range\sfx, %function
+q8i_range\sfx:
         adrp    x7, q8_xq
         add     x7, x7, :lo12:q8_xq
         adrp    x8, q8_xs
@@ -225,15 +229,15 @@ q8i_range:
 20:
         QIRANGE 1
         ret
-        .size q8i_range, . - q8i_range
+        .size q8i_range\sfx, . - q8i_range\sfx
 
 // ----------------------------------------------------------------------------
 // q8_repack_rows(x0 W, x1 row_lo, x2 row_hi, x3 K, x4 dst, x5 g0): writes rows
 // [row_lo, row_hi) of the plain matrix W into the interleaved buffer dst whose
 // first group is g0. Other rows of dst are left as they are (zero). Leaf.
 // ----------------------------------------------------------------------------
-        .type q8_repack_rows, %function
-q8_repack_rows:
+        .type q8_repack_rows\sfx, %function
+q8_repack_rows\sfx:
         adrp    x6, g_fp16_scales
         ldr     w6, [x6, :lo12:g_fp16_scales]
         cmp     w6, #0
@@ -304,7 +308,20 @@ q8_repack_rows:
         b       1b
 9:
         ret
-        .size q8_repack_rows, . - q8_repack_rows
+        .size q8_repack_rows\sfx, . - q8_repack_rows\sfx
+
+.endm
+
+        .if     Q8_RTSEL
+        .set    Q8_IL, 16
+        .set    Q8_MMLA, 0
+        Q8IL_FUNCS _il16
+        .set    Q8_IL, 8
+        .set    Q8_MMLA, 1
+        Q8IL_FUNCS _il8m
+        .else
+        Q8IL_FUNCS _t
+        .endif
 
 // group stride of K in x0 -> x0 (uses g_fp16_scales; clobbers x9)
 .macro  QGSTRIDE k
@@ -321,7 +338,8 @@ q8_repack_rows:
 
 // ----------------------------------------------------------------------------
 // void *q8_register(x0 W, x1 M, x2 K): interleaved copy of W (anonymous mmap,
-// MADV_HUGEPAGE when Q8T_THP=1), entered in the lookup table. Returns the copy
+// MADV_HUGEPAGE when Q8T_THP=1 and always in the Q8_RTSEL build), entered in
+// the lookup table. Returns the copy
 // or 0 (no memory / table full: matmul then uses W directly, same bytes).
 // Must run before any thread calls matmul_q8_0_range (single-threaded).
 // ----------------------------------------------------------------------------
@@ -359,7 +377,13 @@ q8_register:
         mov     x3, x21
         mov     x4, x23
         mov     x5, #0
-        bl      q8_repack_rows
+        .if     Q8_RTSEL
+        adrp    x9, q8_rp_fn                    // the selected kernel's layout
+        ldr     x9, [x9, :lo12:q8_rp_fn]
+        blr     x9
+        .else
+        bl      q8_repack_rows_t
+        .endif
         adrp    x9, q8_tab_n
         ldr     x10, [x9, :lo12:q8_tab_n]
         adrp    x11, q8_tab
@@ -408,6 +432,11 @@ q8_prepare_model:
         stp     x25, x26, [sp, #64]
         stp     x27, x28, [sp, #80]
         mov     x19, x0
+        .if     Q8_RTSEL
+        adrp    x9, q8_rp_fn                    // copies only for il16sdot / il8mmla
+        ldr     x9, [x9, :lo12:q8_rp_fn]
+        cbz     x9, 3f
+        .endif
         mov     x20, #0                         // layer
         ldr     w9, [x19, #CTX_SCALE_SHIFT]
         mov     x27, x9                         // scale shift
@@ -458,6 +487,7 @@ q8_prepare_model:
         ldr     x23, [x19, #CTX_EMB_PTR]
         ldr     x26, [x19, #CTX_VOCAB_SIZE]
         QREG    x23, x26, x21
+3:
         ldp     x27, x28, [sp, #80]
         ldp     x25, x26, [sp, #64]
         ldp     x23, x24, [sp, #48]
@@ -467,9 +497,10 @@ q8_prepare_model:
         ret
         .size q8_prepare_model, . - q8_prepare_model
 
-        .if     Q8_REPACK_TEST
+        .if     Q8_REPACK_TEST || Q8_RTSEL
 // ----------------------------------------------------------------------------
-// q8i_scratch (test builds only; single-threaded drivers): matmul on an
+// q8i_scratch (test builds, and kernel-test drivers of the Q8_RTSEL build after
+// q8_kernel_test; single-threaded drivers only): matmul on an
 // unregistered W by repacking rows [r0, r1) into a temporary interleaved
 // buffer (other rows of the touched groups zero), then q8i_range on it.
 // Same arguments as matmul_q8_0_range, r0 < r1.
@@ -504,14 +535,26 @@ q8i_scratch:
         mov     x2, x23
         mov     x3, x21
         mov     x5, x25
-        bl      q8_repack_rows
+        .if     Q8_RTSEL
+        adrp    x9, q8_rp_fn
+        ldr     x9, [x9, :lo12:q8_rp_fn]
+        blr     x9
+        .else
+        bl      q8_repack_rows_t
+        .endif
         ldr     x0, [sp]
         msub    x0, x25, x24, x0                // base of group 0
         mov     x2, x20
         mov     x3, x21
         mov     x4, x22
         mov     x5, x23
-        bl      q8i_range
+        .if     Q8_RTSEL
+        adrp    x9, q8_hit_fn
+        ldr     x9, [x9, :lo12:q8_hit_fn]
+        blr     x9
+        .else
+        bl      q8i_range_t
+        .endif
         ldr     x0, [sp], #16
         mov     x1, x26
         bl      sys_munmap

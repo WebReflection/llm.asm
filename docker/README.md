@@ -40,14 +40,14 @@ make image-test                                       # worker + server tests, n
 ```
 
 Variables: `IMAGE` (default `asm-llm`), `TAG` (`latest`), `WEIGHTS`,
-`A64_EXACT` (0 fast kernel, 1 kernel bit-exact with x86), `Q8_VARIANT` (15),
+`A64_EXACT` (0 fast kernel, 1 kernel bit-exact with x86), `Q8_VARIANT` (`rt`),
 `HF_DOWNLOAD` (0), `DOCKER_FLAGS` (extra `docker build` flags). The same
 without make:
 
 ```bash
 docker build --platform linux/arm64 --target server \
   --build-context hf-weights=models/qwen3-0.6b-bf16 \
-  --build-arg A64_EXACT=0 --build-arg Q8_VARIANT=15 \
+  --build-arg A64_EXACT=0 --build-arg Q8_VARIANT=rt \
   -t asm-llm:latest-server .
 ```
 

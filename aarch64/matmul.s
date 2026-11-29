@@ -247,6 +247,12 @@ quantize_x_q8_0:
         .set    A64_EXACT, 1
         .endif
         .set    Q8_REPACK, 0                    // fast tunable only: row-interleaved copy
+        .ifndef Q8_RTSEL                        // fast default build: run-time kernel selection
+        .set    Q8_RTSEL, 0
+        .endif
+        .if     Q8_RTSEL && A64_EXACT
+        .error  "Q8_RTSEL=1 needs A64_EXACT=0"
+        .endif
 
         .if     A64_EXACT
 
@@ -480,6 +486,15 @@ matmul_q8_0_range:
 // one family are byte-identical: {1}, {2, 15, 16}, {19}. Variant numbers are
 // those used in the native measurements; the others were measured and removed
 // (see DESIGN.md).
+//
+// Q8_RTSEL=1 (the default fast build): one object holds five A5 kernels and
+// matmul_q8_0_range dispatches to the one chosen at startup (q8sel.inc):
+//   r1legacy  one row, x86-style prefetch (V2 walk)
+//   r1none    one row, no software prefetch
+//   r2pf512   two rows, 512 B prefetch per row stream (V15 walk)
+//   il16sdot  load-time 4-row interleaved copy, sdot, IL 16 (q8il.inc)
+//   il8mmla   same with smmla, IL 8 (only with HWCAP2_I8MM)
+// All are A5, so every one gives V19's bytes.
 // ============================================================================
 
         .ifndef Q8_VARIANT
@@ -501,7 +516,13 @@ matmul_q8_0_range:
         .set    Q8_R1_PFSCALE, 0                // one-row: prefetch the row's scales once
         .set    Q8_R1_PFNEXT, 0                 // one-row: prefetch start of the next row
         .set    Q8_PFNEXT_BYTES, 256
-        .if     Q8_VARIANT == 0
+        .if     Q8_RTSEL
+        .set    Q8_ARITH, 5                     // walks are set per kernel further below
+        .set    Q8_IL, 16
+        .set    Q8_MMLA, 0
+        .set    Q8_THP, 1
+        .set    Q8_REPACK_TEST, 0
+        .elseif Q8_VARIANT == 0
 // Tunable build (make tune-a64): every knob from an assemble-time symbol.
 //   Q8T_R 1|2|4 rows per pass       Q8T_ARITH 2|5 (1 at R=1)
 //   Q8T_PFD bytes ahead of each row's weight pointer (0 = no software prefetch)
@@ -1217,40 +1238,12 @@ matmul_q8_0_range:
 .endm
 
 // ----------------------------------------------------------------------------
-// void matmul_q8_0_range(const void *W, const float *x, float *out,
-//                        uint64 K, uint64 r0, uint64 r1)   -- fast variants
-// Same interface and contract as the exact kernel (weights in [-127, 127]).
+// Plain fast kernel body (A2/A5 per Q8_ARITH, walk per the Q8_* knobs as set
+// at the point of expansion): same interface and contract as the exact kernel
+// (weights in [-127, 127]):
+//   (x0 W, x1 x (unused), x2 out, x3 K, x4 r0, x5 r1), reads q8_xq / q8_xs.
 // ----------------------------------------------------------------------------
-        .type matmul_q8_0_range, %function
-matmul_q8_0_range:
-        .if     Q8_REPACK
-        // W registered by q8_register (model weights, q8_bench)? -> the
-        // interleaved copy. Table written before any thread starts, then
-        // read-only. Otherwise the plain A5 path below (same bytes).
-        subs    x6, x5, x4
-        b.le    9f
-        adrp    x16, q8_tab_n
-        ldr     x17, [x16, :lo12:q8_tab_n]
-        adrp    x16, q8_tab
-        add     x16, x16, :lo12:q8_tab
-        cbz     x17, 91f
-90:
-        ldp     x6, x7, [x16], #16
-        cmp     x6, x0
-        b.eq    92f
-        subs    x17, x17, #1
-        b.ne    90b
-91:
-        .if     Q8_REPACK_TEST
-        b       q8i_scratch                     // test builds: repack on the fly
-        .else
-        b       93f
-        .endif
-92:
-        mov     x0, x7
-        b       q8i_range
-93:
-        .endif
+.macro  Q8PLAIN
         subs    x6, x5, x4                      // rows_left
         b.le    9f
         .if     Q8_R > 1
@@ -1337,17 +1330,87 @@ matmul_q8_0_range:
         .endif
 9:
         ret
+.endm
+
+        .if     !Q8_RTSEL
+// ----------------------------------------------------------------------------
+// void matmul_q8_0_range(const void *W, const float *x, float *out,
+//                        uint64 K, uint64 r0, uint64 r1)   -- fast variants
+// ----------------------------------------------------------------------------
+        .type matmul_q8_0_range, %function
+matmul_q8_0_range:
+        .if     Q8_REPACK
+        // W registered by q8_register (model weights, q8_bench)? -> the
+        // interleaved copy. Table written before any thread starts, then
+        // read-only. Otherwise the plain A5 path below (same bytes).
+        subs    x6, x5, x4
+        b.le    9f
+        adrp    x16, q8_tab_n
+        ldr     x17, [x16, :lo12:q8_tab_n]
+        adrp    x16, q8_tab
+        add     x16, x16, :lo12:q8_tab
+        cbz     x17, 91f
+90:
+        ldp     x6, x7, [x16], #16
+        cmp     x6, x0
+        b.eq    92f
+        subs    x17, x17, #1
+        b.ne    90b
+91:
+        .if     Q8_REPACK_TEST
+        b       q8i_scratch                     // test builds: repack on the fly
+        .else
+        b       93f
+        .endif
+92:
+        mov     x0, x7
+        b       q8i_range_t
+93:
+        .endif
+        Q8PLAIN
         .size matmul_q8_0_range, . - matmul_q8_0_range
 
         .if     Q8_REPACK
         .include "q8il.inc"
         .endif
 
+        .else   // Q8_RTSEL
+// ----------------------------------------------------------------------------
+// Run-time kernel selection build. Five A5 kernels with the matmul_q8_0_range
+// interface; matmul_q8_0_range (q8sel.inc) dispatches to the chosen one.
+// ----------------------------------------------------------------------------
+        .set    Q8_R, 1                         // (a) one row, x86-style prefetch (V2 walk)
+        .set    Q8_PFD, 0
+        .set    Q8_R1_LEGACY, 1
+        .type q8k_r1legacy, %function
+q8k_r1legacy:
+        Q8PLAIN
+        .size q8k_r1legacy, . - q8k_r1legacy
+
+        .set    Q8_R1_LEGACY, 0                 // (b) one row, no software prefetch
+        .type q8k_r1none, %function
+q8k_r1none:
+        Q8PLAIN
+        .size q8k_r1none, . - q8k_r1none
+
+        .set    Q8_R1_LEGACY, 1                 // (c) two rows, 512 B per row stream (V15 walk)
+        .set    Q8_R, 2
+        .set    Q8_PFD, 512
+        .set    Q8_N_PFSCALE, 1
+        .type q8k_r2pf512, %function
+q8k_r2pf512:
+        Q8PLAIN
+        .size q8k_r2pf512, . - q8k_r2pf512
+
+        .include "q8il.inc"                     // (d) il16sdot, (e) il8mmla, repack, table
+        .include "q8sel.inc"                    // selection table, dispatcher
+        .endif  // Q8_RTSEL
+
         .endif  // A64_EXACT
 
-        .if     !Q8_REPACK
-// Stubs (every build except the repack build): callers in shared objects
-// (model_init, q8_bench) always call these.
+        .if     !Q8_REPACK && !Q8_RTSEL
+// Stubs (every build except the repack and run-time selection builds): callers
+// in shared objects (model_init, q8_bench, main) always call these.
         .global q8_prepare_model
         .global q8_register
         .type q8_prepare_model, %function
@@ -1359,6 +1422,31 @@ q8_register:
         mov     x0, #0
         ret
         .size q8_register, . - q8_register
+        .endif
+        .if     !Q8_RTSEL
+// Run-time selection API stubs (q8sel.inc has the real ones).
+        .global q8_kernel_lookup
+        .global q8_kernel_name_of
+        .global q8_rt_init
+        .global q8_kernel_name
+        .type q8_kernel_lookup, %function
+q8_kernel_lookup:                               // -2: no run-time selection here
+        mov     x0, #-2
+        ret
+        .size q8_kernel_lookup, . - q8_kernel_lookup
+        .type q8_kernel_name_of, %function
+q8_kernel_name_of:
+        .type q8_kernel_name, %function
+q8_kernel_name:                                 // no kernel name in the stats line
+        mov     x0, #0
+        ret
+        .size q8_kernel_name, . - q8_kernel_name
+        .size q8_kernel_name_of, . - q8_kernel_name_of
+        .type q8_rt_init, %function
+q8_rt_init:
+        mov     x0, #0
+        ret
+        .size q8_rt_init, . - q8_rt_init
         .endif
 
 // ----------------------------------------------------------------------------

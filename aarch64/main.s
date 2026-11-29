@@ -9,6 +9,11 @@
 //     msg_err_cpu and exits 4 on CPUs lacking dotprod or LSE.
 //   - default -t (no -t flag) is the number of CPUs in the affinity mask
 //     (tp_default_threads), not 32; the usage line for -t says so.
+//   - fast default build only: --kernel <name> forces a Q8 kernel and the
+//     decode statistics line ends with ", kernel=<name>" (q8sel.inc); other
+//     builds reject --kernel and print no kernel name. --midr <hex> replaces
+//     the MIDR_EL1 value read from sysfs (test hook for the selection table).
+//     Neither option is in the usage text (the usage cases compare it).
 // ============================================================================
 
         .arch   armv8.2-a+dotprod
@@ -19,6 +24,7 @@
         //  HWCAP_ASIMDDP = 1 << 20).
         .equ    AT_NULL,        0
         .equ    AT_HWCAP,       16
+        .equ    AT_HWCAP2,      26              // include/uapi/linux/auxvec.h
         .equ    HWCAP_ATOMICS_BIT, 8
         .equ    HWCAP_ASIMDDP_BIT, 20
         .equ    EXIT_CPU,       4
@@ -118,13 +124,18 @@ _start:
         ldr     x10, [x9], #8
         cbnz    x10, 1b                         // x9 -> auxv
         mov     x11, #0                         // hwcap (0 if absent)
+        mov     x13, #0                         // hwcap2 (0 if absent)
 2:
         ldp     x10, x12, [x9], #16
         cbz     x10, 3f                         // AT_NULL
+        cmp     x10, #AT_HWCAP2
+        csel    x13, x12, x13, eq
         cmp     x10, #AT_HWCAP
         b.ne    2b
         mov     x11, x12
+        b       2b
 3:
+        STQ     x13, g_hwcap2
         tbz     x11, #HWCAP_ASIMDDP_BIT, .Lerr_cpu
         tbz     x11, #HWCAP_ATOMICS_BIT, .Lerr_cpu
 
@@ -149,6 +160,8 @@ _start:
         STQ     xzr, g_chat_pos
         STQ     xzr, opt_tokens_csv
         STQ     xzr, opt_dump_logits
+        STQ     xzr, opt_kernel
+        STQ     xzr, opt_midr
         STQ     wzr, opt_temp                   // 0.0f = greedy argmax
         movz    w10, #0x3333
         movk    w10, #0x3F73, lsl #16           // 0.95f
@@ -244,9 +257,19 @@ _start:
         STQ     w10, opt_chat
         b       .Larg_next
 .Lchk_worker:
-        FLAG    flg_worker, .Lchk_help
+        FLAG    flg_worker, .Lchk_kernel
         mov     w10, #1
         STQ     w10, opt_worker
+        b       .Larg_next
+.Lchk_kernel:
+        FLAG    flg_kernel, .Lchk_midr
+        NEXTARG
+        STQ     x0, opt_kernel
+        b       .Larg_next
+.Lchk_midr:
+        FLAG    flg_midr, .Lchk_help
+        NEXTARG
+        STQ     x0, opt_midr
         b       .Larg_next
 .Lchk_help:
         mov     x0, x22
@@ -264,6 +287,34 @@ _start:
 .Largs_done:
         LDQ     x0, opt_model
         cbz     x0, .Lusage
+
+        // Q8 kernel: forced (--kernel) or chosen from MIDR_EL1 and the thread
+        // count (fast default build; a no-op stub in the others). Before
+        // model_init: q8_prepare_model copies weights only for some kernels.
+        mov     x24, #-1
+        LDQ     x0, opt_kernel
+        cbz     x0, 1f
+        bl      q8_kernel_lookup
+        cmn     x0, #2
+        b.eq    .Lerr_kernel_build
+        tbnz    x0, #63, .Lerr_kernel_name
+        mov     x24, x0
+1:
+        LDQ     x1, opt_threads                 // clamp as tp_init (signed)
+        cmp     x1, #1
+        b.ge    2f
+        mov     x1, #1
+2:
+        cmp     x1, #MAX_THREADS
+        b.le    3f
+        mov     x1, #MAX_THREADS
+3:
+        LDQ     x0, g_hwcap2
+        mov     x2, x24
+        LDQ     x3, opt_midr
+        bl      q8_rt_init
+        cbnz    x0, .Lerr_kernel_cpu
+        LDQ     x0, opt_model
 
         // Load & mmap model
         LDQ     x1, opt_ctx_len
@@ -466,6 +517,35 @@ _start:
 
 .Lerr_cpu:
         PUTS    2, msg_err_cpu
+        mov     x0, #EXIT_CPU
+        bl      sys_exit_group
+
+.Lerr_kernel_build:
+        PUTS    2, msg_err_kbuild
+        mov     x0, #1
+        bl      sys_exit_group
+
+.Lerr_kernel_name:
+        PUTS    2, msg_err_kname
+        mov     x19, #0
+1:
+        mov     x0, x19
+        bl      q8_kernel_name_of
+        cbz     x0, 2f
+        mov     x20, x0
+        PUTS    2, msg_space
+        mov     x0, #2
+        mov     x1, x20
+        bl      write_cstr
+        add     x19, x19, #1
+        b       1b
+2:
+        PUTS    2, msg_nl_z
+        mov     x0, #1
+        bl      sys_exit_group
+
+.Lerr_kernel_cpu:
+        PUTS    2, msg_err_kcpu
         mov     x0, #EXIT_CPU
         bl      sys_exit_group
 
@@ -755,6 +835,14 @@ run_tokens:
         mov     x0, #2
         LDQ     x1, opt_threads
         bl      write_u64
+        bl      q8_kernel_name                  // fast default build only
+        cbz     x0, .Lno_kname
+        PUTS    2, msg_kernel_lbl
+        bl      q8_kernel_name
+        mov     x1, x0
+        mov     x0, #2
+        bl      write_cstr
+.Lno_kname:
 
         LDQ     w10, opt_chat
         cbz     w10, 11f
@@ -1445,6 +1533,8 @@ flg_dump:       .asciz "--dump-logits"
 flg_ptoks:      .asciz "--print-tokens"
 flg_chat:       .asciz "--chat"
 flg_worker:     .asciz "--worker"
+flg_kernel:     .asciz "--kernel"
+flg_midr:       .asciz "--midr"
 flg_h:          .asciz "-h"
 flg_help:       .asciz "--help"
 
@@ -1479,6 +1569,12 @@ msg_think_on:   .asciz "[mode] think=1\n"
 msg_think_off:  .asciz "[mode] think=0\n"
 msg_err_model:  .asciz "error: failed to load .asmbin model\n"
 msg_err_prompt: .asciz "error: empty prompt\n"
+msg_kernel_lbl: .asciz ", kernel="
+msg_space:      .asciz " "
+msg_nl_z:       .asciz "\n"
+msg_err_kbuild: .asciz "error: --kernel needs the default fast build (run-time kernel selection)\n"
+msg_err_kname:  .asciz "error: unknown --kernel name; one of:"
+msg_err_kcpu:   .asciz "error: --kernel il8mmla needs the i8mm extension (HWCAP2_I8MM), which this CPU lacks\n"
 msg_err_cpu:    .asciz "error: this CPU lacks AArch64 dotprod (asimddp) and/or LSE atomics, required by asm-llm\n"
 msg_usage:
         .ascii "asm-llm (pure AArch64 NEON Qwen3-0.6B Q8_0, zero libc)\n"
@@ -1507,6 +1603,9 @@ opt_threads:      .skip 8
 opt_ctx_len:      .skip 8
 opt_tokens_csv:   .skip 8
 opt_dump_logits:  .skip 8
+opt_kernel:       .skip 8
+opt_midr:         .skip 8
+g_hwcap2:         .skip 8
 opt_rng:          .skip 8
 g_chat_pos:       .skip 8
 opt_temp:         .skip 4

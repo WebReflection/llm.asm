@@ -127,6 +127,21 @@ def set_decode_threads(masked_stderr, old, new):
     return DECODE_THREADS_RE.sub(sub, masked_stderr), n_rw, n_lines
 
 
+# ", kernel=<name>" after threads=<T>: printed only by the run-time kernel
+# selection build (matmul.s Q8_RTSEL=1); never by the exact build.
+KERNEL_SUFFIX_RE = re.compile(rb"(\[asm-llm\] decode : [^\n]*threads=[0-9]+), kernel=([a-z0-9]+)")
+
+
+def strip_kernel_suffix(stderr):
+    """Remove ", kernel=<name>" from decode lines. Returns (bytes, [names])."""
+    names = []
+
+    def sub(m):
+        names.append(m.group(2).decode())
+        return m.group(1)
+    return KERNEL_SUFFIX_RE.sub(sub, stderr), names
+
+
 def mask_timing(stderr):
     """Return (masked_bytes, number_of_lines_masked)."""
     n = 0

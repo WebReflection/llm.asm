@@ -41,7 +41,7 @@ RUN SCALE_DTYPE="$SCALE_DTYPE" HF_DOWNLOAD="$HF_DOWNLOAD" HF_REPO="$HF_REPO" HF_
 # ---- (b) engine: native A64 build with the top-level Makefile ----
 FROM tools AS engine
 ARG A64_EXACT=0
-ARG Q8_VARIANT=15
+ARG Q8_VARIANT=rt
 COPY Makefile /src/Makefile
 COPY aarch64/ /src/aarch64/
 # On an aarch64 host `make inference` builds the A64 engine to build/asm-llm.

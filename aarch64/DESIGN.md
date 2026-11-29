@@ -686,6 +686,76 @@ by `test-tune-a64` (configs il8-mmla, il8-sdot, il16-sdot, il32-sdot with
 buffer, single-threaded drivers only) and by `test-repack-e2e-a64`
 (`same_bytes.py`: the whole e2e matrix, byte-identical to the V19 engine).
 
+### Run-time kernel selection (`Q8_VARIANT=rt`, the default fast build)
+
+`matmul.s` with `Q8_RTSEL=1` (`build/a64/fast/` when `Q8_VARIANT=rt`, and
+always `build/a64/rt/`) assembles five A5 kernels from the same macros as the
+tunable build, plus `q8il.inc` twice (IL 16 sdot, IL 8 smmla) and
+`q8sel.inc`:
+
+| name | walk | same as tunable |
+|---|---|---|
+| `r1legacy` | one row, x86-style prefetch (V2 walk) | `Q8T_ARITH=5` |
+| `r1none` | one row, no software prefetch | `Q8T_ARITH=5 Q8T_LEGACYPF=0` |
+| `r2pf512` | two rows, 512 B per row stream, scales once per pass (V15 walk) | `Q8T_ARITH=5 Q8T_R=2 Q8T_PFD=512 Q8T_PFSCALE=1` |
+| `il16sdot` | 4-row interleaved copy made at load, sdot | `Q8T_REPACK=1 Q8T_IL=16 Q8T_THP=1` |
+| `il8mmla` | same, smmla (only with `HWCAP2_I8MM`) | `Q8T_REPACK=1 Q8T_IL=8 Q8T_MMLA=1 Q8T_THP=1` |
+
+All are A5, so they give V19's bytes on every input, at every thread count
+(checked, see below). `matmul_q8_0_range` is a dispatcher: if the copy table
+(`q8_tab`) has W, it jumps to the selected kernel's function for the copy,
+otherwise to its function for a plain matrix (the interleaved kernels fall
+back to `r2pf512`, which only test drivers and the stress driver reach).
+
+Startup (`main.s`, after argument parsing, before `model_init`):
+`q8_rt_init(hwcap2, threads, forced, midr_override)`. `threads` is `-t`
+clamped to [1, 64] as `tp_init` does. MIDR_EL1 is read from
+`/sys/devices/system/cpu/cpu0/regs/identification/midr_el1` (unreadable: 0,
+which matches no row). HWCAP2 comes from the auxiliary vector (`AT_HWCAP2` =
+26, `HWCAP2_I8MM` = 1 << 13); smmla never runs without it: `--kernel il8mmla`
+then exits with status 4 and a message, and a table row that picks `il8mmla`
+gets `il16sdot`. The copies (`q8_prepare_model`, `MADV_HUGEPAGE`) are made
+only for `il16sdot` and `il8mmla`. The table is `q8_sel_tab` in `q8sel.inc`:
+
+| CPU (MIDR implementer / part) | AWS | kernel |
+|---|---|---|
+| Arm 0x41 / Neoverse N1 0xd0c | Graviton2 | `r1legacy` |
+| Arm 0x41 / Neoverse V1 0xd40 | Graviton3 | `il16sdot` at <= 8 threads, else `r2pf512` |
+| Arm 0x41 / Neoverse V2 0xd4f | Graviton4 | `il8mmla` |
+| Arm 0x41 / Neoverse V3 0xd84 | Graviton5 | `il16sdot` at <= 2 threads, else `r1none` |
+| Apple 0x61 / any | - | `r2pf512` |
+| anything else, unreadable MIDR | - | `r2pf512` |
+
+The Graviton rows come from native decode throughput measurements of the
+tune-a64 builds of these kernels (real Qwen3-0.6B weights) made outside this
+repository; they are not reproduced here. The Apple row
+follows the M5 one-thread measurements under "Variants" (two rows with 512 B
+prefetch best). Change a row, not the code, when new measurements disagree.
+
+CLI (fast default build only): `--kernel <name>` forces a kernel (unknown
+name: message listing the names, exit 1); `--midr <hex>` replaces the sysfs
+value (a test hook for the table). The decode statistics line gets
+`, kernel=<name>` after `threads=<T>`. Other builds (exact, named variants,
+tunable) reject `--kernel` (exit 1), ignore `--midr`, and print no kernel
+name, so the exact build's output is unchanged. Neither flag is in the usage
+text (the usage cases compare it with x86).
+
+The fixed builds stay as they are: `Q8_VARIANT=n` and `make tune-a64` are the
+measurement tools.
+
+Tests (`make test-rt-a64`): `test-rt-sel-a64` (`rt_sel.py sel`: the table
+through `--midr` at several thread counts including the clamps, forced
+kernels, the sysfs fallback, the error exits, and under `qemu -cpu
+neoverse-n1`, which has no i8mm, the `il8mmla` refusal and the V2 fallback);
+`test-rt-kernels-a64` (`fast_kernels.py` parts A and B on `kt_a64` forced to
+each kernel by `tests/kt_sel.s`; the interleaved kernels repack unregistered
+matrices per call; each must be byte-identical with V19);
+`test-rt-e2e-a64` (`rt_sel.py e2e`: the whole e2e matrix on the V19 engine
+and on the rt engine with `--kernel` for every kernel and without it; stdout,
+exit code, dump files and stderr identical after removing the kernel suffix).
+`test-rt-plant-a64` plants a bug in `il16sdot` only and requires both tests
+to fail for it and pass for the other kernels.
+
 ### Row independence (hard rule for every fast variant)
 
 The float result of a row depends only on that row's bytes and on

@@ -158,11 +158,13 @@ Compile-time kernel toggles:
 | Toggle | Architecture | Values |
 |---|---|---|
 | `FAST_Q8` | x86-64 | `1` (default): INT8xINT8 AVX2 kernel; `0`: FP32 activations |
-| `A64_EXACT` | AArch64 | `0` (default): fast kernel, variant `Q8_VARIANT` (default 15); `1`: kernel bit-exact with the x86 `FAST_Q8=1` build |
+| `A64_EXACT` | AArch64 | `0` (default): fast kernel, `Q8_VARIANT` (default `rt`: kernel chosen at startup; a number builds one fixed variant); `1`: kernel bit-exact with the x86 `FAST_Q8=1` build |
+
+The default fast build picks its matmul kernel at startup from the CPU (MIDR_EL1) and the thread count; `--kernel <name>` forces one (`r1legacy`, `r1none`, `r2pf512`, `il16sdot`, `il8mmla`), and the decode statistics line ends with `kernel=<name>`. All of them give the same output bytes. Table and measurements: `aarch64/DESIGN.md`, "Run-time kernel selection".
 
 `A64_EXACT=1` produces byte-identical output to the x86 `FAST_Q8=1` binary for the same model, prompt and seed. The fast kernel sums the same integer block products in a different floating-point order, so its logits differ from x86 within a derived error bound (greedy output can differ at near ties). Both modes give identical output at every thread count.
 
-Tests (`make <target>`; on x86-64 they run the A64 binaries under `qemu-aarch64` and record the x86 references first): `test-kernels-a64` and `test-e2e-a64` (byte comparison with x86), `test-fast-a64` (fast kernel against the exact one), `test-tp-stress-a64-all` (thread pool), `test-worker-a64` (worker protocol), `test-server` (HTTP front end), `check-a64-clang`.
+Tests (`make <target>`; on x86-64 they run the A64 binaries under `qemu-aarch64` and record the x86 references first): `test-kernels-a64` and `test-e2e-a64` (byte comparison with x86), `test-fast-a64` (fast kernel against the exact one), `test-rt-a64` (every selectable kernel against V19), `test-tp-stress-a64-all` (thread pool), `test-worker-a64` (worker protocol), `test-server` (HTTP front end), `check-a64-clang`.
 
 Benchmark: `make bench-a64 MODEL=models/qwen3-0.6b-q8_0.asmbin` sweeps thread counts with the methodology above (34-token chat prompt, 64 generated tokens, greedy; the header shows the prompt token count the engine reports) and prints median and range per thread count; `LLAMA_BENCH=... GGUF=...` interleaves `llama-bench` runs, `VARIANTS="15 16 19 2 exact"` compares kernel builds. See `scripts/bench_compare.sh`.
 
@@ -172,7 +174,7 @@ Decode throughput, `Qwen3-0.6B Q8_0` (to be filled from Graviton runs of `make b
 
 | Instance | Kernel | 1 thread | 16 threads | max (threads) |
 |---|---|---:|---:|---:|
-| *TBD* | fast (V15) | *TBD* | *TBD* | *TBD* |
+| *TBD* | fast (run-time selection) | *TBD* | *TBD* | *TBD* |
 | *TBD* | exact | *TBD* | *TBD* | *TBD* |
 
 ---
