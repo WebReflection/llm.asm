@@ -40,6 +40,7 @@ import json
 import os
 import re
 import shlex
+import struct
 import subprocess
 import sys
 
@@ -239,19 +240,35 @@ def cmd_numa(a):
                 print("    " + detail.decode(errors="replace").strip()[-2000:].replace("\n", "\n    "))
 
     def peak(extra, t=1):
-        cmd = shlex.split(a.run) + [os.path.abspath(a.rt), "-m", model, "-p", "a", "-n", "2", "-t", str(t)] + extra
-        cmd.append("--keep-mapped-weights")     # else the released file pages hide the copy in peak RSS
-        p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-        err = p.stderr.read()
-        _, st, ru = os.wait4(p.pid, 0)
-        return ru.ru_maxrss * 1024, os.waitstatus_to_exitcode(st), err
+        # Peak RSS (VmHWM) of a worker idling after READY: the model is loaded
+        # and any copy is made by then. ru_maxrss from wait4 is no use here: a
+        # child inherits the forking process's peak, so a small engine reports
+        # the test harness's own RSS.
+        cmd = shlex.split(a.run) + [os.path.abspath(a.rt), "-m", model, "--worker", "-t", str(t)] + extra
+        cmd.append("--keep-mapped-weights")     # else the released file pages hide the copy
+        p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        hwm = 0
+        try:
+            hdr = p.stdout.read(8)
+            if len(hdr) == 8 and hdr[5] == 0x81:
+                p.stdout.read(struct.unpack("<I", hdr[:4])[0])
+                with open(f"/proc/{p.pid}/status") as f:
+                    for line in f:
+                        if line.startswith("VmHWM:"):
+                            hwm = int(line.split()[1]) * 1024
+        finally:
+            p.stdin.close()
+            err = p.stderr.read()
+            rc = p.wait(timeout=120)
+        return hwm, (rc if hwm else rc or 1), err
 
     bases = {}
 
     def baseline(t):                # no copy, same thread count (qemu threads cost RSS)
         if t not in bases:
-            r, rc, err = peak(["--numa-interleave=0"], t)
-            check(f"baseline run -t {t} (--numa-interleave=0) rc {rc}", rc == 0, err)
+            # a plain kernel: the CPU's automatic choice may be one that copies
+            r, rc, err = peak(["--kernel", "r1none", "--numa-interleave=0"], t)
+            check(f"baseline run -t {t} (r1none, --numa-interleave=0) rc {rc}", rc == 0, err)
             bases[t] = r
         return bases[t]
 
