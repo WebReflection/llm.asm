@@ -1,10 +1,16 @@
-# AWS deployment sketch (ECS on Graviton or x86, behind an ALB)
+# AWS deployment templates (ECS on Graviton or x86, behind an ALB)
+
+**Untested.** None of this has been applied to an AWS account. The files are
+templates to start from, not a verified deployment. What was tested is the
+server image itself (amd64 on an EC2 c7a instance, see
+[docker/README.md](../../docker/README.md)), not ECS, the load balancer or
+the scaling policies.
 
 Files: `task-definition.json` (ECS task, awsvpc, the server image, non-root,
 read-only root filesystem, all capabilities dropped, container health check,
 awslogs) and `service.json` (`aws ecs create-service` input behind an
 Application Load Balancer target group). Everything in `<...>` is a
-placeholder. Untested: none of this has been applied to an AWS account yet.
+placeholder.
 
 ## Architecture
 
@@ -14,7 +20,7 @@ matching instances:
 
 | `cpuArchitecture` | engine | instances |
 |---|---|---|
-| `ARM64` | AArch64 (needs dotprod + LSE) | Graviton2 and later: c6g/m6g/r6g, c7g/m7g/r7g, c8g/m8g/r8g (not a1) |
+| `ARM64` | AArch64 (needs dotprod + LSE) | Graviton2 and later: c6g/m6g/r6g, c7g/m7g/r7g, c8g/m8g/r8g, c9g (not a1) |
 | `X86_64` | x86-64 (needs AVX2 + FMA + F16C) | Haswell / Zen and later: c6i/m6i/r6i, c7i/m7i/r7i, c6a/m6a/r6a, c7a/m7a/r7a (also c5/m5/c5a) |
 
 A multi-arch image (`make image-server-multi`) gives one tag for both, and
@@ -27,16 +33,25 @@ create one service per family.
 
 ## Instance choice
 
-Left as a parameter: pick the generation and size from `make bench-a64` (ARM)
-or the x86 binary's own timing lines (1 thread, 16 threads, best thread
-count). Set `<TASK_CPU_UNITS>` and `THREADS` together: with `THREADS=0` the
-server passes its usable CPUs as `-t` (affinity mask capped by a cgroup CPU
-quota, if the container has one), and CPU units that are only shares do not
+Left as a parameter. Measured decode throughput per generation (1 thread,
+16 threads, best thread count) is in the
+[top-level README](../../README.md#aarch64-vs-llamacpp); `make bench-a64`
+(ARM) or the x86 binary's own timing lines measure other sizes. On the
+`.16xlarge` instances measured, one engine peaked at 32-48 threads
+(Graviton2-4) and at 16 threads (Graviton5), not at 64. Running more than
+one task per instance was not measured.
+
+Set `<TASK_CPU_UNITS>` and `THREADS` together: with `THREADS=0` the server
+passes its usable CPUs as `-t` (affinity mask capped by a cgroup CPU quota,
+if the container has one), and CPU units that are only shares do not
 restrict either, so set `THREADS` explicitly to the vCPUs the task is meant
-to use (and reserve that many: 1024 units per vCPU). One task per instance with
-`THREADS` = instance vCPUs is the simplest layout. Memory: about 615 MiB of
-weights plus about 470 MiB of KV cache at `CTX_LEN=2048`; 2048 MiB leaves
-headroom.
+to use (and reserve that many: 1024 units per vCPU).
+
+Memory: the engine's peak RSS with a short prompt was 631 MB without a
+weight copy and 849 MB with one (which machines and thread counts make a
+copy: [docker/README.md](../../docker/README.md#memory)), plus up to about
+470 MB of KV cache as the context fills at `CTX_LEN=2048`. The template's
+2048 MiB covers both.
 
 ## Load balancer
 

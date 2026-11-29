@@ -5,7 +5,7 @@ either platform, chosen by `TARGETARCH`:
 
 | platform | engine | CPU |
 |---|---|---|
-| `linux/amd64` | x86-64 (`01-qwen3-inference`, `FAST_Q8`) | AVX2 + FMA + F16C (Intel Haswell, AMD Zen or newer) |
+| `linux/amd64` | x86-64 (`01-qwen3-inference`, `FAST_Q8`) | AVX2 + FMA + F16C (Intel Haswell, AMD Excavator / Zen or newer) |
 | `linux/arm64` | AArch64 port (`aarch64/`, `A64_EXACT`, `Q8_VARIANT`) | ARMv8.2-A + dotprod + LSE (Graviton2+, Apple Silicon) |
 
 Every build step runs on the build platform: both engines are assembled with
@@ -22,9 +22,19 @@ the target platform, does on a foreign host.
 Both are `FROM scratch`: no shell, no libc, nothing written to disk. They run
 with a read-only root filesystem and all capabilities dropped.
 
-Status: the images have not been built yet (no registry access where the
-Dockerfile was written). The engine stage's build commands were run outside
-Docker for both platforms, on an x86-64 host only.
+Status. Built and run: the amd64 eval and server images on an AWS c7a
+instance (AMD EPYC 9R14): both run as uid 65532 with a read-only root
+filesystem, a chat completion returns, and the engine inside the image gives
+the same output bytes as the native x86 binary. The arm64 eval image ran on
+an Apple M5 (Linux VM under Docker Desktop). Not done: pushing a multi-arch
+tag to a registry.
+
+The amd64 image needs a CPU with AVX2, FMA and F16C. On a CPU without them
+the engine prints one error line and exits with status 4 (checked only under
+qemu CPU models, not on real pre-AVX2 hardware); in the server image the
+worker exits on every restart and `/readyz` answers 503. The arm64 image
+needs dotprod and LSE (Graviton2 or newer) and exits the same way without
+them.
 
 ## Weights
 
@@ -82,20 +92,66 @@ v1), `HF_REPO` (`Qwen/Qwen3-0.6B`), `HF_REVISION` (`main`).
 
 ```bash
 docker run -it --rm asm-llm:latest-eval                     # chat REPL (/clear, /think, /quit)
-docker run --rm asm-llm:latest-eval -p "What is 17 * 23?"   # one answer
+docker run --rm asm-llm:latest-eval -p "Explain how a CPU cache works in 3 concise sentences." -n 64
 docker run --rm asm-llm:latest-eval -p "Hello" -n 64 -t 8 --temp 0.7 --seed 1
+docker run --rm --cpus=4 asm-llm:latest-eval -p "Hello" -n 64   # 4 threads
 ```
 
-Without `-t` the ARM engine uses its usable CPUs: the affinity mask, capped
-by the container's cgroup CPU quota (`docker run --cpus=N` sets one, rounded
-up), so `--cpus=4` gives 4 threads. The x86 engine uses 32 threads; pass
-`-t N` to it (the server image does this for both).
+Arguments after the image name go to the engine (`-m /model/model.asmbin` is
+already set). Its statistics go to stderr; on arm64 the decode line ends with
+the kernel chosen at startup, and `--kernel <name>` forces one (see the
+[top-level README](../README.md#kernel-selection)).
+
+## Threads and `--cpus`
+
+Without `-t` both engines use their usable CPUs: the affinity mask, capped by
+the cgroup CPU quota (`docker run --cpus=N` sets one, rounded up), clamped
+to 64 (A64) or 32 (x86). So `--cpus=4` gives 4 threads, and `--cpuset-cpus`
+limits the count through the affinity mask. The server image passes the same
+count as `-t` when `THREADS=0`. Measured: the arm64 eval image with
+`--cpus=4` picked 4 threads; the amd64 server image with `--cpus=4` passed
+`-t 4`.
+
+More threads than CPUs costs a lot, so do not set `-t` or `THREADS` above
+the CPUs the container may use. With the engine confined to 8 cores
+(Graviton2, decode tok/s): 16 threads 123.2, 32 threads 74.7.
+
+## Memory
+
+Peak RSS of the ARM engine with Qwen3-0.6B at 8 threads, measured on
+Graviton with a short prompt:
+
+| case | peak RSS |
+|---|---:|
+| no weight copy | 631 MB |
+| weight copy (kernels `il16sdot` / `il8mmla`, or the NUMA copy) | 849 MB (787 MB on Graviton5) |
+
+Which case applies follows from the kernel table in the
+[top-level README](../README.md#kernel-selection): Graviton2 and Apple never
+copy; Graviton3 copies up to 8 threads; Graviton4 always; Graviton5 at 1-2
+threads (`il16sdot`) and from 3 threads (NUMA copy). The x86 engine makes no
+copy. The copy also adds load time: 0.18-0.37 s instead of 0.08-0.15 s for a
+16-token run.
+
+The KV cache is an anonymous mapping sized for the full context (`-c`,
+`CTX_LEN`, default 2048: about 470 MB for Qwen3-0.6B); its pages become
+resident as the context fills, so a long conversation adds up to that much
+to the numbers above. The ECS template in [deploy/aws](../deploy/aws/README.md)
+reserves 2048 MiB.
 
 ## Run the server image
 
+The server listens on port 8080 (`LISTEN`, default `:8080`). Every setting
+is a flag or an environment variable; the ones most often changed are
+`THREADS` (0 = usable CPUs), `CTX_LEN` (2048), `QUEUE_SIZE` (4),
+`REQUEST_TIMEOUT` (5m), `DEFAULT_MAX_TOKENS` (512), `MODEL_NAME`
+(`qwen3-0.6b`) and `LOG_FORMAT` (`text` or `json`). The image sets
+`ENGINE_PATH=/asm-llm` and `MODEL_PATH=/model/model.asmbin`. Full table:
+[server/README.md](../server/README.md#configuration).
+
 ```bash
 docker run --rm -p 8080:8080 --read-only --cap-drop ALL \
-  --security-opt no-new-privileges -e THREADS=8 asm-llm:latest-server
+  --security-opt no-new-privileges --cpus=8 asm-llm:latest-server
 
 curl -s localhost:8080/readyz
 curl -s localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \

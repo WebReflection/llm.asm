@@ -91,7 +91,7 @@ Every flag has an environment variable; the flag wins.
 | `-engine-run` | `ENGINE_RUN` | empty | runner prefix (e.g. qemu) |
 | `-model` | `MODEL_PATH` | `/model/model.asmbin` | model file |
 | `-model-name` | `MODEL_NAME` | `qwen3-0.6b` | model id in the API |
-| `-threads` | `THREADS` | 0 | engine `-t`; 0 = usable CPUs, see below (always passed as `-t`: the x86-64 engine's own default is a fixed 32) |
+| `-threads` | `THREADS` | 0 | engine `-t`, 0..64; 0 = usable CPUs, see below (always passed to the engine as `-t`) |
 | `-ctx` | `CTX_LEN` | 2048 | engine `-c` (capped by the model's max sequence length) |
 | `-queue` | `QUEUE_SIZE` | 4 | waiting requests |
 | `-request-timeout` | `REQUEST_TIMEOUT` | 5m | per request, including the queue |
@@ -110,20 +110,23 @@ Every flag has an environment variable; the flag wins.
 ### Thread count
 
 With `THREADS=0` the server passes `-t U`, U = min(CPUs in its affinity mask
-(`runtime.NumCPU`), cgroup CPU quota) clamped to [1, 64]: the AArch64
-engine's own default rule. The quota comes from `/sys/fs/cgroup/cpu.max`
-(cgroup v2: `max <period>` = no limit, `<quota> <period>` -> ceil(quota /
-period)) or `/sys/fs/cgroup/cpu/cpu.cfs_quota_us` and `cpu.cfs_period_us`
-(cgroup v1, -1 = no limit); unreadable means no limit. So `docker run
---cpus=4` (or an ECS task with 4096 CPU units and a hard limit) runs 4
-threads, not one per host CPU.
+(`runtime.NumCPU`), cgroup CPU quota) clamped to [1, 64]. This is the rule
+the engines apply themselves without `-t` (the x86 engine caps it at 32);
+passing it explicitly gives both engines the same count. The quota is read
+from the process's own cgroup as listed in `/proc/self/cgroup`, and from its
+parent cgroups: cgroup v2 `cpu.max` (`max <period>` = no limit, `<quota>
+<period>` -> ceil(quota / period)), cgroup v1 `cpu.cfs_quota_us` and
+`cpu.cfs_period_us` (-1 = no limit); the smallest limit wins, unreadable
+means no limit. So `docker run --cpus=4` (or an ECS task with a hard CPU
+limit of 4096 units) runs 4 threads, not one per host CPU. Measured: the
+amd64 server image under `docker run --cpus=4` passed `-t 4`.
 
-Why: the ARM engine's pool spins 500 us before sleeping when threads <=
-usable CPUs and 50 us otherwise. Measured on Graviton with 8 usable cores
-(decode tok/s; 500 us vs 50 us spin): 12 threads 188 vs 212, 16 threads 113
-vs 174, 32 threads 45-64 vs 74-96. More threads than CPUs never helped. The
-x86 engine's pool spins without that bound, so oversubscribing it costs more;
-the server now always gives it a matching `-t`.
+Why it matters: both engines' thread pools spin before sleeping, and threads
+beyond the usable CPUs compete with each other. Measured on Graviton with
+the engine confined to 8 cores (decode tok/s, Graviton2 / 3 / 4 / 5): 16
+threads 123.2 / 129.2 / 153.0 / 178.7, 32 threads 74.7 / 77.6 / 101.2 /
+117.1. The x86 engine was worse: before it used the quota, its fixed 32
+threads in a `--cpus=4` container gave 0.28 tok/s.
 
 Logs: one line per request on stderr (method, path, status, duration, token
 counts, stop reason, queue wait); prompt and output text are never logged.
@@ -147,3 +150,11 @@ Engine stderr lines are logged as warnings.
 `asmllm_cancelled_total`, histograms `asmllm_prefill_seconds`,
 `asmllm_decode_seconds`, `asmllm_decode_tokens_per_second`. Code 499 counts
 requests whose client went away.
+
+## Tested
+
+`make test-server` passed natively on an Apple M5 (Linux VM, A64 engine) and
+under qemu on x86-64; on Graviton it has not been re-run yet after a first
+run failed only because `HOME` was unset (Go build cache). `make
+test-server-x86` passed on an AWS c7a (AMD EPYC 9R14) with `HOME` set. The
+amd64 server image answered a chat completion on the same instance.
