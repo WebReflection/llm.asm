@@ -36,6 +36,7 @@ section .text
 global tp_init
 global tp_shutdown
 global tp_matmul_q8_0
+global tp_n_threads                     ; read-only outside: threads in the pool (main --worker READY)
 %if FAST_Q8
 global tp_gqa_attn
 %endif
