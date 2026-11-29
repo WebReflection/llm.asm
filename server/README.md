@@ -91,7 +91,7 @@ Every flag has an environment variable; the flag wins.
 | `-engine-run` | `ENGINE_RUN` | empty | runner prefix (e.g. qemu) |
 | `-model` | `MODEL_PATH` | `/model/model.asmbin` | model file |
 | `-model-name` | `MODEL_NAME` | `qwen3-0.6b` | model id in the API |
-| `-threads` | `THREADS` | 0 | engine `-t`; 0 = CPUs in the affinity mask (always passed as `-t`: the x86-64 engine's own default is a fixed 32) |
+| `-threads` | `THREADS` | 0 | engine `-t`; 0 = usable CPUs, see below (always passed as `-t`: the x86-64 engine's own default is a fixed 32) |
 | `-ctx` | `CTX_LEN` | 2048 | engine `-c` (capped by the model's max sequence length) |
 | `-queue` | `QUEUE_SIZE` | 4 | waiting requests |
 | `-request-timeout` | `REQUEST_TIMEOUT` | 5m | per request, including the queue |
@@ -106,6 +106,24 @@ Every flag has an environment variable; the flag wins.
 | `-retry-after` | `RETRY_AFTER` | 1 | seconds, on 503 |
 | `-log-format` | `LOG_FORMAT` | `text` | `text` or `json` (stderr) |
 | `-healthcheck` | | | probe `/readyz` on the listen port, exit 0 or 1 |
+
+### Thread count
+
+With `THREADS=0` the server passes `-t U`, U = min(CPUs in its affinity mask
+(`runtime.NumCPU`), cgroup CPU quota) clamped to [1, 64]: the AArch64
+engine's own default rule. The quota comes from `/sys/fs/cgroup/cpu.max`
+(cgroup v2: `max <period>` = no limit, `<quota> <period>` -> ceil(quota /
+period)) or `/sys/fs/cgroup/cpu/cpu.cfs_quota_us` and `cpu.cfs_period_us`
+(cgroup v1, -1 = no limit); unreadable means no limit. So `docker run
+--cpus=4` (or an ECS task with 4096 CPU units and a hard limit) runs 4
+threads, not one per host CPU.
+
+Why: the ARM engine's pool spins 500 us before sleeping when threads <=
+usable CPUs and 50 us otherwise. Measured on Graviton with 8 usable cores
+(decode tok/s; 500 us vs 50 us spin): 12 threads 188 vs 212, 16 threads 113
+vs 174, 32 threads 45-64 vs 74-96. More threads than CPUs never helped. The
+x86 engine's pool spins without that bound, so oversubscribing it costs more;
+the server now always gives it a matching `-t`.
 
 Logs: one line per request on stderr (method, path, status, duration, token
 counts, stop reason, queue wait); prompt and output text are never logged.

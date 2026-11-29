@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -507,7 +506,7 @@ func TestConfigEnvAndFlags(t *testing.T) {
 		t.Fatalf("argv %q", a)
 	}
 	c.EngineRun, c.Threads = "qemu-aarch64 -cpu max", 0
-	want := fmt.Sprintf("qemu-aarch64 -cpu max /asm-llm -m /m.asmbin -c 2048 -t %d --worker", min(runtime.NumCPU(), 64))
+	want := fmt.Sprintf("qemu-aarch64 -cpu max /asm-llm -m /m.asmbin -c 2048 -t %d --worker", min(cpuCount(), 64))
 	if a := strings.Join(engineArgv(c), " "); a != want {
 		t.Fatalf("argv %q", a)
 	}

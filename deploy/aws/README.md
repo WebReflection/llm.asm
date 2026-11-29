@@ -29,10 +29,11 @@ create one service per family.
 
 Left as a parameter: pick the generation and size from `make bench-a64` (ARM)
 or the x86 binary's own timing lines (1 thread, 16 threads, best thread
-count). Set `<TASK_CPU_UNITS>` and `THREADS` together: the server passes the
-CPUs in its affinity mask as `-t`, and ECS CPU units do not restrict that
-mask, so `THREADS` must be set explicitly to the vCPUs the task is meant to
-use (and the task should reserve that many: 1024 units per vCPU). One task per instance with
+count). Set `<TASK_CPU_UNITS>` and `THREADS` together: with `THREADS=0` the
+server passes its usable CPUs as `-t` (affinity mask capped by a cgroup CPU
+quota, if the container has one), and CPU units that are only shares do not
+restrict either, so set `THREADS` explicitly to the vCPUs the task is meant
+to use (and reserve that many: 1024 units per vCPU). One task per instance with
 `THREADS` = instance vCPUs is the simplest layout. Memory: about 615 MiB of
 weights plus about 470 MiB of KV cache at `CTX_LEN=2048`; 2048 MiB leaves
 headroom.

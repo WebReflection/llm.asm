@@ -258,8 +258,9 @@ never x18). Callers (`transformer_forward`, `main.s`) rely on nothing else.
      banner line before comparing.
   3. Default thread count (phase 4), only for cases whose argv has no `-t`
      element: the golden decode line's `threads=32` is rewritten to
-     `threads=<D>` with D = clamp(len(os.sched_getaffinity(0)), 1, 64) of the
-     harness process (the binary inherits that mask), and the number of
+     `threads=<D>` with D = the usable CPUs (affinity mask and cgroup quota,
+     same rule as the engine) of the harness process clamped to [1, 64] (the
+     binary inherits mask and cgroup), and the number of
      rewritten lines must equal the number of decode lines. The `-t` usage
      line is rewritten like the banner (rule 2). See "Phase 4".
 
@@ -295,8 +296,10 @@ collapsing from ~250 to 4.4 tok/s at `-t 18` on 18 vCPUs):
    its join and workers spin a fixed `pause` count. Here every spin ends at
    `A64_SPIN_LIMIT` polls or a time budget measured with the generic timer
    (`cntvct_el0`, frequency from `cntfrq_el0`), whichever comes first, so the
-   bound does not depend on how long `isb` takes on a given core: workers
-   `A64_SPIN_US` (default 500 us), main join `A64_JOIN_SPIN_US` (default 500 us).
+   bound does not depend on how long `isb` takes on a given core. The time
+   budget (workers and main join alike) is chosen by `tp_init`: 500 us when
+   the pool has no more threads than usable CPUs, 50 us otherwise (see
+   "Spin budget and usable CPUs").
 3. **Main-thread join sleep path**: after its spin budget the main thread
    blocks on a second futex word (`tp_join.JOIN_WORD`) that the thread
    completing the job wakes.
@@ -510,8 +513,9 @@ uses head_dim in {32, 64, 96, 128}.
 
 ### Tuning knobs (assemble time; Makefile passes `--defsym`)
 
-`A64_SPIN_LIMIT` (1000000), `A64_SPIN_US` (500), `A64_JOIN_SPIN_US` (500),
-`A64_STATIC_PARTITION` (0), `A64_MM_CHUNK_MIN` (16), `A64_CHUNKS_PER_THREAD`
+`A64_SPIN_LIMIT` (1000000), `A64_SPIN_US` / `A64_JOIN_SPIN_US` (unset: chosen
+at run time, see below; set: that fixed budget in us), `A64_SPIN_US_FIT` (500),
+`A64_SPIN_US_OVER` (50), `A64_STATIC_PARTITION` (0), `A64_MM_CHUNK_MIN` (16), `A64_CHUNKS_PER_THREAD`
 (4), `A64_ATTN_CHUNK` (1). `make ... NAME=value` for the main build (a stamp
 file rebuilds `threads.o` when the set changes); the `build/a64/tiny/`
 binaries use `A64_SPIN_LIMIT=$(A64_TINY_SPIN)` (2), which sends nearly every
@@ -526,9 +530,46 @@ flat beyond the core count); chunk minimum 8/16/32 and chunks-per-thread
 Native correction (Graviton2, reported measurement, not reproduced here): with
 the 50 us spin budgets decode throughput collapsed at 56-64 threads (56 tok/s,
 against 190 tok/s with 500 us), and 500 us was no worse at 32 threads. Both
-spin defaults are now 500 us. Note the qemu result above (300 us halving
-throughput when oversubscribed): with more threads than cores the longer spin
-can cost; that case was not measured natively.
+spin defaults became 500 us. The qemu result above (300 us halving throughput
+when oversubscribed) then showed up natively too, which led to the run-time
+choice below.
+
+### Spin budget and usable CPUs
+
+Rule: `U` = usable CPUs = min(CPUs in the affinity mask, cgroup CPU quota).
+`tp_init(n)` (after clamping n to [1, 64]) uses 500 us spin budgets when
+`n <= U` and 50 us when `n > U`, for both the worker wait and the main-thread
+join. Without `-t` the thread count is `U` clamped to [1, 64], so the default
+always gets 500 us.
+
+Measured on Graviton (decode tok/s, `taskset` to 8 cores, reported, not
+reproduced here): 500 us against 50 us was 188 vs 212 at 12 threads, 113 vs
+174 at 16, 45-64 vs 74-96 at 32; with threads <= cores 500 us is the better
+one (Graviton2, 56-64 threads on 64 cores: 190 vs 56). A container with a CPU
+quota is the realistic oversubscribed case: its affinity mask still shows
+every host CPU.
+
+`tp_usable_cpus` (computed once, cached):
+- affinity: raw `sched_getaffinity(0, 1024, buf)` + popcount (failure:
+  unknown);
+- cgroup v2: `/sys/fs/cgroup/cpu.max`, `max <period>` = no limit,
+  `<quota> <period>` -> ceil(quota / period);
+- cgroup v1: `/sys/fs/cgroup/cpu/cpu.cfs_quota_us` (-1 = no limit) and
+  `cpu.cfs_period_us`, same rounding;
+- an unreadable or malformed file, a zero quota or period: no limit; both
+  readable: the smaller limit. `/proc/self/cgroup` is not consulted: inside a
+  container `/sys/fs/cgroup` is the container's own cgroup; on a host the
+  root cgroup has no quota file, so no limit applies;
+- `U` = min(affinity, limit); affinity unknown: the limit, or 32 without one.
+
+`A64_SPIN_US` / `A64_JOIN_SPIN_US` given on the build line keep the old
+behaviour (that budget, fixed). Test hooks, not in the usage text:
+`--cpus <n>` replaces `U`, `--cgroup-root <dir>` reads the quota files under
+`<dir>`. `make test-cpus-a64` (`tests/cpus_test.py`, driver
+`tests/cpus_probe.s`) covers quota parsing (v2 max, whole and fractional
+quotas, malformed, v1, v1 -1, both, missing), the 500/50 choice, a fixed-budget
+build, and the default `-t` of `asm-llm`. The server (`server/cpus.go`)
+applies the same rule when `THREADS` is 0.
 
 ### Deviations from the pre-phase-4 plan / from x86
 
@@ -542,17 +583,18 @@ can cost; that case was not measured natively.
   silently ran single-threaded under qemu: `n` dropped to 1.)
 - tp_shutdown joins the workers and unmaps their stacks (8).
 - 128-byte line stride.
-- New A64-only symbols: `tp_default_threads` (main.s), `tp_get_nthreads`,
-  `tp_spin_limit` (drivers).
+- New A64-only symbols: `tp_default_threads` (main.s), `tp_usable_cpus`,
+  `tp_set_cpus`, `tp_set_cgroup_root` (main.s test hooks), `tp_get_nthreads`,
+  `tp_get_spin_us`, `tp_affinity_cpus`, `tp_cgroup_cpus`, `tp_spin_limit`
+  (drivers).
 
 ### Intentional behaviour difference: default `-t`
 
-Without `-t`, x86 uses 32 threads; A64 uses the number of CPUs in the
-process affinity mask (raw `sched_getaffinity(0, 1024, buf)` + popcount),
-clamped to [1, 64] (32 if the syscall fails). `-t N` behaves exactly as on
-x86 (signed clamp to [1, 64], raw value printed in `threads=`). The usage
-line reads `-t <threads>  Thread count (default: CPUs in affinity mask,
-max 64)`. e2e rule 3 is the only comparison change for it, and applies only
+Without `-t`, x86 uses 32 threads; A64 uses the usable CPU count `U`
+(affinity mask and cgroup CPU quota, "Spin budget and usable CPUs"), clamped
+to [1, 64]. `-t N` behaves exactly as on x86 (signed clamp to [1, 64], raw
+value printed in `threads=`). The usage line reads `-t <threads>  Thread
+count (default: usable CPUs, max 64)`. e2e rule 3 is the only comparison change for it, and applies only
 to cases without `-t`.
 
 ### Tests (phase 4)

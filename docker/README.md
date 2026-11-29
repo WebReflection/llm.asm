@@ -86,10 +86,10 @@ docker run --rm asm-llm:latest-eval -p "What is 17 * 23?"   # one answer
 docker run --rm asm-llm:latest-eval -p "Hello" -n 64 -t 8 --temp 0.7 --seed 1
 ```
 
-Without `-t` the ARM engine uses every CPU in its affinity mask, the x86
-engine 32 threads. `docker run
---cpus=N` limits CPU time but not the affinity mask; pass `-t N` (or use
-`--cpuset-cpus`) so the thread count matches the CPUs you give it.
+Without `-t` the ARM engine uses its usable CPUs: the affinity mask, capped
+by the container's cgroup CPU quota (`docker run --cpus=N` sets one, rounded
+up), so `--cpus=4` gives 4 threads. The x86 engine uses 32 threads; pass
+`-t N` to it (the server image does this for both).
 
 ## Run the server image
 

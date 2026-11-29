@@ -151,7 +151,7 @@ make all                           # project 01 only; 02 and 03 are x86-64 only 
 make inference-a64                 # -> build/a64/asm-llm
 ```
 
-Differences from the x86 CLI: without `-t` the thread count is the number of CPUs in the process affinity mask (x86: 32), and the usage banner names the architecture. Both engines take `--worker`, which runs the engine as a long-lived worker for the HTTP front end (same protocol on both, specified in `aarch64/DESIGN.md`); the x86 binary also checks for AVX2/FMA/F16C at startup and exits with status 4 without them.
+Differences from the x86 CLI: without `-t` the thread count is the number of usable CPUs, the affinity mask capped by a cgroup CPU quota (x86: 32), and the usage banner names the architecture. Both engines take `--worker`, which runs the engine as a long-lived worker for the HTTP front end (same protocol on both, specified in `aarch64/DESIGN.md`); the x86 binary also checks for AVX2/FMA/F16C at startup and exits with status 4 without them.
 
 Compile-time kernel toggles:
 

@@ -82,7 +82,7 @@ There is no dynamic section in this file.
 
 ### AArch64 (ARM64) Build
 
-On an ARMv8.2-A + dotprod + LSE host (e.g. AWS Graviton2 or newer) `make inference` builds the pure A64 port (`aarch64/`) to the same `build/asm-llm` path; `make inference-a64` is the explicit target, also for cross builds. `A64_EXACT=1` selects the kernel that is bit-exact with the x86 `FAST_Q8=1` build, `A64_EXACT=0` (default) the fast kernel. The CLI below applies unchanged, except that the default `-t` is the number of CPUs in the affinity mask, and `--worker` turns the binary into a long-lived worker for the HTTP front end (`server/`). Details: [aarch64/DESIGN.md](../aarch64/DESIGN.md) and the top-level [README](../README.md).
+On an ARMv8.2-A + dotprod + LSE host (e.g. AWS Graviton2 or newer) `make inference` builds the pure A64 port (`aarch64/`) to the same `build/asm-llm` path; `make inference-a64` is the explicit target, also for cross builds. `A64_EXACT=1` selects the kernel that is bit-exact with the x86 `FAST_Q8=1` build, `A64_EXACT=0` (default) the fast kernel. The CLI below applies unchanged, except that the default `-t` is the number of usable CPUs (affinity mask capped by a cgroup CPU quota), and `--worker` turns the binary into a long-lived worker for the HTTP front end (`server/`). Details: [aarch64/DESIGN.md](../aarch64/DESIGN.md) and the top-level [README](../README.md).
 
 ### 4. Run Inference
 
@@ -117,7 +117,7 @@ On an ARMv8.2-A + dotprod + LSE host (e.g. AWS Graviton2 or newer) `make inferen
 | `-m <path>` | *(required)* | Path to `.asmbin` weight file |
 | `-p <text>` | built-in | User prompt (UTF-8) |
 | `-n <int>` | `128` | Maximum generated tokens |
-| `-t <int>` | `32` | Worker thread count (`clone()` + `futex()` pool); AArch64 build: CPUs in the affinity mask |
+| `-t <int>` | `32` | Worker thread count (`clone()` + `futex()` pool); AArch64 build: usable CPUs (affinity mask, cgroup CPU quota) |
 | `-c <int>` | `2048` | KV-cache context length |
 | `--chat` | off | Interactive multi-turn chat via raw Linux `read(0)`/`write(1)` syscalls; preserves KV-cache across turns, supports `/clear` (`/new`, `/reset`), `/think`, `/nothink`, `/quit` (`/exit`, Ctrl-D), and prints `ctx=X/2048` |
 | `--think` | off | Enable Qwen3 `<think>...</think>` reasoning mode |

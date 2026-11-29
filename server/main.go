@@ -14,7 +14,6 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -95,7 +94,7 @@ func parseConfig(args []string, out io.Writer) (Config, bool, error) {
 	str(&c.ModelPath, "model", "MODEL_PATH", "/model/model.asmbin", ".asmbin model")
 	str(&c.ModelName, "model-name", "MODEL_NAME", "qwen3-0.6b", "model id served by the API")
 	str(&c.LogFormat, "log-format", "LOG_FORMAT", "text", "log format: text or json")
-	num(&c.Threads, "threads", "THREADS", 0, "engine threads (-t), 0 = CPUs in the affinity mask")
+	num(&c.Threads, "threads", "THREADS", 0, "engine threads (-t), 0 = usable CPUs (affinity mask and cgroup CPU quota)")
 	num(&c.CtxLen, "ctx", "CTX_LEN", 2048, "context length (KV cache) in tokens")
 	num(&c.QueueSize, "queue", "QUEUE_SIZE", 4, "requests that may wait for the engine")
 	num(&maxBody, "max-body", "MAX_BODY_BYTES", 1<<20, "maximum request body size")
@@ -175,9 +174,10 @@ func engineArgv(c Config) []string {
 	argv = append(argv, c.EnginePath, "-m", c.ModelPath, "-c", strconv.Itoa(c.CtxLen))
 	n := c.Threads
 	if n == 0 {
-		// The AArch64 engine defaults to the CPUs in its affinity mask, the
-		// x86-64 engine to a fixed 32: pass the same count to both.
-		n = min(runtime.NumCPU(), 64)
+		// The AArch64 engine defaults to its usable CPUs (affinity mask and
+		// cgroup CPU quota), the x86-64 engine to a fixed 32: pass the same
+		// count to both.
+		n = min(cpuCount(), 64)
 	}
 	argv = append(argv, "-t", strconv.Itoa(n))
 	return append(argv, "--worker")
