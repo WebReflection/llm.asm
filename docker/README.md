@@ -94,9 +94,12 @@ docker buildx build --platform linux/amd64,linux/arm64 --target eval \
 ```
 
 The images carry the weights: about 1.8 GB per platform for Qwen3-1.7B and
-4.3 GB for Qwen3-4B. None has been built yet for a model other than
-Qwen3-0.6B (`docker/export_weights.sh` itself was run with sharded and
-single-file directories and with a download from a local mirror).
+4.3 GB for Qwen3-4B. Both are published, for both platforms, as
+`ghcr.io/jpr5/llm.asm:eval-qwen3-1.7b`, `:server-qwen3-1.7b`,
+`:eval-qwen3-4b` and `:server-qwen3-4b`. The arm64 eval images were pulled
+and run on the M5 (same output hash as the native build), and the arm64
+1.7B server image answered a chat completion there; the amd64 halves were
+not run.
 
 ## Build
 
