@@ -4,12 +4,14 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -505,7 +507,8 @@ func TestConfigEnvAndFlags(t *testing.T) {
 		t.Fatalf("argv %q", a)
 	}
 	c.EngineRun, c.Threads = "qemu-aarch64 -cpu max", 0
-	if a := strings.Join(engineArgv(c), " "); a != "qemu-aarch64 -cpu max /asm-llm -m /m.asmbin -c 2048 --worker" {
+	want := fmt.Sprintf("qemu-aarch64 -cpu max /asm-llm -m /m.asmbin -c 2048 -t %d --worker", min(runtime.NumCPU(), 64))
+	if a := strings.Join(engineArgv(c), " "); a != want {
 		t.Fatalf("argv %q", a)
 	}
 	for _, bad := range [][]string{{"-threads", "65"}, {"-queue", "-1"}, {"-default-top-p", "0"}, {"extra"}, {"-ctx", "x"}} {
