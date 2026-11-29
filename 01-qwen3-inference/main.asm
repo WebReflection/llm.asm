@@ -4,9 +4,9 @@
 ; Zero libc, zero libm, zero dynamic libraries.
 ; Build: nasm -f elf64 + ld --gc-sections -s
 ;
-; Without -t the thread count is the number of usable CPUs (affinity mask and
-; cgroup CPU quota, tp_default_threads in threads.asm), at most 32. Test hooks,
-; not in the usage text: --cpus <n> replaces the usable-CPU count,
+; Without -t (or with -t 0) tp_init picks min(32, max(1, avail - 1)), avail =
+; CPUs in the affinity mask capped by the cgroup CPU quota (threads.asm). Test
+; hooks, not in the usage text: --cpus <n> replaces avail,
 ; --cgroup-root <dir> reads the quota files under dir instead of
 ; /sys/fs/cgroup, --proc-cgroup <file> replaces /proc/self/cgroup.
 ; ============================================================================
@@ -681,7 +681,7 @@ worker_main:
     mov     qword [rel g_chat_pos], 0
 
     ; READY: {u32 version, vocab, max_seq, max_prompt, max_gen, eos1, eos2,
-    ;         threads (raw -t), pool threads}
+    ;         threads (as threads=), pool threads}
     lea     rbx, [rel w_tx]
     mov     dword [rbx + 8], W_VERSION
     mov     rax, [rbp + CTX_VOCAB_SIZE]

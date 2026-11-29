@@ -30,8 +30,6 @@ default rel
 %define CONTEND_LATCH_YIELDS 8
 %define DEFAULT_MAX_THREADS 32
 
-%define DEFAULT_THREADS_MAX 32          ; ceiling of the -t default (main.asm)
-%define CPUSET_BYTES   1024             ; sched_getaffinity buffer: 8192 CPUs
 %define CG_PATH_BYTES  4096             ; cgroup quota file path buffer
 %define CG_PROC_BYTES  4096             ; /proc/self/cgroup read buffer
 
@@ -51,8 +49,6 @@ global tp_init
 global tp_shutdown
 global tp_matmul_q8_0
 global tp_n_threads                     ; read-only outside: threads in the pool (main --worker READY)
-global tp_default_threads
-global tp_usable_cpus
 global tp_set_cpus
 global tp_set_cgroup_root
 global tp_set_proc_cgroup
@@ -64,6 +60,8 @@ global tp_gqa_attn
 ; uint64 tp_init(uint64 n_threads)
 ; rdi = requested total thread count (0 = auto; clamped to [1, MAX_THREADS])
 ; Returns actual thread count in rax.
+; avail_cpus = min(sys_detect_cpus(), cgroup CPU quota (tp_cgroup_cpus)), or
+; the tp_set_cpus value if one was given (test hook --cpus).
 ; ----------------------------------------------------------------------------
 tp_init:
     push    rbx
@@ -71,8 +69,17 @@ tp_init:
     push    r13
 
     mov     r12, rdi                    ; save requested n_threads (0 = auto)
+    mov     r13, [rel tp_cpus_ovr]
+    test    r13, r13
+    jnz     .have_avail
     call    sys_detect_cpus
     mov     r13, rax                    ; avail_cpus
+    call    tp_cgroup_cpus              ; 0 = no limit
+    test    rax, rax
+    jz      .have_avail
+    cmp     rax, r13
+    cmovb   r13, rax
+.have_avail:
 
     test    r12, r12
     jnz     .chk_min
@@ -495,58 +502,19 @@ tp_gqa_attn:
 %endif
 
 ; ----------------------------------------------------------------------------
-; uint64 tp_default_threads(void)
-; The -t default of main.asm: tp_usable_cpus() clamped to
-; [1, DEFAULT_THREADS_MAX].
-; ----------------------------------------------------------------------------
-tp_default_threads:
-    call    tp_usable_cpus
-    cmp     rax, DEFAULT_THREADS_MAX
-    jbe     .ok
-    mov     eax, DEFAULT_THREADS_MAX
-.ok:
-    ret
-
-; ----------------------------------------------------------------------------
-; uint64 tp_usable_cpus(void)
-; min(CPUs in the affinity mask, cgroup CPU quota), >= 1 (32 if neither is
-; known). Same rule as the AArch64 engine (aarch64/threads.s): quota files
-; cpu.max (cgroup v2: "max <period>" = no limit, "<quota> <period>" ->
-; ceil(quota / period)) and cpu.cfs_quota_us / cpu.cfs_period_us (cgroup v1
-; under cpu/ and cpu,cpuacct/, -1 = no limit), read at the mount root and in
-; the process's own cgroup directory and each parent named by
-; /proc/self/cgroup; the smallest readable limit wins, an unreadable or
-; malformed file = no limit. tp_set_cpus(n > 0) replaces the result;
+; Usable-CPU cap for the -t default (tp_init). tp_cgroup_cpus reads the
+; cgroup CPU quota files: cpu.max (cgroup v2: "max <period>" = no limit,
+; "<quota> <period>" -> ceil(quota / period)) and cpu.cfs_quota_us /
+; cpu.cfs_period_us (cgroup v1 under cpu/ and cpu,cpuacct/, -1 = no limit),
+; at the mount root and in the process's own cgroup directory and each parent
+; named by /proc/self/cgroup; the smallest readable limit wins, an unreadable
+; or malformed file = no limit. Same rule as the AArch64 engine
+; (aarch64/threads.s). Test hooks: tp_set_cpus(n > 0) replaces avail_cpus,
 ; tp_set_cgroup_root / tp_set_proc_cgroup replace /sys/fs/cgroup and
-; /proc/self/cgroup (test hooks).
+; /proc/self/cgroup.
 ; ----------------------------------------------------------------------------
-tp_usable_cpus:
-    mov     rax, [rel tp_cpus_ovr]
-    test    rax, rax
-    jnz     .ret
-    push    rbx
-    call    tp_affinity_cpus
-    mov     rbx, rax                    ; 0 = unknown
-    call    tp_cgroup_cpus              ; 0 = no limit
-    test    rax, rax
-    jz      .no_limit
-    test    rbx, rbx
-    jz      .take
-    cmp     rax, rbx
-    jae     .no_limit
-.take:
-    mov     rbx, rax
-.no_limit:
-    test    rbx, rbx
-    jnz     .have
-    mov     ebx, 32
-.have:
-    mov     rax, rbx
-    pop     rbx
-.ret:
-    ret
 
-; void tp_set_cpus(uint64 n): n > 0 replaces tp_usable_cpus() (--cpus)
+; void tp_set_cpus(uint64 n): n > 0 replaces avail_cpus in tp_init (--cpus)
 tp_set_cpus:
     mov     [rel tp_cpus_ovr], rdi
     ret
@@ -561,31 +529,8 @@ tp_set_proc_cgroup:
     mov     [rel tp_proc_cg], rdi
     ret
 
-; uint64 tp_affinity_cpus(void): popcount of sched_getaffinity, 0 on failure
-tp_affinity_cpus:
-    xor     edi, edi                    ; pid 0 = calling thread
-    mov     esi, CPUSET_BYTES
-    lea     rdx, [rel tp_cpuset]
-    mov     eax, SYS_sched_getaffinity
-    syscall                             ; -> bytes written (multiple of 8)
-    xor     ecx, ecx
-    test    rax, rax
-    jle     .done
-    lea     rdx, [rel tp_cpuset]
-    xor     esi, esi
-.lp:
-    cmp     rsi, rax
-    jae     .done
-    popcnt  r8, [rdx + rsi]
-    add     rcx, r8
-    add     rsi, 8
-    jmp     .lp
-.done:
-    mov     rax, rcx
-    ret
-
 ; uint64 tp_cgroup_cpus(void): CPU limit from the cgroup quota files (see
-; tp_usable_cpus), 0 = no limit. r12 holds the limit across the cg_* helpers.
+; above), 0 = no limit. r12 holds the limit across the cg_* helpers.
 tp_cgroup_cpus:
     push    r12
     push    r13
@@ -1026,12 +971,11 @@ alignb 64
 ; 64-byte isolated completion slot per worker (MAX_THREADS * 64 = 4096 bytes in .bss)
 tp_done_arr:  resb MAX_THREADS * 64
 
-; usable-CPU state (tp_usable_cpus)
+; usable-CPU cap state (tp_init, tp_cgroup_cpus)
 alignb 8
 tp_cpus_ovr:  resq 1                    ; tp_set_cpus value (0 = none)
 tp_cg_root:   resq 1                    ; tp_set_cgroup_root value (0 = default)
 tp_proc_cg:   resq 1                    ; tp_set_proc_cgroup value (0 = default)
-tp_cpuset:    resb CPUSET_BYTES
 tp_cg_path:   resb CG_PATH_BYTES
 tp_cg_buf:    resb 64
 tp_cg_proc:   resb CG_PROC_BYTES

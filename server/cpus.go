@@ -21,10 +21,12 @@ var cpuCount = func() int {
 	return usableCPUs(os.DirFS(cgroupRoot), readProcCgroup(procCgroup), runtime.NumCPU())
 }
 
-// usableCPUs is the engines' rule (aarch64/threads.s tp_usable_cpus, the x86
-// engine's default -t): min(CPUs in the affinity mask, cgroup CPU quota), at
-// least 1. affinity is runtime.NumCPU(), which on Linux counts the affinity
-// mask; 0 = unknown. proc is the text of /proc/self/cgroup ("" = unknown).
+// usableCPUs is the engines' usable-CPU count U (aarch64/threads.s
+// tp_usable_cpus; shared/threads.asm tp_init, whose automatic -t is then
+// max(1, U - 1)): min(CPUs in the affinity mask, cgroup CPU quota), at least
+// 1. affinity is runtime.NumCPU(), which on Linux counts the affinity mask;
+// 0 = unknown (the engines then use 1, this returns the quota or 32). proc is
+// the text of /proc/self/cgroup ("" = unknown).
 func usableCPUs(root fs.FS, proc string, affinity int) int {
 	n := affinity
 	if lim := cgroupCPULimit(root, proc); lim > 0 && (n <= 0 || lim < n) {
@@ -34,6 +36,12 @@ func usableCPUs(root fs.FS, proc string, affinity int) int {
 		n = 32
 	}
 	return n
+}
+
+// defaultThreads is the engines' automatic -t for u usable CPUs:
+// min(32, max(1, u - 1)) (upstream's rule, shared/threads.asm tp_init).
+func defaultThreads(u int) int {
+	return min(32, max(1, u-1))
 }
 
 // readProcCgroup returns at most the first 4095 bytes of the file (what the

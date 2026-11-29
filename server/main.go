@@ -94,7 +94,7 @@ func parseConfig(args []string, out io.Writer) (Config, bool, error) {
 	str(&c.ModelPath, "model", "MODEL_PATH", "/model/model.asmbin", ".asmbin model")
 	str(&c.ModelName, "model-name", "MODEL_NAME", "qwen3-0.6b", "model id served by the API")
 	str(&c.LogFormat, "log-format", "LOG_FORMAT", "text", "log format: text or json")
-	num(&c.Threads, "threads", "THREADS", 0, "engine threads (-t), 0 = usable CPUs (affinity mask and cgroup CPU quota)")
+	num(&c.Threads, "threads", "THREADS", 0, "engine threads (-t), 0 = automatic: usable CPUs (affinity mask and cgroup CPU quota) - 1, at most 32")
 	num(&c.CtxLen, "ctx", "CTX_LEN", 2048, "context length (KV cache) in tokens")
 	num(&c.QueueSize, "queue", "QUEUE_SIZE", 4, "requests that may wait for the engine")
 	num(&maxBody, "max-body", "MAX_BODY_BYTES", 1<<20, "maximum request body size")
@@ -174,10 +174,10 @@ func engineArgv(c Config) []string {
 	argv = append(argv, c.EnginePath, "-m", c.ModelPath, "-c", strconv.Itoa(c.CtxLen))
 	n := c.Threads
 	if n == 0 {
-		// Both engines default to the usable CPUs (affinity mask and cgroup
-		// CPU quota), the x86-64 engine capped at 32, the AArch64 engine at
-		// 64: pass the count explicitly so both get the same one.
-		n = min(cpuCount(), 64)
+		// The engines' automatic rule (upstream's): one thread less than
+		// the usable CPUs (affinity mask and cgroup CPU quota), at least 1,
+		// at most 32. Passed explicitly so the count is logged and fixed.
+		n = defaultThreads(cpuCount())
 	}
 	argv = append(argv, "-t", strconv.Itoa(n))
 	return append(argv, "--worker")
