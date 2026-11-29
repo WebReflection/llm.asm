@@ -30,7 +30,8 @@ images ran on an Apple M5 (Linux VM under Docker Desktop). One multi-arch OCI
 archive per target was built with `OCI_OUT`; its index lists linux/amd64 and
 linux/arm64. The same build is published as
 `ghcr.io/jpr5/llm.asm:eval-qwen3-0.6b` and `:server-qwen3-0.6b` (one tag per
-target, both platforms). The arm64 images were pulled from the registry and
+target, both platforms), built from the code before merging upstream
+47808f6 (their engines default to all usable CPUs). The arm64 images were pulled from the registry and
 run on the M5; the amd64 half was not pulled and re-run. Known not to
 work: the amd64 image under Docker Desktop's x86 emulation on Apple silicon
 (the engine dies with SIGSEGV); it runs on real x86.
@@ -110,7 +111,7 @@ v1), `HF_REPO` (`Qwen/Qwen3-0.6B`), `HF_REVISION` (`main`).
 docker run -it --rm asm-llm:latest-eval                     # chat REPL (/clear, /think, /quit)
 docker run --rm asm-llm:latest-eval -p "Explain how a CPU cache works in 3 concise sentences." -n 64
 docker run --rm asm-llm:latest-eval -p "Hello" -n 64 -t 8 --temp 0.7 --seed 1
-docker run --rm --cpus=4 asm-llm:latest-eval -p "Hello" -n 64   # 4 threads
+docker run --rm --cpus=4 asm-llm:latest-eval -p "Hello" -n 64   # 3 threads
 ```
 
 Arguments after the image name go to the engine (`-m /model/model.asmbin` is
@@ -120,13 +121,15 @@ the kernel chosen at startup, and `--kernel <name>` forces one (see the
 
 ## Threads and `--cpus`
 
-Without `-t` both engines use their usable CPUs: the affinity mask, capped by
-the cgroup CPU quota (`docker run --cpus=N` sets one, rounded up), clamped
-to 64 (A64) or 32 (x86). So `--cpus=4` gives 4 threads, and `--cpuset-cpus`
-limits the count through the affinity mask. The server image passes the same
-count as `-t` when `THREADS=0`. Measured: the arm64 eval image with
-`--cpus=4` picked 4 threads; the amd64 server image with `--cpus=4` passed
-`-t 4`.
+Without `-t` both engines run one thread less than their usable CPUs (at
+least 1; upstream's automatic rule): the affinity mask, capped by the cgroup
+CPU quota (`docker run --cpus=N` sets one, rounded up); at most 32
+threads. So `--cpus=4` gives 3 threads, and `--cpuset-cpus` limits the
+count through the affinity mask. The server image passes the same count as
+`-t` when `THREADS=0`. Measured on 2026-11-29 before merging upstream
+47808f6, when the default was all usable CPUs: the arm64 eval image
+with `--cpus=4` picked 4 threads; the amd64 server image with `--cpus=4`
+passed `-t 4`.
 
 More threads than CPUs costs a lot, so do not set `-t` or `THREADS` above
 the CPUs the container may use. With the engine confined to 8 cores
@@ -159,7 +162,7 @@ reserves 2048 MiB.
 
 The server listens on port 8080 (`LISTEN`, default `:8080`). Every setting
 is a flag or an environment variable; the ones most often changed are
-`THREADS` (0 = usable CPUs), `CTX_LEN` (2048), `QUEUE_SIZE` (4),
+`THREADS` (0 = automatic), `CTX_LEN` (2048), `QUEUE_SIZE` (4),
 `REQUEST_TIMEOUT` (5m), `DEFAULT_MAX_TOKENS` (512), `MODEL_NAME`
 (`qwen3-0.6b`) and `LOG_FORMAT` (`text` or `json`). The image sets
 `ENGINE_PATH=/asm-llm` and `MODEL_PATH=/model/model.asmbin`. Full table:

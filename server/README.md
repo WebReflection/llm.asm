@@ -91,7 +91,7 @@ Every flag has an environment variable; the flag wins.
 | `-engine-run` | `ENGINE_RUN` | empty | runner prefix (e.g. qemu) |
 | `-model` | `MODEL_PATH` | `/model/model.asmbin` | model file |
 | `-model-name` | `MODEL_NAME` | `qwen3-0.6b` | model id in the API |
-| `-threads` | `THREADS` | 0 | engine `-t`, 0..64; 0 = usable CPUs, see below (always passed to the engine as `-t`) |
+| `-threads` | `THREADS` | 0 | engine `-t`, 0..64; 0 = automatic (usable CPUs - 1, at most 32), see below (always passed to the engine as `-t`) |
 | `-ctx` | `CTX_LEN` | 2048 | engine `-c` (capped by the model's max sequence length) |
 | `-queue` | `QUEUE_SIZE` | 4 | waiting requests |
 | `-request-timeout` | `REQUEST_TIMEOUT` | 5m | per request, including the queue |
@@ -109,24 +109,26 @@ Every flag has an environment variable; the flag wins.
 
 ### Thread count
 
-With `THREADS=0` the server passes `-t U`, U = min(CPUs in its affinity mask
-(`runtime.NumCPU`), cgroup CPU quota) clamped to [1, 64]. This is the rule
-the engines apply themselves without `-t` (the x86 engine caps it at 32);
-passing it explicitly gives both engines the same count. The quota is read
+With `THREADS=0` the server passes `-t min(32, max(1, U - 1))`, U =
+min(CPUs in its affinity mask (`runtime.NumCPU`), cgroup CPU quota): the
+rule both engines apply themselves without `-t` (upstream's automatic
+count, leaving one CPU free, with this fork's quota cap on U). The quota is read
 from the process's own cgroup as listed in `/proc/self/cgroup`, and from its
 parent cgroups: cgroup v2 `cpu.max` (`max <period>` = no limit, `<quota>
 <period>` -> ceil(quota / period)), cgroup v1 `cpu.cfs_quota_us` and
 `cpu.cfs_period_us` (-1 = no limit); the smallest limit wins, unreadable
 means no limit. So `docker run --cpus=4` (or an ECS task with a hard CPU
-limit of 4096 units) runs 4 threads, not one per host CPU. Measured: the
-amd64 server image under `docker run --cpus=4` passed `-t 4`.
+limit of 4096 units) runs 3 threads, not one per host CPU. Measured on
+2026-11-29 before merging upstream 47808f6, when the server passed all U
+CPUs: the amd64 server image under `docker run --cpus=4` passed `-t 4`.
 
 Why it matters: both engines' thread pools spin before sleeping, and threads
 beyond the usable CPUs compete with each other. Measured on Graviton with
 the engine confined to 8 cores (decode tok/s, Graviton2 / 3 / 4 / 5): 16
 threads 123.2 / 129.2 / 153.0 / 178.7, 32 threads 74.7 / 77.6 / 101.2 /
-117.1. The x86 engine was worse: before it used the quota, its fixed 32
-threads in a `--cpus=4` container gave 0.28 tok/s.
+117.1. The x86 engine was worse: before it had an automatic count, its
+fixed 32 threads in a `--cpus=4` container gave 0.28 tok/s (upstream's pool
+now also yields when it has as many threads as CPUs).
 
 Logs: one line per request on stderr (method, path, status, duration, token
 counts, stop reason, queue wait); prompt and output text are never logged.

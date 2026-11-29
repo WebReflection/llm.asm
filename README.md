@@ -35,7 +35,7 @@ On x86-64, `make inference` builds the original engine (`nasm` and `ld`). Detail
 
 ## AArch64 vs llama.cpp
 
-Decode throughput in tok/s, `Qwen3-0.6B Q8_0`, this engine / llama.cpp. Median of 3 interleaved rounds (5 on the M5). "best" is the highest median over the thread counts measured, with its thread count.
+Decode throughput in tok/s, `Qwen3-0.6B Q8_0`, this engine / llama.cpp. All benchmark numbers in this README were measured on 2026-11-29 on the code as it was before merging upstream 47808f6. Median of 3 interleaved rounds (5 on the M5). "best" is the highest median over the thread counts measured, with its thread count.
 
 | Machine | CPU | 1 thread | 16 threads | best (threads) |
 |---|---|---:|---:|---:|
@@ -93,11 +93,11 @@ Apple M5 (Linux VM): 4 threads 220.9 / 204.1, 8 threads 286.7 / 253.5, 12 thread
 3. A Go HTTP front end for either engine: OpenAI-compatible chat completions with SSE streaming, `/healthz`, `/readyz`, `/metrics`. See [server/README.md](server/README.md).
 4. One `Dockerfile` that builds an `eval` image and a `server` image for linux/amd64 and linux/arm64, also as a single multi-arch tag. See [docker/README.md](docker/README.md).
 5. AWS ECS task and service files for either architecture (untested templates). See [deploy/aws/README.md](deploy/aws/README.md).
-6. The x86-64 engine (`01-qwen3-inference/`, `shared/`) from upstream, with two changes: on a CPU without AVX2, FMA or F16C it prints one error line and exits with status 4 instead of crashing; without `-t` it uses the usable CPU count (affinity mask capped by a cgroup CPU quota, at most 32) instead of a fixed 32.
+6. The x86-64 engine (`01-qwen3-inference/`, `shared/`) from upstream, with two changes: on a CPU without AVX2, FMA or F16C it prints one error line and exits with status 4 instead of crashing; upstream's automatic thread count (one less than the CPUs in the affinity mask, at most 32) also respects a cgroup CPU quota.
 
 On AWS Graviton2 to Graviton5 the ARM engine decodes faster than llama.cpp from 8 threads up on every generation, by 16-24% at the best thread count on Graviton2-4 and by 66% on Graviton5. llama.cpp is still slightly faster at one thread. Numbers and method: [AArch64 vs llama.cpp](#aarch64-vs-llamacpp). What was tested and what was not: [Verification](#verification).
 
-With the worker mode and the CPU check the x86 binary is 18,728 B, up from upstream's 14,712 B. The AArch64 fast binary is about 31 KB.
+With the worker mode, the CPU check and the quota cap the x86 binary is 18,872 B, up from upstream's 15,064 B. The AArch64 fast binary is 31,432 B, the exact one 22,800 B.
 
 ---
 
@@ -157,7 +157,7 @@ On a machine with more than one NUMA node online, at 3 threads or more, the fast
 
 ### Thread count
 
-Without `-t`, both engines use the usable CPU count: the CPUs in the process's affinity mask, capped by the CPU quota of its cgroup (found through `/proc/self/cgroup`, including quotas set on parent cgroups). The A64 engine clamps this to [1, 64], the x86 engine to [1, 32]. So `docker run --cpus=4` gives 4 threads. `-t N` is used as given (clamped to [1, 64]) on both.
+Without `-t` (or with `-t 0`), both engines use upstream's automatic rule: one less than the usable CPU count, at least 1, at most 32. Usable CPUs are the CPUs in the process's affinity mask, capped by the CPU quota of its cgroup (found through `/proc/self/cgroup`, including quotas set on parent cgroups); the quota cap is this repository's addition. The server with `THREADS=0` passes the same count. So `docker run --cpus=4` gives 3 threads. `-t N` is clamped to [1, 64] on both, and the decode statistics line reports the pool size.
 
 ### Tests
 
@@ -169,7 +169,7 @@ On x86-64 the A64 tests run the A64 binaries under `qemu-aarch64` and record the
 - `test-tp-stress-a64-all`: thread pool. `test-worker-a64`: worker protocol. `test-server`: HTTP front end with the A64 engine.
 - `check-a64-clang`: every A64 source assembles with clang.
 
-x86 targets: `make test-math` and `python3 scripts/test_math.py build/test_math` (math kernels), `make test-worker-x86` and `make test-server-x86` (worker protocol and front end with the x86 engine).
+x86 targets: `make test-math` and `python3 scripts/test_math.py build/test_math` (math kernels), `make test-threads-x86` (automatic thread count with the quota cap), `make test-worker-x86` and `make test-server-x86` (worker protocol and front end with the x86 engine).
 
 Natively on an aarch64 host. The references can only be recorded on x86-64, so record them there and copy the tarball over:
 
@@ -189,7 +189,7 @@ make server
 build/server/server -engine build/asm-llm -model models/qwen3-0.6b-q8_0.asmbin
 ```
 
-Prebuilt images (linux/amd64 and linux/arm64 under one tag, Qwen3-0.6B Q8_0 weights included):
+Prebuilt images (linux/amd64 and linux/arm64 under one tag, Qwen3-0.6B Q8_0 weights included; built before merging upstream 47808f6):
 
 ```bash
 docker run --rm -it ghcr.io/jpr5/llm.asm:eval-qwen3-0.6b                       # chat REPL
@@ -201,7 +201,7 @@ Container images: one `Dockerfile` builds an `eval` image (REPL or one-shot) and
 
 ### Verification
 
-What was run, and where:
+What was run, and where. Everything in this list was run on 2026-11-29 on the code as it was before merging upstream 47808f6; after the merge the x86 targets and the A64 suites were rerun on the x86 development host only (A64 under `qemu-aarch64`).
 
 - Same output across machines: exact mode on Graviton2, 3, 4 and 5 and the x86 engine on an EPYC 9R14 (c7a), natively and inside the amd64 image, produce the same bytes on the real model at 1, 8 and 16 threads, greedy and with `--temp 0.8 --seed 7`.
 - Fast mode: all five kernels, at 1, 8 and 64 threads, with the NUMA copy on and off, give identical bytes on every chip tested (30-36 combinations per chip).
@@ -217,6 +217,7 @@ Comparisons against Python and PyTorch references are upstream's and are documen
 
 Not tested:
 
+- The code after merging upstream 47808f6 on ARM hardware, on the EPYC instance and in the images; in particular the merged automatic thread count (3 threads under a quota of 4) is covered by fake cgroup trees only.
 - The ECS deployment in `deploy/aws/`: never applied to an AWS account.
 - Real pre-AVX2 x86 hardware: the CPU check was only exercised under qemu.
 - The amd64 half of the published images as pulled from the registry. The arm64 eval and server images were pulled and run on the M5 (same output hash as the local build); the amd64 images tested on the EPYC were the same Dockerfile built and loaded locally.
@@ -237,9 +238,9 @@ For the bare-metal OS, the trainer, the hypervisor and eBPF work, their benchmar
 
 | Phase | Target | Size | Stack | Headline Result |
 |---|---|---:|---|---|
-| [`01`](01-qwen3-inference/) | [`01-qwen3-inference/`](01-qwen3-inference/) · `Qwen3-0.6B` static ELF | **14.7 KB** (`14,712 B`) | Pure x86-64 NASM | `126.8 tok/s` (40T), `+18%..+36%` vs `llama.cpp` CPU, `64/64` PyTorch parity |
-| [`02`](02-baremetal-os/) | [`02-baremetal-os/`](02-baremetal-os/) · Bootable Bare-Metal OS | **24.3 KB** (`24,252 B`) | Pure x86-64 NASM | `74–94 ms` boot, `134.9 tok/s` KVM (16 vCPU), Proxmox `0 GB` disk (`55.4 tok/s`) |
-| [`03`](03-minigpt-train/) | [`03-minigpt-train/`](03-minigpt-train/) · Mini-GPT Trainer + TUI | **32.9 KB** (`32,944 B`) | Pure x86-64 NASM | `27,662 tok/s`, `1.0000000000` grad cosine vs PyTorch, `80x24` Braille UI |
+| [`01`](01-qwen3-inference/) | [`01-qwen3-inference/`](01-qwen3-inference/) · `Qwen3-0.6B` static ELF | **15.1 KB** (`15,064 B`) | Pure x86-64 NASM | `126.8 tok/s` (40T), `+18%..+36%` vs `llama.cpp` CPU, `64/64` PyTorch parity |
+| [`02`](02-baremetal-os/) | [`02-baremetal-os/`](02-baremetal-os/) · Bootable Bare-Metal OS | **25.4 KB** (`25,404 B`) | Pure x86-64 NASM | `74–94 ms` boot, `134.9 tok/s` KVM (16 vCPU), Proxmox `0 GB` disk (`55.4 tok/s`) |
+| [`03`](03-minigpt-train/) | [`03-minigpt-train/`](03-minigpt-train/) · Mini-GPT Trainer + TUI | **33.9 KB** (`33,872 B`) | Pure x86-64 NASM | `27,662 tok/s`, `1.0000000000` grad cosine vs PyTorch, `80x24` Braille UI |
 | [`04`](04-ring1-kernel-surgeon/) | [`04-ring1-kernel-surgeon/`](04-ring1-kernel-surgeon/) · Ring `-1` SVM Hypervisor | **75.4 KB** (`75,424 B`) | NASM + zero-libc C | MiniCPM5-2B live kernel crash patcher, `97.54%` pass@1 (`119/122`), `0%` dangerous |
 | [`05`](05-ebpf-jev/) | [`05-ebpf-jev/`](05-ebpf-jev/) · Linux `6.12` eBPF LSM | **21.3 KB** (`21,280 B`) | eBPF C + INT8 RNN | `5.65 µs` median hook, `0` floats, `500/500` `0-LSB` parity, atomic hot-swap |
 

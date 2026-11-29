@@ -118,7 +118,7 @@ References are recorded on x86 only, and every comparison is by bytes:
 2. End-to-end (`make golden-e2e-x86`, `make test-e2e-a64`): small
    random-weight `.asmbin` models (real vocab size and tokenizer tables, tiny
    dim/layers) valid for both binaries; the x86 binary is recorded over a
-   matrix of 246 invocations (greedy, seeded sampling, `--chat`, errors,
+   matrix of 250 invocations (greedy, seeded sampling, `--chat`, errors,
    usage, logit dumps) and the exact A64 binary must reproduce stdout, stderr
    (rules below), exit code and dump files.
 3. Thread determinism: the same invocations at -t 1 2 3 4 5 7 8 16 64 must
@@ -133,6 +133,8 @@ References are recorded on x86 only, and every comparison is by bytes:
    references recorded on the EPYC instance match those recorded on the dev
    host (all 246 stdout files, 65 logit dumps and the models; only stderr
    timing lines and three kernel-test vectors with random inputs differ).
+   Item 4 was run on 2026-11-29 before merging upstream 47808f6; after the
+   merge only items 1-3 were rerun (x86 host, A64 under qemu-user).
 
 Native test runs: `make golden-pack` (x86) writes `build/golden-a64.tar.gz`
 with `golden/` (kernel vectors), `golden-e2e/` (recordings and synthetic
@@ -199,10 +201,12 @@ stripped, no dynamic section).
 All entry points are plain AAPCS64 (clobber only x0-x17, v0-v7, v16-v31;
 never x18). Callers (`transformer_forward`, `main.s`) rely on nothing else.
 
-- `tp_init(x0 = n_threads)`: x86 clamps to [1, MAX_THREADS] with SIGNED
-  compares (so `-t 0` -> 1, `-t 1000` -> 64) and spawns n-1 workers. The CLI
-  prints the user's raw `-t` value in the `threads=` field, never the clamped
-  count, so the pool must not write back to `opt_threads`.
+- `tp_init(x0 = n_threads) -> x0`: as upstream's x86 pool since 66c4ed5,
+  0 means automatic (`tp_default_threads`); otherwise it clamps to [1,
+  MAX_THREADS] with SIGNED compares (`-t 1000` -> 64, a value >= 2^63 -> 1),
+  spawns n-1 workers and returns the pool size (smaller after a failed
+  spawn). `main` stores the result in `opt_threads`, so the `threads=` field
+  and the worker READY frame print the pool size, not the raw `-t`.
 - `tp_shutdown()`: called once from the `.Lshutdown` path before
   `model_free`; never on error exits (usage / model / prompt errors exit via
   `sys_exit_group` directly, before or without `tp_init`).
@@ -247,8 +251,8 @@ never x18). Callers (`transformer_forward`, `main.s`) rely on nothing else.
   `a64fx` (LSE but no dotprod), `cortex-a72/a57/a53` (neither).
 - Intentional text differences: usage banner
   `asm-llm (pure AArch64 NEON Qwen3-0.6B Q8_0, zero libc)` instead of
-  `asm-llm (pure x86-64 AVX2/FMA Qwen3-0.6B Q8_0, zero libc)`, the `-t`
-  usage line (`max 64` instead of `max 32`), the A64-only CPU-check message,
+  `asm-llm (pure x86-64 AVX2/FMA Qwen3-0.6B Q8_0, zero libc)`, the A64-only
+  CPU-check message,
   and in the default fast build `, kernel=<name>` on the decode statistics
   line. Everything else is byte-identical.
 - x86 quirks reproduced on purpose: QK-norm loops and the KV-copy head loop are
@@ -263,10 +267,14 @@ never x18). Callers (`transformer_forward`, `main.s`) rely on nothing else.
 - RoPE is shift-invariant: an off-by-one position changes outputs only through
   float rounding, and is caught only by the `--dump-logits` cases. Keep plenty
   of dump-logits cases in the matrix.
-- With x86 thread counts above the host's core count the x86 pool spins and
-  runs very slowly (2-core host: `-t 64` ~25 s for a few tokens; `docker run
-  --cpus=4` with the old fixed default of 32: 0.28 tok/s). Recording is a
-  one-time cost; keep high `-t` cases short.
+- Before upstream's adaptive spin/yield (66c4ed5) the x86 pool spun without
+  bound and ran very slowly with more threads than cores (2-core host: `-t 64`
+  ~25 s for a few tokens; `docker run --cpus=4` with the old fixed default of
+  32: 0.28 tok/s). It now drops to short spins and `sched_yield` when the
+  pool has as many threads as available CPUs, or after repeated yields.
+  Keep high `-t` cases short anyway.
+- `-n` is clamped to MAX_GEN_TOKENS (8192, the capacity of CTX_BUF_GEN), as
+  upstream's x86 main since 9c13f6b (unsigned compare, at parse time).
 
 ### End-to-end comparison (`aarch64/tests/e2e.py`)
 
@@ -291,18 +299,22 @@ never x18). Callers (`transformer_forward`, `main.s`) rely on nothing else.
      clock_gettime deltas) become `#`. `<N>`, `<T>` and all other bytes are
      compared. The number of masked lines must match on both sides and the
      manifest.
-  2. Usage text: the x86 banner line and the x86 `-t` usage line (`default:
-     usable CPUs, max 32`, or `default: 32` in recordings of older x86
-     binaries) in the golden stderr are replaced by the A64 lines before
-     comparing.
-  3. Default thread count, only for cases whose argv has no `-t` element:
-     the recording stores the x86 default of the recording host in the
-     manifest (`x86_default_threads`; absent = 32). The golden decode lines'
-     `threads=<that value>` is rewritten to `threads=<D>` with D = the usable
-     CPUs of the harness process (same rule as the engine, its own copy in
-     e2e.py) clamped to [1, 64] (the binary inherits mask and cgroup), and the
-     number of rewritten lines must equal the number of decode lines. See
-     "Default thread count".
+  2. Usage text: the x86 banner line in the golden stderr is replaced by the
+     A64 banner before comparing (the `-t` usage lines are the same).
+  3. Default thread count, only for cases that use the automatic `-t` (no
+     `-t` element, or the last `-t` value parses to 0): the recording stores
+     the x86 default of the recording host in the manifest
+     (`x86_default_threads`; recordings without it, or made by an x86 binary
+     older than upstream's automatic `-t`, are refused). The golden decode
+     lines' `threads=<that value>` is rewritten to `threads=<D>` with D =
+     max(1, U - 1), at most 32, U = the usable CPUs of the harness process
+     (same rule as the engine, its own copy in e2e.py; the binary inherits
+     mask and cgroup), and the number of rewritten lines must equal the
+     number of decode lines. See "Default thread count".
+  Cases marked `slow` in the manifest (more than 8192 decode steps, minutes
+  under qemu) run only in `test-e2e-a64`; the suites that compare kernels
+  or builds with each other (`fast_e2e.py`, `rt_sel.py e2e`,
+  `same_bytes.py`) skip them.
 
 ## Thread pool (`aarch64/threads.s`)
 
@@ -570,8 +582,8 @@ below.
 Rule: `U` = usable CPUs = min(CPUs in the affinity mask, cgroup CPU quota).
 `tp_init(n)` (after clamping n to [1, 64]) uses 500 us spin budgets when
 `n <= U` and 50 us when `n > U`, for both the worker wait and the main-thread
-join. Without `-t` the thread count is `U` clamped to [1, 64], so the default
-always gets 500 us.
+join. Without `-t` the thread count is max(1, U - 1), at most 32, so the
+default always gets 500 us.
 
 Measured (Qwen3-0.6B decode tok/s; fixed 50 us / fixed 500 us / automatic):
 
@@ -622,7 +634,8 @@ affinity mask still shows every host CPU.
   missing directory;
 - every readable limit counts and the smallest wins; an unreadable or
   malformed file, a zero quota or period, a missing directory: no limit;
-- `U` = min(affinity, limit); affinity unknown: the limit, or 32 without one.
+- `U` = min(affinity, limit); affinity unknown: 1 (as x86's
+  `sys_detect_cpus`).
 
 `A64_SPIN_US` / `A64_JOIN_SPIN_US` given on the build line fix the budgets.
 Test hooks, not in the usage text: `--cpus <n>` replaces `U`,
@@ -634,14 +647,17 @@ covers quota parsing (v2 max, whole and fractional quotas, malformed, v1, v1
 levels, v1 `cpu` and `cpu,cpuacct`, missing directories, missing or malformed
 proc file), the 500/50 choice, a fixed-budget build, and the default `-t` of
 `asm-llm`, each against the harness's own copy of the rule. The x86 engine
-(`shared/threads.asm`) and the server (`server/cpus.go`) implement the same
-rule.
+(`shared/threads.asm`: upstream's `sys_detect_cpus` count, capped in
+`tp_init` by `tp_cgroup_cpus`) and the server (`server/cpus.go`) compute the
+same `U`.
 
 ### Differences from the x86 pool
 
 - Dynamic chunk claiming by default, static x86 partition behind a switch.
 - Bounded spins with a timer budget on both sides, chosen from the usable CPU
-  count, and a main-thread join futex (x86: unbounded main spin).
+  count, and a main-thread join futex (x86, upstream 66c4ed5: a spin count
+  chosen from the pool size against the available CPUs, then `sched_yield`
+  in the join; workers spin, then futex).
 - `clone` flags are x86's `CLONE_THREAD_FLAGS | CLONE_SYSVSEM`: qemu-user's
   `do_fork()` returns EINVAL for a `CLONE_VM` clone without the full glibc set
   (VM|FS|FILES|SIGHAND|THREAD|SYSVSEM). CLONE_SYSVSEM only shares SysV
@@ -649,28 +665,34 @@ rule.
   silently runs single-threaded under qemu: `n` drops to 1.)
 - tp_shutdown joins the workers and unmaps their stacks (8).
 - 128-byte line stride.
-- Both pools have `tp_default_threads`, `tp_usable_cpus`, `tp_set_cpus`,
-  `tp_set_cgroup_root`, `tp_set_proc_cgroup` (main test hooks). A64 only:
-  `tp_get_nthreads`, `tp_get_spin_us`, `tp_affinity_cpus`, `tp_cgroup_cpus`,
-  `tp_spin_limit` (drivers).
+- Both pools have `tp_set_cpus`, `tp_set_cgroup_root`, `tp_set_proc_cgroup`
+  (main test hooks) and `tp_cgroup_cpus`. The x86 automatic count is
+  computed inside `tp_init` (upstream's code); A64 has `tp_default_threads`
+  and `tp_usable_cpus` for it (main.s needs the count before `tp_init`, for
+  the kernel choice). A64 only: `tp_get_nthreads`, `tp_get_spin_us`,
+  `tp_affinity_cpus`, `tp_spin_limit` (drivers).
 
 ### Default thread count
 
-Without `-t`, both engines use the usable CPU count `U` ("Spin budget and
-usable CPUs"): the A64 engine clamps it to [1, 64], the x86 engine to [1, 32]
-(its pool spins without a time bound, and its best measured thread count on
-a 16-vCPU EPYC was 8). `-t N` behaves as before on both (signed clamp to [1,
-64], raw value printed in `threads=`). Usage lines: `-t <threads>  Thread
-count (default: usable CPUs, max 64)` (A64) and `... max 32)` (x86). The
-server passes `-t` explicitly (`min(U, 64)` when `THREADS` is 0). Measured
-before this rule existed on x86: `docker run --cpus=4` of the amd64 eval
-image ran 32 threads at 0.28 tok/s; the arm64 image picked 4 threads by
-itself. `make test-threads-x86` (`tests/x86_threads_test.py`) checks the x86
-default under fake cgroup trees, `--cpus` and `taskset`.
+Without `-t`, or with `-t 0`, both engines use upstream's automatic rule
+(66c4ed5): min(32, max(1, A - 1)), leaving one CPU free, where upstream's A is the
+CPU count of the affinity mask. This fork replaces A by the usable CPU count
+`U` ("Spin budget and usable CPUs"), i.e. caps it by the cgroup CPU quota.
+Both engines cap the result at 32 (upstream's cap; the A64 engine capped
+at 64 before the merge), so exact mode prints the same `threads=` as x86 on
+any host. `docker run --cpus=4` gives 3 threads. `-t N` (N > 0) is clamped
+to [1, 64] with signed compares on both, and `threads=` prints the pool
+size. Usage line (both): `-t <threads>  Thread count (default: auto)`. The
+server passes the same count explicitly when `THREADS` is 0. Measured
+before the merge, with the earlier rule (all usable CPUs):
+`docker run --cpus=4` of the amd64 eval image ran 32 threads at 0.28 tok/s
+before any automatic count existed on x86; the arm64 image picked 4 threads
+by itself. `make test-threads-x86` (`tests/x86_threads_test.py`) checks the
+x86 default under fake cgroup trees, `--cpus` and `taskset`.
 
 ### Pool tests
 
-- e2e matrix: 147 single-run cases plus 99 thread-determinism cases:
+- e2e matrix: 151 single-run cases plus 99 thread-determinism cases:
   for each shape s1/s2/s3, `greedy` (`--dump-logits`), `sample`, and `chat`
   (paced stdin, 0.25 s per line, so the pool sleeps on the futex between
   turns) at `-t 1 2 3 4 5 7 8 16`, plus `short` at those and `-t 64`. Recording
@@ -1044,6 +1066,8 @@ check and counted. Observed worst case: 0.15 of the bound (A2), 0.20 (A5).
 
 ## Measured performance
 
+Measured on 2026-11-29, before merging upstream 47808f6.
+
 Qwen3-0.6B Q8_0, decode tok/s, `-n 64`, greedy, 25-token prompt, default
 fast build with the automatic kernel; llama.cpp built from master the same
 day (`-DGGML_NATIVE=ON -DGGML_OPENMP=OFF`, `llama-bench -ngl 0 -p 0 -n 64`).
@@ -1074,9 +1098,12 @@ is ahead from 8 threads up.
 ## Not tested, or open
 
 - cgroup v1 hosts: the `/proc/self/cgroup` walk is covered there by fake trees
-  only. On cgroup v2 it was confirmed on hardware: under `systemd-run --scope
-  -p CPUQuota=400%` Graviton2-5 and the EPYC pick 4 threads and run at the
-  `-t 4` speed, and the server passes `-t 4`.
+  only. On cgroup v2 it was confirmed on hardware before the merge of
+  upstream 47808f6, with the earlier default of all usable CPUs: under
+  `systemd-run --scope -p CPUQuota=400%` Graviton2-5 and the EPYC picked 4
+  threads and ran at the `-t 4` speed, and the server passed `-t 4`. The
+  merged default (3 threads under that quota) is covered by fake trees
+  only.
 - Machines with more than two NUMA nodes, and the actual page placement
   (only the `set_mempolicy` calls were observed: none at 1-2 threads, two from
   3 threads up on Graviton5; 111 tok/s at 3 threads, 144 at 4, 242 at 8, 310
@@ -1092,7 +1119,8 @@ is ahead from 8 threads up.
   buffer holds 8192 CPUs).
 - The ECS files in `deploy/aws/` were never applied.
 
-Confirmed natively after the last change: `make test-a64-native` passes all
+Confirmed natively on 2026-11-29 before merging upstream 47808f6 (the merged
+code has not been run on ARM hardware or on the EPYC): `make test-a64-native` passes all
 twelve suites on Graviton2, 3, 4 and 5 (HOME unset) and in a Linux VM on an
 Apple M5; the x86 targets pass on an EPYC 9R14, where the amd64 eval image
 with `--cpus=1` picks one thread and the server image with `--cpus=4` passes
@@ -1129,7 +1157,9 @@ Engine -> front end: `0x81` READY, `0x82` TOKEN, `0x83` DONE, `0x84` ERROR.
 **READY** (sent once after the model is loaded and the pool started;
 36 bytes): u32 protocol version, vocab size, context length (`max_seq`
 after `-c`), max prompt tokens (8192), max generated tokens (8192), EOS id 1,
-EOS id 2, `-t` value as given, threads in the pool.
+EOS id 2, threads (the pool size as printed in `threads=`; since the merge
+of upstream 47808f6 both engines store `tp_init`'s result in `opt_threads`,
+before it this was the raw `-t` value), threads in the pool.
 
 **GENERATE** payload: 32 fixed bytes, then `n_segments` segments.
 
