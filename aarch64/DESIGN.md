@@ -839,8 +839,38 @@ model file). The engine now does the equivalent itself:
   The tunable repack build still scans it linearly, which works on a sorted
   table too.
 - Single node, option not forced: no copy, no syscall, table empty: the plain
-  kernels run exactly as before. Memory cost when on: the Q8 weights once
-  more (tied embedding included).
+  kernels run exactly as before. Memory cost when on: see "Releasing the
+  copied file pages".
+
+### Releasing the copied file pages
+
+Reported measurement (Graviton, not reproduced here): with a copy (NUMA or
+the interleaved repack) peak RSS went from 629 to 1248 MB, because the file
+mapping stayed resident next to the copy. Now `q8_prepare_model` calls
+`q8_release_src(W, M, K)` right after each layer matrix's copy is made:
+`madvise(MADV_DONTNEED)` on the pages lying wholly inside the matrix's M rows
+(`[roundup(W, page), rounddown(W + M * row_stride, page))`). Pages shared
+with data still read from the mapping (the per-layer norm weights between
+the matrices) are kept, and so is the whole tied embedding: it is copied for
+the LM head, but token lookups (`dequant_row_q8_0`) keep reading the file.
+The mapping is private and never written, so a stray later read would only
+fault the same bytes back in. The page size is not looked up: 4 KiB
+alignment first, then 16 and 64 KiB while madvise returns EINVAL. Releasing
+per matrix (not after all copies) keeps the peak at about one copy plus one
+matrix. Expected for Qwen3-0.6B: every layer matrix released, the embedding
+(151936 x 1088 bytes, about 165 MB) resident twice; not measured on
+hardware yet. `--keep-mapped-weights` (test hook, every build) skips the
+release.
+
+`make test-rss-a64` (`tests/rss_test.py`, model from `gen_synth_model.py
+--shapes rss`: 12 layers of 1.9 MB next to a 41 MB embedding) starts the
+engine as a worker, waits for READY and reads VmRSS / VmHWM from
+`/proc/<pid>/status`, with and without `--keep-mapped-weights`: for the NUMA
+copy (r2pf512, r1legacy), il16sdot (with and without NUMA) and il8mmla, idle
+and peak RSS drop by the computed page interior (22.4 MB; measured under
+qemu 22.0-22.3 MB), nothing changes without a copy, and the output of a
+single-shot run is the same. The e2e suites with copies (`test-numa-a64`,
+`test-rt-a64`, `test-repack-e2e-a64`) run with the release.
 
 Tests: `make test-numa-a64` (`rt_sel.py numa`: copy made or not, seen as
 peak RSS growth of about the weight size, for the auto rule through

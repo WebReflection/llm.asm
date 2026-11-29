@@ -919,6 +919,21 @@ test-numa-a64: $(A64_RDIR)/asm-llm $(A64_VDIR)/asm-llm-v19 $(A64_EXACT_TARGET) $
 		--kernels "$(RT_KERNELS)" --run "$(A64_RUN)" --golden $(GOLDEN_E2E) --filter "$(E2E)" \
 		--timeout $(E2E_TIMEOUT) $(if $(E2E_JOBS),-j $(E2E_JOBS))
 
+# Copied weights release their file pages (q8il.inc q8_release_src):
+# tests/rss_test.py on a model with large layers (gen_synth_model.py --shapes
+# rss, python3 + numpy; made on x86 and shipped in the golden-pack tarball).
+GOLDEN_RSS ?= $(BUILD)/golden-rss
+RSS_DEP    := $(if $(and $(filter-out x86_64,$(HOST_ARCH)),$(wildcard $(GOLDEN_RSS)/models.json)),,$(GOLDEN_RSS)/models.json)
+.PHONY: test-rss-a64 rss-model
+$(GOLDEN_RSS)/models.json: $(SYNTH_PY)
+	$(PYTHON) $(SYNTH_PY) --out $(GOLDEN_RSS) --shapes rss --fp16-only
+
+rss-model: $(GOLDEN_RSS)/models.json
+
+test-rss-a64: $(A64_RDIR)/asm-llm $(RSS_DEP)
+	$(PYTHON) $(A64_DIR)/tests/rss_test.py --bin $(A64_RDIR)/asm-llm \
+		--model $(GOLDEN_RSS)/synth-rss-v2.asmbin --run "$(A64_RUN)"
+
 # The plain kernels must read the NUMA copy: a planted bug in q8_copy_plain
 # (the second 32 bytes of every 64 copied from the first) must change the
 # output with --numa-interleave=1 and only then.

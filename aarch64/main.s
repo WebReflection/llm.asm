@@ -18,6 +18,8 @@
 //     --numa-interleave=0|1 turns the interleaved weight copy off / on
 //     (default: on when more than one NUMA node is online; --numa-online
 //     <list> replaces the sysfs node list, a test hook).
+//     --keep-mapped-weights (test hook, every build): keep the file pages of
+//     weight matrices that were copied (q8_prepare_model releases them).
 //     None of these options is in the usage text (the usage cases compare it).
 // ============================================================================
 
@@ -302,9 +304,14 @@ _start:
         STQ     x0, opt_cpus
         b       .Larg_next
 .Lchk_cg_root:
-        FLAG    flg_cg_root, .Lchk_help
+        FLAG    flg_cg_root, .Lchk_keep
         NEXTARG
         STQ     x0, opt_cg_root
+        b       .Larg_next
+.Lchk_keep:
+        FLAG    flg_keep, .Lchk_help
+        mov     x0, #1
+        bl      q8_set_keep_source
         b       .Larg_next
 .Lchk_help:
         mov     x0, x22
@@ -1598,6 +1605,7 @@ flg_numa1:      .asciz "--numa-interleave=1"
 flg_numa_online: .asciz "--numa-online"
 flg_cpus:       .asciz "--cpus"
 flg_cg_root:    .asciz "--cgroup-root"
+flg_keep:       .asciz "--keep-mapped-weights"
 flg_h:          .asciz "-h"
 flg_help:       .asciz "--help"
 

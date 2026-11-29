@@ -26,9 +26,12 @@
         .equ    Q8_TAB_MAX, 1024
         .equ    Q8_MADV_HUGEPAGE, 14            // include/uapi/asm-generic/mman-common.h
         .equ    Q8_SYS_MADVISE, 233             // include/uapi/asm-generic/unistd.h
+        .equ    Q8_MADV_DONTNEED, 4
+        .equ    Q8_EINVAL, 22
 
         .global q8_prepare_model
         .global q8_register
+        .global q8_set_keep_source
 
 // U (v26) = per-row int totals of one block: x in v0/v1, the block's 128
 // weight bytes in v2-v7, v24, v25 (16-byte pieces 0..7).
@@ -478,16 +481,86 @@ q8_copy_plain:
         .endif
 
 // ----------------------------------------------------------------------------
+// q8_release_src(x0 W, x1 M, x2 K): after W was copied, drop the file-mapping
+// pages that lie wholly inside W's M rows (madvise MADV_DONTNEED on the
+// page-aligned interior), so the original and the copy are not both
+// resident. Pages shared with anything else (norm weights next to the
+// matrix, a neighbouring matrix) are kept. The mapping is private and never
+// written: a later read would fault the same file bytes back in. The page
+// size is not known here: 4 KiB alignment first, then 16 and 64 KiB while
+// madvise says EINVAL. Nothing happens after q8_set_keep_source(1).
+// Leaf; clobbers x0-x5, x8-x11.
+// ----------------------------------------------------------------------------
+        .type q8_release_src, %function
+q8_release_src:
+        adrp    x9, q8_keep_src
+        ldr     x9, [x9, :lo12:q8_keep_src]
+        cbnz    x9, 9f
+        adrp    x9, g_fp16_scales
+        ldr     w9, [x9, :lo12:g_fp16_scales]
+        cmp     w9, #0
+        lsr     x10, x2, #3
+        lsr     x11, x2, #4
+        csel    x10, x11, x10, ne
+        add     x10, x10, x2                    // row stride
+        mul     x10, x10, x1
+        add     x4, x0, x10                     // end of the matrix
+        mov     x5, x0                          // start
+        mov     x3, #4096                       // page size guess
+1:
+        sub     x9, x3, #1
+        add     x0, x5, x9
+        bic     x0, x0, x9                      // first whole page
+        bic     x1, x4, x9                      // end of the last whole page
+        subs    x1, x1, x0
+        b.ls    9f
+        mov     x2, #Q8_MADV_DONTNEED
+        mov     x8, #Q8_SYS_MADVISE
+        svc     #0
+        cmn     x0, #Q8_EINVAL
+        b.ne    9f
+        cmp     x3, #65536
+        b.hs    9f
+        lsl     x3, x3, #2
+        b       1b
+9:
+        ret
+        .size q8_release_src, . - q8_release_src
+
+// void q8_set_keep_source(x0 keep): keep != 0 -> q8_prepare_model leaves the
+// copied matrices' file pages alone (test hook --keep-mapped-weights). Leaf.
+        .type q8_set_keep_source, %function
+q8_set_keep_source:
+        adrp    x9, q8_keep_src
+        str     x0, [x9, :lo12:q8_keep_src]
+        ret
+        .size q8_set_keep_source, . - q8_set_keep_source
+
+// ----------------------------------------------------------------------------
 // void q8_prepare_model(x0 ctx): q8_register every matrix the transformer
 // passes to tp_matmul_q8_0 (same pointer walk as transformer_forward): per
 // layer the fused Q/K/V, o_proj, fused gate/up, down_proj; then the tied
 // embedding (LM head; dequant_row_q8_0 keeps reading the file mapping).
+// Every layer matrix that got a copy has its file pages released right away
+// (q8_release_src), so peak RSS is about one copy of the weights; the
+// embedding's are kept (token lookups read them).
 // ----------------------------------------------------------------------------
 .macro  QREG wreg, mreg, kreg
         mov     x0, \wreg
         mov     x1, \mreg
         mov     x2, \kreg
         bl      q8_register
+.endm
+
+// QREG, then release W's file pages if the copy was made
+.macro  QREGR wreg, mreg, kreg
+        QREG    \wreg, \mreg, \kreg
+        cbz     x0, .Lqr\@
+        mov     x0, \wreg
+        mov     x1, \mreg
+        mov     x2, \kreg
+        bl      q8_release_src
+.Lqr\@:
 .endm
 
 .macro  QALIGN64 r
@@ -539,7 +612,7 @@ q8_prepare_model:
         ldr     x24, [x19, #CTX_Q_DIM]
         ldr     x25, [x19, #CTX_KV_DIM]
         add     x26, x24, x25, lsl #1           // M = q_dim + 2*kv_dim
-        QREG    x23, x26, x21
+        QREGR   x23, x26, x21
         madd    x23, x24, x22, x23
         QALIGN64 x23                            // k_proj
         mul     x26, x25, x22
@@ -547,20 +620,20 @@ q8_prepare_model:
         QALIGN64 x23                            // v_proj
         add     x23, x23, x26
         QALIGN64 x23                            // o_proj [dim, q_dim]
-        QREG    x23, x21, x24
+        QREGR   x23, x21, x24
         lsr     x9, x24, x27
         add     x9, x24, x9                     // q_dim_stride
         madd    x23, x9, x21, x23
         QALIGN64 x23                            // gate_proj (fused with up)
         ldr     x24, [x19, #CTX_HIDDEN_DIM]
         lsl     x26, x24, #1
-        QREG    x23, x26, x21
+        QREGR   x23, x26, x21
         mul     x26, x24, x22
         add     x23, x23, x26
         QALIGN64 x23                            // up_proj
         add     x23, x23, x26
         QALIGN64 x23                            // down_proj [dim, hidden]
-        QREG    x23, x21, x24
+        QREGR   x23, x21, x24
         add     x20, x20, #1
         b       1b
 2:
@@ -658,6 +731,8 @@ q8i_scratch:
         .bss
         .balign 16
 q8_tab_n:
+        .skip   8
+q8_keep_src:
         .skip   8
 q8_tab:
         .skip   (Q8_TAB_MAX * 16)

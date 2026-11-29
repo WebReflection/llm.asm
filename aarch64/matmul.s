@@ -1413,9 +1413,13 @@ q8k_r2pf512:
 // in shared objects (model_init, q8_bench, main) always call these.
         .global q8_prepare_model
         .global q8_register
+        .global q8_set_keep_source
         .type q8_prepare_model, %function
 q8_prepare_model:
+        .type q8_set_keep_source, %function
+q8_set_keep_source:
         ret
+        .size q8_set_keep_source, . - q8_set_keep_source
         .size q8_prepare_model, . - q8_prepare_model
         .type q8_register, %function
 q8_register:

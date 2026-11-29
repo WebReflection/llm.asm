@@ -69,6 +69,12 @@ SHAPES = {
     "s2": dict(dim=96, hidden=160, layers=3, heads=3, kv_heads=1, head_dim=64, max_seq=384, eos_boost=3.0),
     "s3": dict(dim=32, hidden=64, layers=1, heads=2, kv_heads=2, head_dim=32, max_seq=4096, eos_boost=1.0),
 }
+# Not written by default (--shapes rss): layers large next to the embedding,
+# for the weight-page release test (tests/rss_test.py).
+EXTRA_SHAPES = {
+    "rss": dict(dim=256, hidden=2048, layers=12, heads=4, kv_heads=2, head_dim=64, max_seq=256, eos_boost=1.0),
+}
+ALL_SHAPES = {**SHAPES, **EXTRA_SHAPES}
 
 CORPUS = """
 The quick brown fox jumps over the lazy dog. A user asks a question and the
@@ -297,7 +303,7 @@ def q8_matrix(rng, M, K, scale, fp16, boost_rows=None, boost=1.0):
 
 
 def write_model(path, shape, fp16, tok_blob, seed):
-    sh = SHAPES[shape]
+    sh = ALL_SHAPES[shape]
     dim, hid, L = sh["dim"], sh["hidden"], sh["layers"]
     H, KV, hd = sh["heads"], sh["kv_heads"], sh["head_dim"]
     qd, kvd = H * hd, KV * hd
@@ -361,14 +367,15 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[1])
     ap.add_argument("--out", required=True, help="output directory")
     ap.add_argument("--seed", type=int, default=20261128)
-    ap.add_argument("--shapes", default=",".join(SHAPES))
+    ap.add_argument("--shapes", default=",".join(SHAPES), help="comma list; also: " + ",".join(EXTRA_SHAPES))
+    ap.add_argument("--fp16-only", action="store_true", help="write only the v2 (fp16 scales) files")
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
     rng = np.random.default_rng(args.seed)
     tok_blob, tinfo = build_tokenizer(rng)
     models = []
     for shape in args.shapes.split(","):
-        for fp16 in (False, True):
+        for fp16 in ((True,) if args.fp16_only else (False, True)):
             p = os.path.join(args.out, f"synth-{shape}-v{2 if fp16 else 1}.asmbin")
             models.append(write_model(p, shape, fp16, tok_blob, args.seed))
             print(f"wrote {p} ({models[-1]['bytes']:,} B)", file=sys.stderr)
