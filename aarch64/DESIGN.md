@@ -256,3 +256,271 @@ never x18). Callers (`transformer_forward`, `main.s`) rely on nothing else.
      manifest.
   2. Banner: the x86 banner line in the golden stderr is replaced by the A64
      banner line before comparing.
+  3. Default thread count (phase 4), only for cases whose argv has no `-t`
+     element: the golden decode line's `threads=32` is rewritten to
+     `threads=<D>` with D = clamp(len(os.sched_getaffinity(0)), 1, 64) of the
+     harness process (the binary inherits that mask), and the number of
+     rewritten lines must equal the number of decode lines. The `-t` usage
+     line is rewritten like the banner (rule 2). See "Phase 4".
+
+## Phase 4: real thread pool (`aarch64/threads.s`)
+
+Files: `threads.s` (pool), `main.s` (default `-t`), `tests/tp_stress.s`
+(pool stress driver), `tests/e2e.py` (thread-determinism groups, paced chat
+stdin, default-`-t` rule, `soak`), Makefile targets `inference-a64-tiny`,
+`test-e2e-a64-tiny`, `test-tp-stress-a64`, `test-tp-stress-a64-all`,
+`soak-a64`.
+
+### Pool structure
+
+Like `shared/threads.asm`: `n-1` workers from raw `clone`, private 64 KiB
+mmap'd stacks, a generation word that is also the workers' futex word,
+spin-then-futex waiting. Differences, all for performance under real core
+counts (native measurements by the coordinator showed the x86 design
+collapsing from ~250 to 4.4 tok/s at `-t 18` on 18 vCPUs):
+
+1. **Dynamic chunk claiming (default).** Every participant, main thread
+   included, claims the next chunk of rows (matmul) or heads (attention) from
+   a shared counter until the job is exhausted; a slow or descheduled thread
+   holds at most one chunk. Rows and heads are independent (Phase 3), so who
+   computes which row cannot change the output bytes. Matmul chunk =
+   `max(A64_MM_CHUNK_MIN, ceil(M / (N * A64_CHUNKS_PER_THREAD)))` (defaults
+   16 and 4: LM head 151936 rows at 18 threads -> 2111-row chunks, 72 claims;
+   a 1024-row projection -> 16-row chunks); attention chunk =
+   `A64_ATTN_CHUNK` heads (default 1). `A64_STATIC_PARTITION=1` assembles the
+   x86 static ceiling partition with per-worker done slots instead (kept,
+   tested byte-identical; tid t of N: `r0 = (t*M + N-1)/N`,
+   `r1 = ((t+1)*M + N-1)/N`, last tid `r1 = M`, main is tid 0).
+2. **Bounded spins on both sides.** x86 lets the main thread spin forever in
+   its join and workers spin a fixed `pause` count. Here every spin ends at
+   `A64_SPIN_LIMIT` polls or a time budget measured with the generic timer
+   (`cntvct_el0`, frequency from `cntfrq_el0`), whichever comes first, so the
+   bound does not depend on how long `isb` takes on a given core: workers
+   `A64_SPIN_US` (default 50 us), main join `A64_JOIN_SPIN_US` (default 50 us).
+3. **Main-thread join sleep path**: after its spin budget the main thread
+   blocks on a second futex word (`tp_join.JOIN_WORD`) that the thread
+   completing the job wakes.
+
+Shared words (all `.bss`, each group on its own 128-byte line: Apple cores
+have 128-byte L2 lines, Neoverse 64):
+
+| Word | Writer(s) | Reader(s) |
+|------|-----------|-----------|
+| `tp_ctl.gen` u32 (futex word) | main `ldaddal`; tp_init plain (no workers alive) | workers `ldar`; kernel futex |
+| `tp_ctl.stop` u64: 0 or `(1<<32)\|G_s` | main plain (tp_shutdown, tp_init) | workers plain after `ldar gen` |
+| `tp_ctl.{n,W,x,out,M,K,chunk}` | main plain | workers plain after `ldar gen` |
+| `tp_ctl.{spin,join}_ticks` | tp_init plain (before clone) | workers / main |
+| `tp_waiters` u32 | workers `ldaddal` +1/-1 | main `ldr` after `dmb ish` |
+| `tp_claim.CLAIM_WORD` u64 `(gen<<32)\|next` | main plain (publish); all participants `casal` | all participants `ldar` |
+| `tp_claim.CLAIM_DONE` u64 | main plain (publish, = 0); all participants `ldaddal` +rows | main `ldar` (join) |
+| `tp_join.JOIN_WAIT` u32 | main `swpal` 1 / `stlr` 0 | completing thread `ldr` after `dmb ish` |
+| `tp_join.JOIN_WORD` u32 (futex word, never reset) | completing thread `ldaddal` +1 | main `ldar`; kernel futex |
+| `tp_done_arr[t]` u32, 128 B stride | worker t `stlr` (static mode per job; both modes: exit ack); tp_init plain | main `ldar` |
+| `tp_stacks[t]` | main | main |
+
+Register/stack details: the worker's tid is in callee-saved `x21` at the
+`svc` and the child inherits the register file (only `x0` = 0 and `sp` =
+stack top differ), so nothing is popped from the new stack; the stack top is
+page aligned, so `sp` is 16-byte aligned at the first instruction. The worker
+zeroes `x29`/`x30` and keeps its state in x19-x27 across AAPCS64 calls.
+
+### Phase 4: ordering argument
+
+Rules used (ARMv8, other-multi-copy-atomic): an acquire (`ldar`, or the
+read half of `ldaddal`/`casal`/`swpal`) that reads the value written by a
+release (`stlr`, or the write half of those RMWs) synchronises-with it:
+everything program-ordered before the release (loads AND stores) happens
+before everything program-ordered after the acquire. `dmb ish` orders all
+earlier accesses before all later ones. Reads of one location are coherent.
+RMWs on one location are totally ordered and never lose updates.
+`A -> B` means A happens-before B. Main publishes job G as: inputs (callers:
+`quantize_x_q8_0` -> `q8_xq`/`q8_xs`, KV rows for `pos`, `buf_q`; long before:
+`g_fp16_scales`, `g_ctx`), plain stores of `W x out M K chunk`,
+`CLAIM_WORD = G<<32`, `CLAIM_DONE = 0`, then `ldaddal gen` (G-1 -> G).
+
+**1. Publish -> participant start.** A worker's `ldar gen` that returns G
+synchronises with main's `ldaddal`; its later plain loads of `stop`, the
+fields, `chunk`, and its `ldar CLAIM_WORD` therefore see job G's values (or,
+for `CLAIM_WORD`, a later value in coherence order: a claim by someone else
+for G, or a newer job's tag). The range functions' input loads are after
+that too. Main itself is the writer (program order).
+
+**2. Claim exclusivity.** A chunk is claimed only by a successful `casal`
+on `CLAIM_WORD` from `(G<<32)|next` to `(G<<32)|(next+chunk)` with
+`next < M`. The CAS is atomic, so each `next` value is claimed by exactly
+one thread; consecutive successful claims tile `[0, M)` with chunks (the last
+clipped to M); when `next >= M` nobody claims. The tag check (`gen` field
+== the participant's latched G) means a participant that latched G can claim
+only rows of G: once main has republished `CLAIM_WORD = (G+1)<<32` the CAS
+fails (compares the full 64-bit word) and the stale participant leaves.
+`next` stays below 2^32 because `M < 2^31` (callers: at most 151936).
+
+**3. Fields read by a claimant are job G's.** A participant reads `M`/
+`chunk` before claiming and `W x out K` after a successful claim of G. Main
+writes job G+1's fields only after its join observed `CLAIM_DONE == M_G`
+(acquire), which requires this participant's `ldaddal` for its chunk (a
+release, program-ordered after all of its field loads). So no field store
+of G+1 can be visible to those loads. A participant whose claim fails may
+have read newer fields; it discards them.
+
+**4. Completion -> main join (airtight).** Each claimant, after the range
+function wrote its rows, executes `ldaddal CLAIM_DONE += rows` (release).
+Main returns only after `ldar CLAIM_DONE == M` (acquire). By (2) the chunks
+are disjoint and cover `[0, M)`, and only completed chunks are added, so
+`CLAIM_DONE == M` implies every chunk was claimed AND completed; the
+`ldar` reading M reads the LAST of those RMWs (they are the only writers
+after main's reset and the counter only grows). Each increment is an
+`ldaddal`: its read half is an acquire of the previous increment and its
+write half a release, so the RMW chain transmits happens-before from every
+claimant's release to main's acquire: all output writes happen before main
+returns.
+Write-after-read: a claimant's input and field loads are before its release
+increment, main's next input/field writes after its acquire. Main's own
+chunks are counted the same way. A worker that never woke for job G (or woke
+late) claims nothing, writes nothing, and is not waited for: this is what
+removes the "wait for the slowest thread" coupling. In static mode (per-tid
+ranges, `stlr done[t]=G` / `ldar` per slot, as in the pre-claiming design)
+main waits for every worker; edges are the same pairs.
+
+**5. Never a job twice / never a stale job.** A worker latches `my_gen = G`
+from the `ldar gen` that started it and acts only when `gen != my_gen`; `gen`
+never goes back (coherence), so it enters job G at most once. Within a job it
+can claim each chunk at most once (2). Entering G late is harmless (2, 3).
+In static mode the original argument holds: main publishes G+1 only after
+`done[t] == G` for every t, so `gen` advances one step per job and each
+worker runs every generation exactly once with its fields (edge 1).
+
+**6. Worker sleep, lost-wakeup freedom (Dekker 1).** Worker: `ldaddal
+waiters +1 ; dmb ish ; ldar gen`; if still `my_gen`, `futex_wait(&gen,
+my_gen)`; afterwards `ldaddal waiters -1` and back to polling. Main:
+`ldaddal gen ; dmb ish ; ldr waiters`; if non-zero, `FUTEX_WAKE(&gen, all)`.
+Store-buffering shape with a full barrier between each side's write and read:
+"worker reads old gen AND main reads waiters without this worker" is
+forbidden. So either the worker sees G (no sleep) or main wakes. If the
+worker has not entered the kernel yet, the futex value check closes the gap:
+`futex_wait` compares `gen` with `my_gen` atomically with queuing, and main's
+`gen` write precedes its wake, so the wait returns `-EAGAIN` or is queued
+before the wake. The worker never trusts a futex return: it always re-polls
+with `ldar`. Necessity: the worker side would already be ordered without
+the `dmb` (store-release half of `ldaddal` then `ldar` is RCsc-ordered), but
+main reads `waiters` with a plain `ldr`, which the model does not order after
+the store half of the RMW without a barrier.
+
+**7. Main join sleep, lost-wakeup freedom (Dekker 2).** Main, after its
+spin budget: `v = ldar JOIN_WORD ; swpal JOIN_WAIT = 1 ; dmb ish ; ldar
+CLAIM_DONE`; if `!= M`, `futex_wait(&JOIN_WORD, v)`; then `stlr JOIN_WAIT = 0`
+and back to the spin. The completing claimant (the one whose `ldaddal` makes
+`CLAIM_DONE == M`; in static mode every worker after its `stlr done`):
+`dmb ish ; ldr JOIN_WAIT`; if set, `ldaddal JOIN_WORD +1 ;
+FUTEX_WAKE(&JOIN_WORD, 1)`. (a) SB shape again (`CLAIM_DONE`/`done[t]` vs
+`JOIN_WAIT`, full barrier on both sides): either main's re-check sees the
+completion (no sleep) or the completer sees `JOIN_WAIT = 1` and wakes. (b) The
+wake cannot be lost to the futex value check: main read `v` before writing
+the flag (acquire orders it), the completer read that flag write before its
+increment (control dependency to a store, plus `dmb`), so the increment is
+coherence-after the value `v`; `futex_wait(v)` therefore returns `-EAGAIN`
+if it sees the increment, or is queued before the completer's wake. (c)
+Stale flags are harmless: a completer that sees an old `JOIN_WAIT = 1` only
+bumps the counter and issues a spurious wake; main re-checks after every
+return. `JOIN_WORD` is never reset, so a late bump from a previous job (or an
+exiting worker) can only turn a later sleep into `-EAGAIN`.
+
+**8. Shutdown.** tp_shutdown: G_s = gen + 1, plain `stop = (1<<32) | G_s`,
+`ldaddal gen` (-> G_s), `dmb ish`, unconditional `FUTEX_WAKE(&gen, all)`.
+Every worker reaches an `ldar gen` that returns a new value (it was asleep and
+is woken, or between its `waiters++` and the syscall and gets `-EAGAIN`, or
+polling); at the latest the one returning G_s is followed by a read of the
+stop word that sees it (edge 1). The worker acknowledges with `stlr done[t] =
+low32(stop)` = G_s, NOT with the generation it just read: with dynamic
+claiming a worker can be late for the last job G, read `gen = G`, and then
+already see the stop store (which precedes the bump). An earlier version
+acked with the generation read and hung in tp_shutdown (main waits for G_s);
+`tp_stress` found it within seconds (tiny-spin, `-t 33 -r 50`, watchdog
+reporting stage = shutdown), and it is kept as planted bug b12. In static
+mode (and on x86) it cannot happen because main joins every worker on every
+job, so no worker can still latch G at shutdown. Then the worker runs the join-wake check (static `.bss` only, no
+stack), and calls `SYS_exit`. Main waits for `done[t] == G_s` for every t with
+the same bounded-spin + Dekker-2 sleep path as a static-mode join, then
+`munmap`s the stacks and sets `n = 1`. When tp_shutdown returns no worker
+will touch its stack or anything tp_init resets; at most a late
+`ldaddal JOIN_WORD` / `FUTEX_WAKE` on the never-freed, never-reset
+`tp_join` line can still happen (harmless by 7c). x86, by contrast, returns
+right after the wake while workers still run on their stacks: fine for the
+CLI (`model_free` + `exit_group`; workers touch no model memory after their
+last done store), but no re-init and leaked stacks. With the A64 join,
+`tp_init` after `tp_shutdown` is supported (stress driver `-r`), and `tp_*`
+after `tp_shutdown` runs single-threaded. Not supported (nor on x86): two
+`tp_init` without `tp_shutdown`, or concurrent `tp_*` calls.
+
+**9. tp_init.** Resets (`gen`, `stop`, `waiters`, `JOIN_WAIT`, done slots,
+`n`, tick budgets) are plain stores before the `clone` that creates each
+worker; thread creation orders them before the child's first instruction
+(the guarantee pthread_create relies on). After a partial spawn failure `n`
+is lowered with a plain store, read by running workers only after a later
+publish (edge 1). x86 leaks the stack of a failed clone; A64 unmaps it.
+
+### Kernel precondition found by the stress driver
+
+`gqa_attn_range` is thread-safe per head only when `head_dim` is a multiple
+of 32: `saxpy_f32_avx2` (as on x86) updates `att_out` in 32-float chunks, so a
+head_dim of 8/16/24 makes head h's accumulation overrun into head h+1's
+slice. Sequentially this is harmless (head h+1 is zeroed afterwards); with the
+pool it is a data race when h+1 belongs to another thread (seen immediately
+by `tp_stress` with head_dim 16). x86 has the same race. Real Qwen3
+(head_dim 128) and every synthetic model (32, 64) satisfy it; `tp_stress`
+uses head_dim in {32, 64, 96, 128}.
+
+### Tuning knobs (assemble time; Makefile passes `--defsym`)
+
+`A64_SPIN_LIMIT` (1000000), `A64_SPIN_US` (50), `A64_JOIN_SPIN_US` (50),
+`A64_STATIC_PARTITION` (0), `A64_MM_CHUNK_MIN` (16), `A64_CHUNKS_PER_THREAD`
+(4), `A64_ATTN_CHUNK` (1). `make ... NAME=value` for the main build (a stamp
+file rebuilds `threads.o` when the set changes); the `build/a64/tiny/`
+binaries use `A64_SPIN_LIMIT=$(A64_TINY_SPIN)` (2), which sends nearly every
+wait through both futex paths. `tp_spin_limit` (.rodata) exposes the poll cap.
+Defaults were chosen under qemu on a 2-core x86 host (where time runs ~10-30x
+slow), so they are a starting point: spin budgets of 20/50/100/300 us were
+compared (decode tok/s at -t 2/4/8/16: 20 us flattest when oversubscribed,
+300 us collapses to 0.5x; 50 us within noise of the best at -t 2 and close to
+flat beyond the core count); chunk minimum 8/16/32 and chunks-per-thread
+2/4/8 were within noise. They must be re-tuned natively.
+
+### Deviations from the pre-phase-4 plan / from x86
+
+- Dynamic chunk claiming by default, static x86 partition behind a switch.
+- Bounded spins with a timer budget on both sides and a main-thread join
+  futex (x86: unbounded main spin).
+- `clone` flags are x86's `CLONE_THREAD_FLAGS | CLONE_SYSVSEM`: qemu-user's
+  `do_fork()` returns EINVAL for a `CLONE_VM` clone without the full glibc set
+  (VM|FS|FILES|SIGHAND|THREAD|SYSVSEM). CLONE_SYSVSEM only shares SysV
+  semaphore undo state, which nothing uses. (With x86's exact flags the pool
+  silently ran single-threaded under qemu: `n` dropped to 1.)
+- tp_shutdown joins the workers and unmaps their stacks (8).
+- 128-byte line stride.
+- New A64-only symbols: `tp_default_threads` (main.s), `tp_get_nthreads`,
+  `tp_spin_limit` (drivers).
+
+### Intentional behaviour difference: default `-t`
+
+Without `-t`, x86 uses 32 threads; A64 uses the number of CPUs in the
+process affinity mask (raw `sched_getaffinity(0, 1024, buf)` + popcount),
+clamped to [1, 64] (32 if the syscall fails). `-t N` behaves exactly as on
+x86 (signed clamp to [1, 64], raw value printed in `threads=`). The usage
+line reads `-t <threads>  Thread count (default: CPUs in affinity mask,
+max 64)`. e2e rule 3 is the only comparison change for it, and applies only
+to cases without `-t`.
+
+### Tests (phase 4)
+
+- e2e matrix: 147 phase-3 cases plus 99 thread-determinism cases:
+  for each shape s1/s2/s3, `greedy` (`--dump-logits`), `sample`, and `chat`
+  (paced stdin, 0.25 s per line, so the pool sleeps on the futex between
+  turns) at `-t 1 2 3 4 5 7 8 16`, plus `short` at those and `-t 64`. Recording
+  asserts the x86 outputs of each group are identical.
+- `tp_stress`: header of `tests/tp_stress.s`; Makefile `test-tp-stress-a64`
+  (one configuration from `TP_*` variables) and `test-tp-stress-a64-all`
+  (preset). Hangs are caught by a watchdog THREAD (nanosleep, no signals: a
+  signal would interrupt a stuck `futex_wait` and the re-check loop would
+  silently recover, which is how the first, SIGALRM-based watchdog hid a
+  planted missing-wake bug).
+- `soak-a64`: e2e.py `soak`, see the e2e.py docstring.

@@ -354,5 +354,126 @@ test-e2e-a64: $(A64_TARGET) $(GOLDEN_E2E_DEP)
 test-e2e-a64-list:
 	$(PYTHON) $(E2E_PY) list --golden $(GOLDEN_E2E)
 
+# --- AArch64 phase 4: real thread pool (aarch64/threads.s) ---
+# Thread-pool knobs of the main build (assemble-time, defaults in threads.s):
+#   A64_SPIN_LIMIT=N         poll-count cap, workers and join (default 1000000)
+#   A64_SPIN_US=N            worker spin budget, microseconds (default 50)
+#   A64_JOIN_SPIN_US=N       main-thread join spin budget, microseconds (default 50)
+#   A64_STATIC_PARTITION=1   x86 static per-tid partition instead of dynamic claiming
+#   A64_MM_CHUNK_MIN=N       min rows per matmul chunk (default 16)
+#   A64_CHUNKS_PER_THREAD=N  target matmul chunks per thread (default 4)
+#   A64_ATTN_CHUNK=N         heads per attention chunk (default 1)
+# A64_TINY_SPIN is the poll cap of the *-tiny builds, which push nearly every
+# job through both futex sleep/wake paths. Stamp files make a changed value
+# rebuild threads.o.
+A64_TP_KNOBS     := A64_SPIN_LIMIT A64_SPIN_US A64_JOIN_SPIN_US A64_STATIC_PARTITION \
+                    A64_MM_CHUNK_MIN A64_CHUNKS_PER_THREAD A64_ATTN_CHUNK
+A64_TINY_SPIN    ?= 2
+A64_TINY         := $(A64_BUILD)/tiny
+A64_SPIN_DEFSYM  := $(foreach k,$(A64_TP_KNOBS),$(if $(strip $($(k))),--defsym $(k)=$(strip $($(k)))))
+
+.PHONY: FORCE inference-a64-tiny test-e2e-a64-tiny test-tp-stress-a64 test-tp-stress-a64-all soak-a64
+
+FORCE:
+
+$(A64_BUILD)/spin.stamp: FORCE | $(A64_BUILD)
+	@echo '$(strip $(A64_SPIN_DEFSYM))' | cmp -s - $@ || echo '$(strip $(A64_SPIN_DEFSYM))' > $@
+
+$(A64_BUILD)/threads.o: $(A64_DIR)/threads.s $(A64_DIR)/constants.inc $(A64_BUILD)/spin.stamp | $(A64_BUILD)
+	$(A64_AS) $(A64_ASFLAGS) $(strip $(A64_SPIN_DEFSYM)) $< -o $@
+
+$(A64_TINY):
+	mkdir -p $(A64_TINY)
+
+$(A64_TINY)/spin.stamp: FORCE | $(A64_TINY)
+	@echo '$(A64_TINY_SPIN)' | cmp -s - $@ || echo '$(A64_TINY_SPIN)' > $@
+
+$(A64_TINY)/threads.o: $(A64_DIR)/threads.s $(A64_DIR)/constants.inc $(A64_TINY)/spin.stamp | $(A64_TINY)
+	$(A64_AS) $(A64_ASFLAGS) --defsym A64_SPIN_LIMIT=$(A64_TINY_SPIN) $< -o $@
+
+A64_P1_TINY_OBJS := $(filter-out $(A64_BUILD)/threads.o,$(A64_P1_OBJS)) $(A64_TINY)/threads.o
+
+$(A64_TINY)/asm-llm: $(A64_P1_TINY_OBJS)
+	$(A64_LD) $(A64_P1_LDFLAGS) $(A64_P1_TINY_OBJS) -o $@
+
+inference-a64-tiny: $(A64_TINY)/asm-llm
+
+# Whole e2e matrix with the tiny-spin binary (futex path on almost every job).
+test-e2e-a64-tiny: $(A64_TINY)/asm-llm $(GOLDEN_E2E_DEP)
+	$(PYTHON) $(E2E_PY) compare --bin $(A64_TINY)/asm-llm --run "$(A64_RUN)" --golden $(GOLDEN_E2E) \
+		--filter "$(E2E)" --timeout $(E2E_TIMEOUT) $(if $(E2E_JOBS),-j $(E2E_JOBS))
+
+# Pool stress driver (aarch64/tests/tp_stress.s). Parameters:
+#   TP_THREADS  pool size (default 8)        TP_SECONDS  duration (default 10)
+#   TP_ITERS    max jobs, 0 = no limit        TP_MIX      mixed | matmul | attn
+#   TP_SIZE     mixed | small | large         TP_PAUSE_US / TP_PAUSE_EVERY  sleep
+#               TP_PAUSE_US us after every TP_PAUSE_EVERY jobs (0 = never)
+#   TP_REINIT   tp_shutdown + tp_init every N jobs (0 = never)
+#   TP_SEED     RNG seed                      TP_SPIN     normal | tiny (binary)
+#   TP_ARGS     extra raw arguments
+TP_THREADS     ?= 8
+TP_SECONDS     ?= 10
+TP_ITERS       ?= 0
+TP_MIX         ?= mixed
+TP_SIZE        ?= mixed
+TP_PAUSE_US    ?= 0
+TP_PAUSE_EVERY ?= 0
+TP_REINIT      ?= 0
+TP_SEED        ?= 1
+TP_SPIN        ?= normal
+TP_ARGS        ?=
+TP_STRESS_OBJS := $(A64_BUILD)/syscalls.o $(A64_BUILD)/math.o $(A64_BUILD)/matmul.o \
+                  $(A64_BUILD)/transformer.o
+TP_STRESS_BIN  := $(if $(filter tiny,$(TP_SPIN)),$(A64_TINY),$(A64_BUILD))/tp_stress
+
+$(A64_BUILD)/tp_stress.o: $(A64_DIR)/tests/tp_stress.s $(A64_DIR)/constants.inc | $(A64_BUILD)
+	$(A64_AS) $(A64_ASFLAGS) $< -o $@
+
+$(A64_BUILD)/tp_stress: $(A64_BUILD)/tp_stress.o $(A64_BUILD)/threads.o $(TP_STRESS_OBJS)
+	$(A64_LD) $(A64_LDFLAGS) $^ -o $@
+
+$(A64_TINY)/tp_stress: $(A64_BUILD)/tp_stress.o $(A64_TINY)/threads.o $(TP_STRESS_OBJS)
+	$(A64_LD) $(A64_LDFLAGS) $^ -o $@
+
+TP_RUN_ARGS = -t $(TP_THREADS) -s $(TP_SECONDS) -i $(TP_ITERS) -m $(TP_MIX) -z $(TP_SIZE) \
+              -p $(TP_PAUSE_US) -P $(TP_PAUSE_EVERY) -r $(TP_REINIT) -S $(TP_SEED) $(TP_ARGS)
+
+test-tp-stress-a64: $(TP_STRESS_BIN)
+	$(A64_RUN) $(TP_STRESS_BIN) $(TP_RUN_ARGS)
+
+# Fixed short preset over both builds (hot spin, pauses, re-init, futex path,
+# oversubscription). TP_SECONDS is per configuration here (default 4).
+TP_ALL_SECONDS ?= 4
+test-tp-stress-a64-all: $(A64_BUILD)/tp_stress $(A64_TINY)/tp_stress
+	@set -e; S=$(TP_ALL_SECONDS); N=$(TP_THREADS); \
+	for cfg in \
+	  "$(A64_BUILD)/tp_stress -t $$N -s $$S" \
+	  "$(A64_BUILD)/tp_stress -t $$N -s $$S -z small" \
+	  "$(A64_BUILD)/tp_stress -t $$N -s $$S -p 3000 -P 7" \
+	  "$(A64_BUILD)/tp_stress -t $$N -s $$S -r 25" \
+	  "$(A64_BUILD)/tp_stress -t 64 -s $$S -z small" \
+	  "$(A64_TINY)/tp_stress -t $$N -s $$S" \
+	  "$(A64_TINY)/tp_stress -t $$N -s $$S -p 200 -P 3 -r 40" \
+	  "$(A64_TINY)/tp_stress -t 33 -s $$S -z small -r 50" \
+	  "$(A64_BUILD)/tp_stress -t 1 -s 1" ; do \
+	  echo "+ $$cfg"; $(A64_RUN) $$cfg; done
+	@echo "test-tp-stress-a64-all: all configurations passed"
+
+# Full-binary soak: loops the thread-determinism e2e invocations at many -t
+# values for SOAK_SECONDS, byte-comparing every run against the x86 golden.
+# SOAK_SPIN=tiny uses the tiny-spin binary.
+SOAK_SECONDS ?= 30
+SOAK_THREADS ?= 1 2 3 4 5 6 7 8 12 16 17 18
+SOAK_FILTER  ?=
+SOAK_SEED    ?= 1
+SOAK_JOBS    ?= 1
+SOAK_SPIN    ?= normal
+SOAK_BIN     := $(if $(filter tiny,$(SOAK_SPIN)),$(A64_TINY),$(A64_BUILD))/asm-llm
+
+soak-a64: $(SOAK_BIN) $(GOLDEN_E2E_DEP)
+	$(PYTHON) $(E2E_PY) soak --bin $(SOAK_BIN) --run "$(A64_RUN)" --golden $(GOLDEN_E2E) \
+		--seconds $(SOAK_SECONDS) --threads "$(SOAK_THREADS)" --filter "$(SOAK_FILTER)" \
+		--seed $(SOAK_SEED) -j $(SOAK_JOBS) --timeout $(E2E_TIMEOUT)
+
 clean:
 	rm -rf $(BUILD)

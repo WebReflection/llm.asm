@@ -7,6 +7,8 @@
 //   - the usage banner names the architecture ("pure AArch64 NEON");
 //   - a startup CPU feature check (AT_HWCAP: ASIMDDP + ATOMICS) that prints
 //     msg_err_cpu and exits 4 on CPUs lacking dotprod or LSE.
+//   - default -t (no -t flag) is the number of CPUs in the affinity mask
+//     (tp_default_threads), not 32; the usage line for -t says so.
 // ============================================================================
 
         .arch   armv8.2-a+dotprod
@@ -91,8 +93,10 @@ _start:
         STQ     x10, opt_prompt
         mov     x10, #128
         STQ     x10, opt_max_tok
-        mov     x10, #32
-        STQ     x10, opt_threads
+        // A64 default -t: CPUs in the affinity mask, clamped to [1, MAX_THREADS]
+        // (x86 hard-codes 32). Intentional difference, see DESIGN.md.
+        bl      tp_default_threads
+        STQ     x0, opt_threads
         mov     x10, #2048
         STQ     x10, opt_ctx_len
         STQ     wzr, opt_think
@@ -856,7 +860,7 @@ msg_usage:
         .ascii "  -m <path>            Path to .asmbin model (required)\n"
         .ascii "  -p <prompt>          Prompt text (default: Hello!)\n"
         .ascii "  -n <max_tokens>      Max generated tokens (default: 128)\n"
-        .ascii "  -t <threads>         Thread count (default: 32)\n"
+        .ascii "  -t <threads>         Thread count (default: CPUs in affinity mask, max 64)\n"
         .ascii "  -c <ctx_len>         Max context / KV cache length (default: 2048)\n"
         .ascii "  --chat               Interactive multi-turn chat (preserves KV-cache)\n"
         .ascii "  --think              Enable Qwen3 <think> reasoning mode\n"

@@ -26,13 +26,43 @@ Comparison rules (the ONLY transformations applied; see DESIGN.md):
      the two wall-clock derived numbers <MS> and <TPS> (each [0-9]+.[0-9][0-9],
      printed by write_f64_2dp) are replaced by "#". Token counts <N>, the
      thread count <T> and every other byte are compared unmasked.
-  2. Intentional banner difference: the x86 usage banner line
+  2. Intentional usage-text differences: the x86 usage banner line
         "asm-llm (pure x86-64 AVX2/FMA Qwen3-0.6B Q8_0, zero libc)\\n"
      is expected to appear as
         "asm-llm (pure AArch64 NEON Qwen3-0.6B Q8_0, zero libc)\\n"
+     and the x86 usage line
+        "  -t <threads>         Thread count (default: 32)\\n"
+     as
+        "  -t <threads>         Thread count (default: CPUs in affinity mask, max 64)\\n"
      in A64 stderr (the golden side is rewritten before comparing).
+  3. Default thread count (phase 4), ONLY for cases whose argv contains no
+     "-t" element: x86 defaults -t to 32, A64 to the number of CPUs in the
+     process affinity mask clamped to [1, 64]. In the golden stderr, each
+     decode statistics line's "threads=32" is rewritten to
+     "threads=<D>", D = clamp(len(os.sched_getaffinity(0)), 1, 64) of this
+     harness process (the binary inherits that mask; under qemu-user the
+     syscall is passed through to the host). The number of rewritten lines
+     must equal the number of decode lines in the golden. The A64 value is
+     then compared byte for byte like everything else.
 
 Nothing else is masked, normalised or skipped.
+
+Thread-determinism groups (phase 4): cases named "tdet-<shape>-<kind>-t<T>"
+form a group per "<shape>-<kind>" that differ only in -t. When recording,
+the x86 outputs of a group must be identical (stdout, exit code, dump file,
+and stderr after the timing mask with the decode line's threads=<T> value
+ignored); record fails otherwise. Each case is still compared against its
+own golden like any other case.
+
+Paced stdin: a case with "stdin_pause" > 0 gets its stdin one line at a
+time with that many seconds before each line (output is timing independent),
+so a --chat session's thread pool falls asleep on the futex between turns.
+
+soak (any host): repeatedly runs thread-determinism groups at arbitrary -t
+values (default list, or --threads) until --seconds elapse, comparing each run
+against the group's -t 1 golden with the decode line's "threads=1" rewritten
+to "threads=<T>" (exact count check). Valid because record asserts that x86
+output does not depend on -t.
 """
 
 import argparse
@@ -54,12 +84,47 @@ FORMAT = 1
 
 X86_BANNER = b"asm-llm (pure x86-64 AVX2/FMA Qwen3-0.6B Q8_0, zero libc)\n"
 A64_BANNER = b"asm-llm (pure AArch64 NEON Qwen3-0.6B Q8_0, zero libc)\n"
+X86_USAGE_T = b"  -t <threads>         Thread count (default: 32)\n"
+A64_USAGE_T = b"  -t <threads>         Thread count (default: CPUs in affinity mask, max 64)\n"
+X86_DEFAULT_THREADS = 32
+MAX_THREADS = 64
 
 _NUM = rb"[0-9]+\.[0-9][0-9]"
 TIMING_RES = [
     re.compile(rb"(\[asm-llm\] prefill: [0-9]+ tok in )" + _NUM + rb"( ms \()" + _NUM + rb"( tok/s\)\n)"),
     re.compile(rb"(\[asm-llm\] decode : [0-9]+ tok in )" + _NUM + rb"( ms \()" + _NUM + rb"( tok/s, threads=[0-9]+)"),
 ]
+
+
+# decode statistics line after mask_timing: the thread count field
+DECODE_THREADS_RE = re.compile(rb"(\[asm-llm\] decode : [0-9]+ tok in # ms \(# tok/s, threads=)([0-9]+)")
+
+
+def a64_default_threads():
+    try:
+        n = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        n = os.cpu_count() or 1
+    return max(1, min(MAX_THREADS, n))
+
+
+def passes_t(args):
+    return "-t" in args
+
+
+def set_decode_threads(masked_stderr, old, new):
+    """Rewrite threads=<old> -> threads=<new> in every (masked) decode line.
+    Returns (bytes, n_rewritten, n_decode_lines)."""
+    n_lines = len(DECODE_THREADS_RE.findall(masked_stderr))
+    n_rw = 0
+
+    def sub(m):
+        nonlocal n_rw
+        if int(m.group(2)) != old:
+            return m.group(0)
+        n_rw += 1
+        return m.group(1) + str(new).encode()
+    return DECODE_THREADS_RE.sub(sub, masked_stderr), n_rw, n_lines
 
 
 def mask_timing(stderr):
@@ -84,9 +149,14 @@ UTF8_MIX = "Café naïve résumé Straße — 日本語のテキスト 中文测
 def build_matrix():
     cases = []
 
-    def add(name, args, stdin=None, timeout_scale=1):
+    def add(name, args, stdin=None, timeout_scale=1, group=None, stdin_pause=0):
         assert all(c["name"] != name for c in cases), name
-        cases.append(dict(name=name, args=args, stdin=stdin, timeout_scale=timeout_scale))
+        c = dict(name=name, args=args, stdin=stdin, timeout_scale=timeout_scale)
+        if group:
+            c["group"] = group
+        if stdin_pause:
+            c["stdin_pause"] = stdin_pause
+        cases.append(c)
 
     # --- per-model core coverage (3 shapes x v1/v2) ---
     for m in MODELS:
@@ -184,7 +254,7 @@ def build_matrix():
     add("s2v1-temp-many-digits", ["-m", s2, "--temp", "0.333333333333333333333", "--topp", "0.9500000001",
                                   "-n", "16", "-t", "1", "--print-tokens"])
 
-    # --- threads (x86 partitioning vs A64 single-thread stub) ---
+    # --- threads: odd / clamped / default -t values ---
     for t in ("0", "3", "7", "64", "1000"):
         add(f"s2v2-threads-{t}", ["-m", s2b, "-p", "Hi", "-n", "6", "-t", t, "--print-tokens"],
             timeout_scale=2)
@@ -265,7 +335,34 @@ def build_matrix():
         stdin="".join(f"turn {i}\n" for i in range(12)))
     add("chat-threads-3", ["-m", s1b, "--chat", "-n", "4", "-t", "3"], stdin="hi\n/clear\nyo\n",
         timeout_scale=2)
+    # --- phase 4: thread determinism (same invocation at many -t) ---
+    # Shapes s1 (4 heads), s2 (3 heads), s3 (2 heads): at -t > heads some
+    # workers get empty attention ranges; M < N never happens for matmuls here
+    # (dim >= 32) but does for attention. v1 / v2 alternate per kind.
+    for shape, va, vb in (("s1", 2, 1), ("s2", 1, 2), ("s3", 2, 1)):
+        ma, mb = f"synth-{shape}-v{va}.asmbin", f"synth-{shape}-v{vb}.asmbin"
+        kinds = [
+            ("greedy", ["-m", ma, "-p", "The capital of France is", "-n", "8", "--dump-logits", "@DUMP@",
+                        "--print-tokens"], None, 0),
+            ("sample", ["-m", mb, "-p", "Write a short poem about the sea.", "-n", "8", "--temp", "0.8",
+                        "--topp", "0.9", "--seed", "11", "--print-tokens"], None, 0),
+            # paced stdin: the pool sleeps on the futex between turns, then wakes
+            ("chat", ["-m", mb, "--chat", "-n", "6", "--print-tokens"],
+             "Hello there\nWhat is 2+2?\n/clear\nCafé 日本語\n", 0.25),
+        ]
+        for kind, args, stdin, pause in kinds:
+            for t in TDET_THREADS:
+                add(f"tdet-{shape}-{kind}-t{t}", args + ["-t", str(t)], stdin=stdin, stdin_pause=pause,
+                    group=f"{shape}-{kind}", timeout_scale=2 if t >= 8 else 1)
+        # very short invocation, also at -t 64 (x86 spins oversubscribed: slow)
+        for t in TDET_THREADS + (64,):
+            add(f"tdet-{shape}-short-t{t}", ["-m", ma, "-p", "Hi", "-n", "2", "--dump-logits", "@DUMP@",
+                                             "-t", str(t)], group=f"{shape}-short",
+                timeout_scale=4 if t == 64 else (2 if t >= 8 else 1))
     return cases
+
+
+TDET_THREADS = (1, 2, 3, 4, 5, 7, 8, 16)
 
 
 # ----------------------------------------------------------------------------
@@ -275,6 +372,47 @@ def enc_stdin(s):
     return None if s is None else s.encode("utf-8", "surrogateescape")
 
 
+def run_paced(cmd, cwd, env, stdin, pause, timeout):
+    """Like subprocess.run, but feed stdin one line at a time, sleeping
+    `pause` seconds before each line. Returns a CompletedProcess."""
+    import threading
+    p = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.PIPE,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    out = {}
+
+    def reader(name, f):
+        out[name] = f.read()
+
+    def writer():
+        try:
+            for line in stdin.splitlines(keepends=True):
+                time.sleep(pause)
+                p.stdin.write(line)
+                p.stdin.flush()
+        except (BrokenPipeError, OSError):
+            pass
+        finally:
+            try:
+                p.stdin.close()
+            except OSError:
+                pass
+    ths = [threading.Thread(target=reader, args=("o", p.stdout)),
+           threading.Thread(target=reader, args=("e", p.stderr)),
+           threading.Thread(target=writer)]
+    for t in ths:
+        t.daemon = True
+        t.start()
+    try:
+        rc = p.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        p.wait()
+        raise
+    for t in ths:
+        t.join()
+    return subprocess.CompletedProcess(cmd, rc, out.get("o", b""), out.get("e", b""))
+
+
 def run_case(case, binary, runner, models_dir, timeout):
     tmpd = tempfile.mkdtemp(prefix="e2e-")
     try:
@@ -282,11 +420,16 @@ def run_case(case, binary, runner, models_dir, timeout):
         argv = [os.fsencode(a) if a != "@DUMP@" else os.fsencode(dump) for a in case["args"]]
         cmd = shlex.split(runner) + [os.path.abspath(binary)] + argv
         stdin = enc_stdin(case["stdin"])
+        env = {"LC_ALL": "C", "PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+        tmo = timeout * case.get("timeout_scale", 1)
         t0 = time.monotonic()
-        p = subprocess.run(cmd, cwd=models_dir, input=stdin if stdin is not None else None,
-                           stdin=subprocess.DEVNULL if stdin is None else None,
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                           timeout=timeout * case.get("timeout_scale", 1), env={"LC_ALL": "C", "PATH": os.environ.get("PATH", "/usr/bin:/bin")})
+        if stdin is not None and case.get("stdin_pause"):
+            p = run_paced(cmd, models_dir, env, stdin, case["stdin_pause"], tmo)
+        else:
+            p = subprocess.run(cmd, cwd=models_dir, input=stdin if stdin is not None else None,
+                               stdin=subprocess.DEVNULL if stdin is None else None,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               timeout=tmo, env=env)
         dt = time.monotonic() - t0
         files = {}
         if "@DUMP@" in case["args"]:
@@ -339,10 +482,15 @@ def cmd_record(a):
         n_masked_total += nm
         if r["rc"] < 0:
             print(f"WARNING: {c['name']} killed by signal {-r['rc']}", file=sys.stderr)
-        out_cases.append(dict(name=c["name"], args=c["args"], stdin=c["stdin"],
-                              timeout_scale=c["timeout_scale"], rc=r["rc"],
-                              stdout_sha256=sha(r["stdout"]), stderr_sha256=sha(r["stderr"]),
-                              files=files, timing_lines=nm, x86_secs=round(r["secs"], 3)))
+        oc = dict(name=c["name"], args=c["args"], stdin=c["stdin"],
+                  timeout_scale=c["timeout_scale"], rc=r["rc"],
+                  stdout_sha256=sha(r["stdout"]), stderr_sha256=sha(r["stderr"]),
+                  files=files, timing_lines=nm, x86_secs=round(r["secs"], 3))
+        for k in ("group", "stdin_pause"):
+            if k in c:
+                oc[k] = c[k]
+        out_cases.append(oc)
+    check_groups_identical(cases, results)
     man = dict(format=FORMAT, reference_binary=os.path.basename(a.bin),
                reference_sha256=sha(open(a.bin, "rb").read()),
                models=json.load(open(os.path.join(models_dir, "models.json"))),
@@ -352,6 +500,31 @@ def cmd_record(a):
         f.write("\n")
     print(f"record: {len(out_cases)} cases, {n_masked_total} timing lines, "
           f"{time.monotonic() - t_all:.1f}s -> {a.golden}", file=sys.stderr)
+
+
+def group_key_output(r):
+    """x86 output of one tdet case with the -t dependent field ignored."""
+    err, _ = mask_timing(r["stderr"])
+    err = DECODE_THREADS_RE.sub(rb"\1*", err)
+    return (r["rc"], r["stdout"], err, tuple(sorted((k, v) for k, v in r["files"].items())))
+
+
+def check_groups_identical(cases, results):
+    groups = {}
+    for c in cases:
+        if "group" in c:
+            groups.setdefault(c["group"], []).append(c["name"])
+    bad = []
+    for g, names in sorted(groups.items()):
+        ref = group_key_output(results[names[0]])
+        for n in names[1:]:
+            if group_key_output(results[n]) != ref:
+                bad.append(f"{n} != {names[0]}")
+    if bad:
+        sys.exit("record: x86 output depends on -t within a thread-determinism group:\n  " + "\n  ".join(bad))
+    if groups:
+        print(f"record: {len(groups)} thread-determinism groups, x86 output identical across -t "
+              f"({sum(len(v) for v in groups.values())} cases)", file=sys.stderr)
 
 
 def first_diff(a, b):
@@ -402,35 +575,8 @@ def cmd_compare(a):
                 fails.append(f"TIMEOUT: {' '.join(map(str, e.cmd))[:200]}")
                 print(f"  TIMEOUT", file=sys.stderr)
                 continue
-            base = os.path.join(cdir, c["name"])
-            g_out = open(f"{base}.stdout", "rb").read()
-            g_err = open(f"{base}.stderr", "rb").read()
-            g_err = g_err.replace(X86_BANNER, A64_BANNER)
-            gm_err, g_nm = mask_timing(g_err)
-            am_err, a_nm = mask_timing(r["stderr"])
-            problems = []
-            if r["rc"] != c["rc"]:
-                problems.append(f"exit code {r['rc']} != {c['rc']}")
-            for what, g, x in (("stdout", g_out, r["stdout"]), ("stderr", gm_err, am_err)):
-                n_bytes += len(g)
-                i = first_diff(g, x)
-                if i >= 0:
-                    problems.append(f"{what} differs at byte {i} (golden {len(g)} B, a64 {len(x)} B)\n"
-                                    f"      golden: {show(g, i)}\n      a64   : {show(x, i)}")
-            if g_nm != a_nm or g_nm != c["timing_lines"]:
-                problems.append(f"timing lines masked: golden {g_nm}, a64 {a_nm}, manifest {c['timing_lines']}")
-            for k, meta in c["files"].items():
-                got = r["files"].get(k)
-                if meta is None:
-                    if got is not None:
-                        problems.append(f"{k}: a64 wrote a file, x86 did not")
-                    continue
-                g = open(f"{base}.{k}", "rb").read()
-                n_bytes += len(g)
-                if got is None:
-                    problems.append(f"{k}: a64 wrote no file")
-                elif got != g:
-                    problems.append(f"{k} differs at byte {first_diff(g, got)} ({len(g)} vs {len(got)} B)")
+            problems, nb = check_case(c, r, cdir)
+            n_bytes += nb
             max_secs = max(max_secs, r["secs"])
             status = "ok  " if not problems else "FAIL"
             print(f"  {status} {c['name']:45s} rc={r['rc']:<3d} {r['secs']:7.2f}s", file=sys.stderr)
@@ -444,6 +590,133 @@ def cmd_compare(a):
         sys.exit(1)
     print(f"test-e2e-a64: all {len(cases)} cases byte-identical ({n_bytes:,} golden bytes compared; "
           f"slowest case {max_secs:.2f}s; total {dt:.1f}s)")
+
+
+def check_case(c, r, cdir, golden_case=None, soak_threads=None):
+    """Compare one A64 run r against the golden of case c (or, for soak, the
+    golden of golden_case with the decode threads field rewritten from that
+    case's -t value to soak_threads). Returns (problems, golden_bytes)."""
+    gc = golden_case or c
+    base = os.path.join(cdir, gc["name"])
+    n_bytes = 0
+    g_out = open(f"{base}.stdout", "rb").read()
+    g_err = open(f"{base}.stderr", "rb").read()
+    # rule 2: usage text
+    g_err = g_err.replace(X86_BANNER, A64_BANNER).replace(X86_USAGE_T, A64_USAGE_T)
+    # rule 1: timing mask
+    gm_err, g_nm = mask_timing(g_err)
+    am_err, a_nm = mask_timing(r["stderr"])
+    problems = []
+    # rule 3: default -t, only for cases that do not pass -t
+    if not passes_t(gc["args"]):
+        gm_err, n_rw, n_dec = set_decode_threads(gm_err, X86_DEFAULT_THREADS, a64_default_threads())
+        if n_rw != n_dec:
+            problems.append(f"default-threads rule: rewrote {n_rw} of {n_dec} decode lines")
+    if soak_threads is not None:
+        t_ref = int(gc["args"][gc["args"].index("-t") + 1])
+        gm_err, n_rw, n_dec = set_decode_threads(gm_err, t_ref, soak_threads)
+        if n_rw != n_dec:
+            problems.append(f"soak threads rewrite: rewrote {n_rw} of {n_dec} decode lines")
+    if r["rc"] != gc["rc"]:
+        problems.append(f"exit code {r['rc']} != {gc['rc']}")
+    for what, g, x in (("stdout", g_out, r["stdout"]), ("stderr", gm_err, am_err)):
+        n_bytes += len(g)
+        i = first_diff(g, x)
+        if i >= 0:
+            problems.append(f"{what} differs at byte {i} (golden {len(g)} B, a64 {len(x)} B)\n"
+                            f"      golden: {show(g, i)}\n      a64   : {show(x, i)}")
+    if g_nm != a_nm or g_nm != gc["timing_lines"]:
+        problems.append(f"timing lines masked: golden {g_nm}, a64 {a_nm}, manifest {gc['timing_lines']}")
+    for k, meta in gc["files"].items():
+        got = r["files"].get(k)
+        if meta is None:
+            if got is not None:
+                problems.append(f"{k}: a64 wrote a file, x86 did not")
+            continue
+        g = open(f"{base}.{k}", "rb").read()
+        n_bytes += len(g)
+        if got is None:
+            problems.append(f"{k}: a64 wrote no file")
+        elif got != g:
+            problems.append(f"{k} differs at byte {first_diff(g, got)} ({len(g)} vs {len(got)} B)")
+    return problems, n_bytes
+
+
+def cmd_soak(a):
+    import itertools
+    import random
+    man = json.load(open(os.path.join(a.golden, MANIFEST)))
+    if man.get("format") != FORMAT:
+        sys.exit("soak: unsupported manifest format")
+    models_dir = os.path.join(a.golden, "models")
+    cdir = os.path.join(a.golden, "cases")
+    groups = {}
+    for c in man["cases"]:
+        if "group" in c and passes_t(c["args"]):
+            groups.setdefault(c["group"], []).append(c)
+    if a.filter:
+        rx = re.compile(a.filter)
+        groups = {g: v for g, v in groups.items() if rx.search(g)}
+    if not groups:
+        sys.exit("soak: no thread-determinism groups selected (re-record goldens with phase-4 e2e.py?)")
+    # reference golden per group: its -t 1 case
+    refs = {}
+    for g, cs in groups.items():
+        r1 = [c for c in cs if c["args"][c["args"].index("-t") + 1] == "1"]
+        refs[g] = r1[0] if r1 else cs[0]
+    threads = [int(t) for t in a.threads.replace(",", " ").split()]
+    rng = random.Random(a.seed)
+    plan = [(g, t) for g in sorted(refs) for t in threads]
+
+    def runs():
+        while True:
+            rng.shuffle(plan)
+            for item in plan:
+                yield item
+
+    deadline = time.monotonic() + a.seconds
+    t0 = time.monotonic()
+    n_ok = 0
+    per_t = {}
+    fails = []
+    lock = __import__("threading").Lock()
+    gen = runs()
+
+    def worker():
+        nonlocal n_ok
+        while time.monotonic() < deadline and not fails:
+            with lock:
+                g, t = next(gen)
+            ref = refs[g]
+            args = list(ref["args"])
+            args[args.index("-t") + 1] = str(t)
+            c = dict(ref, args=args, name=f"soak:{g}:t{t}")
+            try:
+                r = run_case(c, a.bin, a.run, models_dir, a.timeout)
+            except subprocess.TimeoutExpired:
+                with lock:
+                    fails.append(f"{c['name']}: TIMEOUT")
+                return
+            problems, _ = check_case(c, r, cdir, golden_case=ref, soak_threads=t)
+            with lock:
+                if problems:
+                    fails.append(f"{c['name']} ({shlex.join(args)[:160]}):\n    " + "\n    ".join(problems))
+                else:
+                    n_ok += 1
+                    per_t[t] = per_t.get(t, 0) + 1
+    ths = [__import__("threading").Thread(target=worker) for _ in range(a.jobs)]
+    for th in ths:
+        th.start()
+    for th in ths:
+        th.join()
+    dt = time.monotonic() - t0
+    summary = " ".join(f"t{t}:{per_t[t]}" for t in sorted(per_t))
+    if fails:
+        print(f"soak-a64: FAILED after {n_ok} good runs, {dt:.1f}s", file=sys.stderr)
+        for f in fails:
+            print("  " + f, file=sys.stderr)
+        sys.exit(1)
+    print(f"soak-a64: OK {n_ok} runs byte-identical in {dt:.1f}s over {len(refs)} groups [{summary}]")
 
 
 def cmd_list(a):
@@ -469,11 +742,22 @@ def main():
         p.add_argument("--timeout", type=float, default=40.0, help="seconds per invocation (x timeout_scale)")
         if name == "compare":
             p.add_argument("--verify-models", action="store_true", help="also check model sha256")
+    p = sub.add_parser("soak")
+    p.add_argument("--bin", required=True)
+    p.add_argument("--run", default="")
+    p.add_argument("--golden", default="build/golden-e2e")
+    p.add_argument("--filter", default="", help="regex on group names (e.g. 's1-|chat')")
+    p.add_argument("--threads", default="1 2 3 4 5 6 7 8 12 16 17 18",
+                   help="space/comma separated -t values to cycle through")
+    p.add_argument("--seconds", type=float, default=30.0, help="stop starting runs after this")
+    p.add_argument("--seed", type=int, default=1)
+    p.add_argument("--jobs", "-j", type=int, default=1)
+    p.add_argument("--timeout", type=float, default=40.0)
     p = sub.add_parser("list")
     p.add_argument("--golden", default="build/golden-e2e")
     p.add_argument("--matrix", action="store_true", help="list the built-in matrix instead")
     a = ap.parse_args()
-    {"record": cmd_record, "compare": cmd_compare, "list": cmd_list}[a.cmd](a)
+    {"record": cmd_record, "compare": cmd_compare, "soak": cmd_soak, "list": cmd_list}[a.cmd](a)
 
 
 if __name__ == "__main__":
