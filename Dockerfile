@@ -11,9 +11,17 @@
 #   docker buildx build --platform linux/amd64,linux/arm64 --target server \
 #       --build-context hf-weights=models/qwen3-0.6b-bf16 -t REGISTRY/asm-llm:server --push .
 #
-# hf-weights: a directory with the Qwen3-0.6B Hugging Face files (config.json,
-# tokenizer.json, model.safetensors) or with exactly one pre-exported .asmbin.
-# Nothing is downloaded unless --build-arg HF_DOWNLOAD=1.
+# hf-weights: a directory with the Hugging Face files of a Qwen3 model with
+# tied embeddings, Qwen3-0.6B (default), -1.7B or -4B (config.json,
+# tokenizer.json, model.safetensors or model-0000N-of-0000M.safetensors shards),
+# or with exactly one pre-exported .asmbin. Nothing is downloaded unless
+# --build-arg HF_DOWNLOAD=1 (then HF_REPO, default Qwen/Qwen3-0.6B).
+# MODEL_NAME (default qwen3-0.6b) is the model id the server image reports.
+# Another model, e.g.:
+#   docker build --target eval --build-context hf-weights=models/qwen3-1.7b-bf16 \
+#       -t asm-llm:eval-qwen3-1.7b .
+#   docker build --target server --build-arg HF_DOWNLOAD=1 --build-arg HF_REPO=Qwen/Qwen3-4B \
+#       --build-arg MODEL_NAME=qwen3-4b -t asm-llm:server-qwen3-4b .
 
 ARG GO_VERSION=1.24.7
 ARG DEBIAN_IMAGE=debian:bookworm-slim
@@ -102,12 +110,13 @@ CMD ["--chat"]
 
 # ---- (e) server: engine + model + HTTP front end (PID 1), non-root ----
 FROM scratch AS server
+ARG MODEL_NAME=qwen3-0.6b
 LABEL org.opencontainers.image.source="https://github.com/jpr5/llm.asm" \
       org.opencontainers.image.licenses="MIT"
 COPY --from=engine /out/asm-llm /asm-llm
 COPY --from=weights /out/model.asmbin /model/model.asmbin
 COPY --from=frontend /out/server /server
-ENV LISTEN=:8080 ENGINE_PATH=/asm-llm MODEL_PATH=/model/model.asmbin
+ENV LISTEN=:8080 ENGINE_PATH=/asm-llm MODEL_PATH=/model/model.asmbin MODEL_NAME=${MODEL_NAME}
 USER 65532:65532
 EXPOSE 8080
 HEALTHCHECK --interval=15s --timeout=5s --start-period=120s --retries=3 CMD ["/server", "-healthcheck"]
