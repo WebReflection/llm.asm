@@ -91,6 +91,36 @@
         .equ    A64_ATTN_CHUNK, 1
         .endif
 
+// Mechanism isolation (for bisecting on hardware; defaults = normal pool):
+//   A64_WORKER_SLEEP=0  workers never futex-sleep (spin forever)
+//   A64_JOIN_SLEEP=0    the main thread never futex-sleeps in a join
+// A64_TP_DEBUG=1 (stress builds only): per-thread state words and a claim log,
+// dumped by tp_dbg_dump / tp_dbg_claims. Adds one plain store per state
+// change (not per spin iteration) and one ldadd + two stores per claim.
+        .ifndef A64_WORKER_SLEEP
+        .equ    A64_WORKER_SLEEP, 1
+        .endif
+        .ifndef A64_JOIN_SLEEP
+        .equ    A64_JOIN_SLEEP, 1
+        .endif
+        .ifndef A64_TP_DEBUG
+        .equ    A64_TP_DEBUG, 0
+        .endif
+
+        // debug thread states (tp_dbg[tid].state low byte)
+        .equ    ST_W_SPIN,      1       // worker polling gen for the next job
+        .equ    ST_W_SLEEP,     2       // worker in the gen futex sleep path
+        .equ    ST_CLAIM,       3       // reading / CASing the claim word
+        .equ    ST_COMPUTE,     4       // computing chunk [lo, hi)
+        .equ    ST_LEFT,        5       // left the job (exhausted / superseded)
+        .equ    ST_M_JSPIN,     6       // main: spinning in a join
+        .equ    ST_M_JSLEEP,    7       // main: join futex sleep path
+        .equ    ST_EXITED,      8       // worker acknowledged shutdown
+        .equ    ST_M_IDLE,      9       // main: outside tp_* dispatch
+        .equ    ST_M_PUBLISH,   10      // main: publishing a job
+        .equ    ST_DONE_STATIC, 11      // static mode: worker stored done slot
+        .equ    DBG_LOG_N,      4096    // claim log entries (16 bytes each)
+
         // tp_ctl layout (one 128-byte line, written by the main thread only)
         .equ    CTL_GEN,   0            // u32 generation / futex word
                                         // offset 4: unused
@@ -102,10 +132,19 @@
         .equ    CTL_K,     48           // 0 -> gqa_attn_range job (as x86)
         .equ    CTL_SPIN_TICKS, 56      // u64 worker spin budget (timer ticks)
         .equ    CTL_JOIN_TICKS, 64      // u64 join spin budget (timer ticks)
-        .equ    CTL_CHUNK, 72           // u64 rows (heads) per claim, this job
+                                        // offset 72: unused
         .equ    CTL_STOP,  80           // u64 0, or (1 << 32) | shutdown generation
         // tp_claim line (dynamic mode): RMW'd by every participant during a job
-        .equ    CLAIM_WORD, 0           // u64 (generation << 32) | next row
+        // CLAIM_WORD bits: [63:49] tag = gen & 0x7FFF, [48] 1 = attention,
+        // [47:24] M, [23:0] next. Self-describing: a claimant never uses
+        // M / chunk read from tp_ctl, and reads the job fields only after a
+        // successful casal on a word of that job (DESIGN.md phase 4, fix 1).
+        .equ    CLAIM_WORD, 0
+        .equ    CW_TAG_SHIFT, 49
+        .equ    CW_TAG_MASK,  0x7FFF
+        .equ    CW_TYPE_BIT,  48
+        .equ    CW_M_SHIFT,   24
+        .equ    CW_MAX_M,     (1 << 23) // larger jobs run on the caller
         .equ    CLAIM_DONE, 8           // u64 rows completed in this job
         // tp_join line: written by workers only while main sleeps in a join
         .equ    JOIN_WORD,  0           // u32 futex word, incremented per wake
@@ -127,10 +166,45 @@
         .global tp_default_threads
         .global tp_spin_limit
         .global tp_get_nthreads
+        .global tp_get_gen
+        .global tp_dbg_dump
+        .global tp_dbg_claims
+        .global tp_dbg_hex
 
 .macro  ADDR reg, sym
         adrp    \reg, \sym
         add     \reg, \reg, :lo12:\sym
+.endm
+
+// Debug state: tp_dbg[tid].state = code (| lo << 8 | hi << 36). s1, s2 scratch.
+.macro  DBG_ST tid, code, s1, s2
+        .if A64_TP_DEBUG
+        adrp    \s1, tp_dbg
+        add     \s1, \s1, :lo12:tp_dbg
+        add     \s1, \s1, \tid, lsl #6
+        mov     \s2, #\code
+        str     \s2, [\s1]
+        .endif
+.endm
+.macro  DBG_RANGE tid, code, lo, hi, s1, s2
+        .if A64_TP_DEBUG
+        adrp    \s1, tp_dbg
+        add     \s1, \s1, :lo12:tp_dbg
+        add     \s1, \s1, \tid, lsl #6
+        mov     \s2, #\code
+        orr     \s2, \s2, \lo, lsl #8
+        orr     \s2, \s2, \hi, lsl #36
+        str     \s2, [\s1]
+        .endif
+.endm
+// tp_dbg[tid].gen = wgen (32-bit register)
+.macro  DBG_GEN tid, wgen, s1
+        .if A64_TP_DEBUG
+        adrp    \s1, tp_dbg
+        add     \s1, \s1, :lo12:tp_dbg
+        add     \s1, \s1, \tid, lsl #6
+        str     \wgen, [\s1, #8]
+        .endif
 .endm
 
 // reg = A64_SPIN_LIMIT (poll-count cap)
@@ -267,6 +341,7 @@ tp_init:
         mov     w21, #0                         // my_gen = 0 (tp_init reset gen to 0)
 
 .Lw_wait:
+        DBG_ST  x19, ST_W_SPIN, x16, x17
         SPIN_CAP w22
         mrs     x27, cntvct_el0
         ldr     x9, [x20, #CTL_SPIN_TICKS]
@@ -283,6 +358,10 @@ tp_init:
         b.lo    .Lw_spin
 
 .Lw_sleep:
+        .if A64_WORKER_SLEEP == 0
+        b       .Lw_wait                        // isolation build: spin forever
+        .endif
+        DBG_ST  x19, ST_W_SLEEP, x16, x17
         // Dekker side A: waiters++ ; full barrier ; re-read generation.
         mov     w9, #1
         ldaddal w9, w10, [x26]
@@ -311,9 +390,11 @@ tp_init:
         ldr     x9, [x20, #CTL_STOP]
         cbnz    x9, .Lw_exit
         mov     w21, w0                         // latch the generation we run
+        DBG_GEN x19, w21, x16
 
         .if A64_STATIC_PARTITION == 0
-        bl      tp_run_claims                   // w0 = G: claim chunks until exhausted
+        mov     x1, x19
+        bl      tp_run_claims                   // w0 = G, x1 = tid
         b       .Lw_wait
         .else
         // Ceiling partition: r0 = (t*M + N-1) / N, r1 = ((t+1)*M + N-1) / N,
@@ -336,6 +417,7 @@ tp_init:
 2:
         cmp     x24, x23
         b.le    .Lw_done                        // empty range (signed, as x86 jle)
+        DBG_RANGE x19, ST_COMPUTE, x23, x24, x16, x17
 
         ldr     x0, [x20, #CTL_W]
         ldr     x1, [x20, #CTL_X]
@@ -352,6 +434,7 @@ tp_init:
         bl      gqa_attn_range
 
 .Lw_done:
+        DBG_ST  x19, ST_DONE_STATIC, x16, x17
         stlr    w21, [x25]                      // release: my slice + my reads are done
         bl      .Lw_signal_join
         b       .Lw_wait
@@ -363,6 +446,7 @@ tp_init:
         // job G (possible with dynamic claiming) can read gen = G and then the
         // stop store, which tp_shutdown makes just before bumping gen to G_s.
         mov     w0, w9
+        DBG_ST  x19, ST_EXITED, x16, x17
         // Exit acknowledgement for tp_shutdown: the shutdown generation. After
         // it the worker touches no stack and nothing tp_init resets: only the
         // join-wake check (tp_join, static .bss, never freed), then SYS_exit.
@@ -417,6 +501,7 @@ tp_join_all:
         b.hs    9f
         add     x11, x9, x10, lsl #DONE_SHIFT
 2:
+        DBG_ST  xzr, ST_M_JSPIN, x3, x4
         mrs     x13, cntvct_el0
         add     x13, x13, x17                   // spin deadline
         SPIN_CAP w14
@@ -431,6 +516,10 @@ tp_join_all:
         cmp     x15, x13
         b.lo    3b
 4:
+        .if A64_JOIN_SLEEP == 0
+        b       2b                              // isolation build: spin forever
+        .endif
+        DBG_ST  xzr, ST_M_JSLEEP, x3, x4
         // Dekker side M2: JOIN_WAIT = 1 ; full barrier ; re-read the done slot.
         ldar    w5, [x16]                       // v = JOIN_WORD (before the flag)
         add     x15, x16, #JOIN_WAIT
@@ -459,58 +548,93 @@ tp_join_all:
         .size tp_join_all, . - tp_join_all
 
 // ----------------------------------------------------------------------------
-// tp_run_claims(w0 = G)   (dynamic mode; main thread and workers)
-// Claim chunks of job G from tp_claim.CLAIM_WORD = (gen << 32) | next with
-// ldar + casal until the job is exhausted or superseded (tag != G), run each
-// chunk, and add its row count to CLAIM_DONE with ldaddal (release). The
-// thread whose addition completes the job runs the join-wake check.
-// AAPCS64.
+// tp_run_claims(w0 = G latched from gen, x1 = tid)  (dynamic mode; all threads)
+// Loop: ldar CLAIM_WORD; leave if its tag != G & 0x7FFF or next >= M (both
+// taken FROM THE WORD); chunk from the word's M and type; casal word ->
+// word + chunk; on success read the job fields (ordered after the casal's
+// acquire, which reads a value in the release chain headed by main's stlr
+// publish of this job), run [next, min(next + chunk, M)), and add the row
+// count to CLAIM_DONE with ldaddal (release). The thread whose addition
+// completes the job runs the join-wake check. AAPCS64.
+// x19 = &tp_ctl, w20 = tag, x21 = M (word), x22 = chunk, x23/x24 = lo/hi,
+// x25 = tid, x26 = N
 // ----------------------------------------------------------------------------
         .type tp_run_claims, %function
 tp_run_claims:
-        stp     x29, x30, [sp, #-64]!
+        stp     x29, x30, [sp, #-80]!
         mov     x29, sp
         stp     x19, x20, [sp, #16]
         stp     x21, x22, [sp, #32]
         stp     x23, x24, [sp, #48]
-        mov     w20, w0                         // G
+        stp     x25, x26, [sp, #64]
+        and     w20, w0, #CW_TAG_MASK           // tag of the job we latched
+        mov     x25, x1
         ADDR    x19, tp_ctl
-        ldr     x21, [x19, #CTL_M]              // M      (job G: see ordering note)
-        ldr     x22, [x19, #CTL_CHUNK]          // chunk
+        ldr     x26, [x19, #CTL_N]              // constant while the pool runs
+        DBG_GEN x25, w0, x16
 1:
+        DBG_ST  x25, ST_CLAIM, x16, x17
         ADDR    x9, tp_claim
         ldar    x10, [x9]                       // CLAIM_WORD
 2:
-        lsr     x11, x10, #32
+        lsr     x11, x10, #CW_TAG_SHIFT
         cmp     w11, w20
-        b.ne    9f                              // superseded: job G is over
-        and     x12, x10, #0xFFFFFFFF           // next
+        b.ne    9f                              // another job: ours is over
+        ubfx    x21, x10, #CW_M_SHIFT, #24      // M of this job
+        and     x12, x10, #0xFFFFFF             // next
         cmp     x12, x21
         b.hs    9f                              // exhausted
-        add     x13, x10, x22                   // claim [next, next + chunk)
+        mov     x22, #A64_ATTN_CHUNK
+        tbnz    x10, #CW_TYPE_BIT, 3f
+        mov     x13, #A64_CHUNKS_PER_THREAD
+        mul     x13, x13, x26                   // N * chunks per thread
+        add     x14, x21, x13
+        sub     x14, x14, #1
+        udiv    x14, x14, x13                   // ceil(M / (N * CPT))
+        mov     x13, #A64_MM_CHUNK_MIN
+        cmp     x14, x13
+        csel    x22, x14, x13, hi               // chunk (any value >= 1 is correct)
+3:
+        add     x13, x10, x22                   // next + chunk < 2^24 (M < 2^23)
         mov     x14, x10
         casal   x14, x13, [x9]
         cmp     x14, x10
         mov     x10, x14
         b.ne    2b                              // lost the race: retry with the new value
-        mov     x23, x12                        // r0
+        mov     x23, x12                        // lo
         add     x24, x12, x22
         cmp     x24, x21
-        csel    x24, x21, x24, hi               // r1 = min(next + chunk, M)
-        ldr     x0, [x19, #CTL_W]
+        csel    x24, x21, x24, hi               // hi = min(next + chunk, M)
+        .if A64_TP_DEBUG
+        DBG_RANGE x25, ST_COMPUTE, x23, x24, x16, x17
+        ADDR    x16, tp_dbg_logidx              // claim log: {G, tid | tag << 16, lo, hi}
+        mov     x17, #1
+        ldadd   x17, x17, [x16]
+        and     x17, x17, #(DBG_LOG_N - 1)
+        ADDR    x16, tp_dbg_log
+        add     x16, x16, x17, lsl #4
+        orr     x17, x25, x20, lsl #16
+        lsl     x17, x17, #32
+        ldr     w15, [x19, #CTL_GEN]            // (racy read, debug only)
+        orr     x17, x17, x15
+        str     x17, [x16]
+        orr     x17, x23, x24, lsl #32
+        str     x17, [x16, #8]
+        .endif
+        ldr     x0, [x19, #CTL_W]               // job fields: AFTER the casal
         ldr     x1, [x19, #CTL_X]
         ldr     x2, [x19, #CTL_OUT]
         ldr     x3, [x19, #CTL_K]
-        cbz     x3, 3f
+        cbz     x3, 4f
         mov     x4, x23
         mov     x5, x24
         bl      matmul_q8_0_range
-        b       4f
-3:
+        b       5f
+4:
         mov     x3, x23                         // h0
         mov     x4, x24                         // h1
         bl      gqa_attn_range
-4:
+5:
         ADDR    x9, tp_claim
         add     x9, x9, #CLAIM_DONE
         sub     x10, x24, x23
@@ -518,13 +642,15 @@ tp_run_claims:
         add     x11, x11, x10
         cmp     x11, x21
         b.ne    1b
-        bl      .Lw_signal_join                 // last rows of job G: wake a sleeping main
+        bl      .Lw_signal_join                 // last rows of the job: wake a sleeping main
         b       1b
 9:
+        DBG_ST  x25, ST_LEFT, x16, x17
         ldp     x19, x20, [sp, #16]
         ldp     x21, x22, [sp, #32]
         ldp     x23, x24, [sp, #48]
-        ldp     x29, x30, [sp], #64
+        ldp     x25, x26, [sp, #64]
+        ldp     x29, x30, [sp], #80
         ret
         .size tp_run_claims, . - tp_run_claims
 
@@ -544,6 +670,7 @@ tp_wait_rows:
         ADDR    x11, tp_claim
         add     x11, x11, #CLAIM_DONE
 2:
+        DBG_ST  xzr, ST_M_JSPIN, x9, x10
         mrs     x13, cntvct_el0
         add     x13, x13, x17                   // spin deadline
         SPIN_CAP w14
@@ -558,6 +685,10 @@ tp_wait_rows:
         cmp     x15, x13
         b.lo    3b
 4:
+        .if A64_JOIN_SLEEP == 0
+        b       2b                              // isolation build: spin forever
+        .endif
+        DBG_ST  xzr, ST_M_JSLEEP, x9, x10
         ldar    w5, [x16]                       // v = JOIN_WORD (before the flag)
         add     x15, x16, #JOIN_WAIT
         mov     w12, #1
@@ -685,34 +816,31 @@ tp_matmul_q8_0:
 // x24 = n_threads (> 1). Uses x25 = new generation.
 .Ldispatch:
         .if A64_STATIC_PARTITION == 0
-        // Dynamic: job G = gen + 1 (main is the only writer of gen). Fields,
-        // chunk, CLAIM_WORD = G << 32 and CLAIM_DONE = 0 are plain stores
-        // published by the ldaddal on gen, exactly like the job fields.
+        // Dynamic: job G = gen + 1 (main is the only writer of gen).
+        mov     x10, #CW_MAX_M
+        cmp     x22, x10
+        b.hs    .Ldisp_single                   // M too large for the claim word
+        DBG_ST  xzr, ST_M_PUBLISH, x10, x11
         ldr     w10, [x9, #CTL_GEN]
         add     w25, w10, #1                    // G (x25 zero-extended)
-        mov     x10, #A64_ATTN_CHUNK
-        cbz     x23, 1f
-        mov     x10, #A64_CHUNKS_PER_THREAD
-        mul     x10, x10, x24                   // N * chunks per thread
-        add     x11, x22, x10
-        sub     x11, x11, #1
-        udiv    x11, x11, x10                   // ceil(M / (N * CPT))
-        mov     x10, #A64_MM_CHUNK_MIN
-        cmp     x11, x10
-        csel    x10, x11, x10, hi
-1:
-        str     x10, [x9, #CTL_CHUNK]
         str     x19, [x9, #CTL_W]
         str     x20, [x9, #CTL_X]
         str     x21, [x9, #CTL_OUT]
         str     x22, [x9, #CTL_M]
         str     x23, [x9, #CTL_K]
         ADDR    x11, tp_claim
-        lsl     x12, x25, #32
-        str     x12, [x11, #CLAIM_WORD]
         str     xzr, [x11, #CLAIM_DONE]
+        and     x12, x25, #CW_TAG_MASK
+        lsl     x12, x12, #CW_TAG_SHIFT
+        orr     x12, x12, x22, lsl #CW_M_SHIFT  // next = 0
+        cbnz    x23, 1f
+        orr     x12, x12, #(1 << CW_TYPE_BIT)   // attention job
+1:
+        // Release: fields, CLAIM_DONE = 0 and every input write (q8_xq/q8_xs,
+        // KV rows, buf_q) are ordered before the new claim word.
+        stlr    x12, [x11]                      // CLAIM_WORD (offset 0)
         mov     w10, #1
-        ldaddal w10, w11, [x9]                  // publish G (release)
+        ldaddal w10, w11, [x9]                  // publish G to the workers (release)
         dmb     ish                             // Dekker side B (worker sleep)
         ADDR    x10, tp_waiters
         ldr     w10, [x10]
@@ -721,9 +849,26 @@ tp_matmul_q8_0:
         FUTEX_WAKE_ALL_X0
 2:
         mov     w0, w25
+        mov     x1, #0                          // tid 0
         bl      tp_run_claims                   // main thread claims chunks too
         mov     x0, x22
         bl      tp_wait_rows                    // every claimed chunk completed
+        DBG_ST  xzr, ST_M_IDLE, x9, x10
+        b       .Ldisp_ret
+.Ldisp_single:
+        mov     x0, x19
+        mov     x1, x20
+        mov     x2, x21
+        cbz     x23, 3f
+        mov     x3, x23
+        mov     x4, #0
+        mov     x5, x22
+        bl      matmul_q8_0_range
+        b       .Ldisp_ret
+3:
+        mov     x3, #0
+        mov     x4, x22
+        bl      gqa_attn_range
         b       .Ldisp_ret
         .else
         str     x19, [x9, #CTL_W]
@@ -861,6 +1006,300 @@ tp_get_nthreads:
         ret
         .size tp_get_nthreads, . - tp_get_nthreads
 
+// ----------------------------------------------------------------------------
+// uint32 tp_get_gen(void)    generation of the last published job (main only)
+// ----------------------------------------------------------------------------
+        .type tp_get_gen, %function
+tp_get_gen:
+        ADDR    x9, tp_ctl
+        ldr     w0, [x9, #CTL_GEN]
+        ret
+        .size tp_get_gen, . - tp_get_gen
+
+// ============================================================================
+// Diagnostics (own section: --gc-sections drops it from asm-llm). Callable
+// from any thread (the stress driver's watchdog thread). Reads shared words
+// with plain loads: a snapshot, not a consistent cut.
+// ============================================================================
+        .section .text.tpdbg, "ax", %progbits
+
+// void tp_dbg_hex(int fd, uint64 v)      "0x" + 16 hex digits
+        .type tp_dbg_hex, %function
+tp_dbg_hex:
+        stp     x29, x30, [sp, #-48]!
+        mov     x29, sp
+        mov     w9, #'0'
+        strb    w9, [sp, #16]
+        mov     w9, #'x'
+        strb    w9, [sp, #17]
+        mov     x10, #0
+1:      lsr     x11, x1, #60
+        cmp     x11, #10
+        add     x12, x11, #'0'
+        add     x13, x11, #('a' - 10)
+        csel    x11, x12, x13, lo
+        add     x12, sp, #18
+        strb    w11, [x12, x10]
+        lsl     x1, x1, #4
+        add     x10, x10, #1
+        cmp     x10, #16
+        b.lo    1b
+        add     x1, sp, #16
+        mov     x2, #18
+        bl      sys_write_all                   // w0 = fd
+        ldp     x29, x30, [sp], #48
+        ret
+        .size tp_dbg_hex, . - tp_dbg_hex
+
+.macro  DPUT sym
+        mov     w0, w19
+        ADDR    x1, \sym
+        bl      write_cstr
+.endm
+.macro  DU64 reg
+        mov     w0, w19
+        mov     x1, \reg
+        bl      write_u64
+.endm
+.macro  DHEX reg
+        mov     w0, w19
+        mov     x1, \reg
+        bl      tp_dbg_hex
+.endm
+
+// void tp_dbg_dump(int fd)   whole pool state, several lines prefixed "[pool]"
+        .type tp_dbg_dump, %function
+tp_dbg_dump:
+        stp     x29, x30, [sp, #-64]!
+        mov     x29, sp
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        mov     w19, w0
+        ADDR    x20, tp_ctl
+        DPUT    d_gen
+        ldr     w9, [x20, #CTL_GEN]
+        DU64    x9
+        DPUT    d_stop
+        ldr     x9, [x20, #CTL_STOP]
+        DHEX    x9
+        DPUT    d_n
+        ldr     x9, [x20, #CTL_N]
+        DU64    x9
+        DPUT    d_M
+        ldr     x9, [x20, #CTL_M]
+        DU64    x9
+        DPUT    d_K
+        ldr     x9, [x20, #CTL_K]
+        DU64    x9
+        DPUT    d_W
+        ldr     x9, [x20, #CTL_W]
+        DHEX    x9
+        DPUT    d_out
+        ldr     x9, [x20, #CTL_OUT]
+        DHEX    x9
+        DPUT    d_cw
+        ADDR    x21, tp_claim
+        ldr     x22, [x21, #CLAIM_WORD]
+        DHEX    x22
+        DPUT    d_tag
+        lsr     x9, x22, #CW_TAG_SHIFT
+        DU64    x9
+        DPUT    d_type
+        ubfx    x9, x22, #CW_TYPE_BIT, #1
+        DU64    x9
+        DPUT    d_cwM
+        ubfx    x9, x22, #CW_M_SHIFT, #24
+        DU64    x9
+        DPUT    d_next
+        and     x9, x22, #0xFFFFFF
+        DU64    x9
+        DPUT    d_done
+        ldr     x9, [x21, #CLAIM_DONE]
+        DU64    x9
+        DPUT    d_waiters
+        ADDR    x9, tp_waiters
+        ldr     w9, [x9]
+        DU64    x9
+        DPUT    d_jword
+        ADDR    x21, tp_join
+        ldr     w9, [x21, #JOIN_WORD]
+        DU64    x9
+        DPUT    d_jwait
+        ldr     w9, [x21, #JOIN_WAIT]
+        DU64    x9
+        DPUT    d_dbg
+        mov     x9, #A64_TP_DEBUG
+        DU64    x9
+        DPUT    d_static
+        mov     x9, #A64_STATIC_PARTITION
+        DU64    x9
+        DPUT    d_sleep
+        mov     x9, #A64_WORKER_SLEEP
+        DU64    x9
+        DPUT    d_slash
+        mov     x9, #A64_JOIN_SLEEP
+        DU64    x9
+        DPUT    d_nl
+        // per thread
+        ldr     x22, [x20, #CTL_N]
+        cmp     x22, #MAX_THREADS
+        b.ls    1f
+        mov     x22, #MAX_THREADS
+1:      mov     x23, #0
+2:      cmp     x23, x22
+        b.hs    9f
+        DPUT    d_t
+        DU64    x23
+        .if A64_TP_DEBUG
+        ADDR    x24, tp_dbg
+        add     x24, x24, x23, lsl #6
+        ldr     x21, [x24]                      // state word
+        DPUT    d_state
+        and     x9, x21, #0xFF
+        cmp     x9, #ST_DONE_STATIC
+        b.ls    3f
+        mov     x9, #0
+3:      ADDR    x10, d_names
+        ldr     x1, [x10, x9, lsl #3]
+        mov     w0, w19
+        bl      write_cstr
+        DPUT    d_lo
+        ubfx    x9, x21, #8, #28
+        DU64    x9
+        DPUT    d_hi
+        lsr     x9, x21, #36
+        DU64    x9
+        DPUT    d_lgen
+        ldr     w9, [x24, #8]
+        DU64    x9
+        .endif
+        DPUT    d_slot
+        ADDR    x9, tp_done_arr
+        lsl     x10, x23, #DONE_SHIFT
+        ldr     w9, [x9, x10]
+        DU64    x9
+        DPUT    d_nl
+        add     x23, x23, #1
+        b       2b
+9:
+        ldp     x19, x20, [sp, #16]
+        ldp     x21, x22, [sp, #32]
+        ldp     x23, x24, [sp, #48]
+        ldp     x29, x30, [sp], #64
+        ret
+        .size tp_dbg_dump, . - tp_dbg_dump
+
+// uint64 tp_dbg_claims(int fd, uint32 gen, uint64 row)
+// Print every claim-log entry whose tag == gen & 0x7FFF and lo <= row < hi as
+// " claim{tid=T lo=L hi=H gen_at_claim=G}"; returns the number printed.
+        .type tp_dbg_claims, %function
+tp_dbg_claims:
+        stp     x29, x30, [sp, #-64]!
+        mov     x29, sp
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        mov     w19, w0
+        mov     x24, #0                         // count
+        .if A64_TP_DEBUG
+        and     w20, w1, #CW_TAG_MASK
+        mov     x21, x2
+        ADDR    x22, tp_dbg_log
+        mov     x23, #0
+1:      cmp     x23, #DBG_LOG_N
+        b.hs    9f
+        add     x9, x22, x23, lsl #4
+        ldr     w10, [x9, #4]                   // tid | tag << 16
+        lsr     w11, w10, #16
+        cmp     w11, w20
+        b.ne    2f
+        ldp     w11, w12, [x9, #8]              // lo, hi
+        cmp     x21, x11
+        b.lo    2f
+        cmp     x21, x12
+        b.hs    2f
+        add     x24, x24, #1
+        DPUT    c_tid
+        add     x9, x22, x23, lsl #4
+        ldrh    w9, [x9, #4]
+        DU64    x9
+        DPUT    c_lo
+        add     x9, x22, x23, lsl #4
+        ldr     w9, [x9, #8]
+        DU64    x9
+        DPUT    c_hi
+        add     x9, x22, x23, lsl #4
+        ldr     w9, [x9, #12]
+        DU64    x9
+        DPUT    c_gen
+        add     x9, x22, x23, lsl #4
+        ldr     w9, [x9]
+        DU64    x9
+        DPUT    c_end
+2:      add     x23, x23, #1
+        b       1b
+        .else
+        DPUT    c_nodbg
+        .endif
+9:      mov     x0, x24
+        ldp     x19, x20, [sp, #16]
+        ldp     x21, x22, [sp, #32]
+        ldp     x23, x24, [sp, #48]
+        ldp     x29, x30, [sp], #64
+        ret
+        .size tp_dbg_claims, . - tp_dbg_claims
+
+        .section .rodata
+d_gen:    .asciz "[pool] gen="
+d_stop:   .asciz " stop="
+d_n:      .asciz " n="
+d_M:      .asciz " ctl.M="
+d_K:      .asciz " ctl.K="
+d_W:      .asciz " ctl.W="
+d_out:    .asciz " ctl.out="
+d_cw:     .asciz "\n[pool] claim_word="
+d_tag:    .asciz " tag="
+d_type:   .asciz " attn="
+d_cwM:    .asciz " M="
+d_next:   .asciz " next="
+d_done:   .asciz " done_rows="
+d_waiters: .asciz "\n[pool] waiters="
+d_jword:  .asciz " join_word="
+d_jwait:  .asciz " join_wait="
+d_dbg:    .asciz " debug="
+d_static: .asciz " static="
+d_sleep:  .asciz " worker_sleep/join_sleep="
+d_slash:  .asciz "/"
+d_nl:     .asciz "\n"
+d_t:      .asciz "[pool] t"
+d_state:  .asciz " state="
+d_lo:     .asciz " lo="
+d_hi:     .asciz " hi="
+d_lgen:   .asciz " last_gen="
+d_slot:   .asciz " done_slot="
+c_tid:    .asciz " claim{tid="
+c_lo:     .asciz " lo="
+c_hi:     .asciz " hi="
+c_gen:    .asciz " gen_at_claim="
+c_end:    .asciz "}"
+c_nodbg:  .asciz " (claim log needs A64_TP_DEBUG=1)"
+n0:  .asciz "none"
+n1:  .asciz "worker-spinning-for-job"
+n2:  .asciz "worker-sleeping-on-gen-futex"
+n3:  .asciz "claiming"
+n4:  .asciz "computing"
+n5:  .asciz "left-job"
+n6:  .asciz "main-spinning-in-join"
+n7:  .asciz "main-sleeping-in-join"
+n8:  .asciz "exited"
+n9:  .asciz "main-idle"
+n10: .asciz "main-publishing"
+n11: .asciz "static-done-slot-stored"
+        .balign 8
+d_names:
+        .quad   n0, n1, n2, n3, n4, n5, n6, n7, n8, n9, n10, n11
+
         .section .rodata
         .balign 4
 tp_spin_limit:
@@ -882,3 +1321,12 @@ tp_stacks:
         .skip   MAX_THREADS * 8         // mmap'd worker stack bases (0 = none)
 tp_cpuset:
         .skip   CPUSET_BYTES
+        .if A64_TP_DEBUG
+        .balign 128
+tp_dbg:
+        .skip   MAX_THREADS * 64        // per tid: u64 state, u32 last gen
+tp_dbg_logidx:
+        .skip   128
+tp_dbg_log:
+        .skip   DBG_LOG_N * 16
+        .endif

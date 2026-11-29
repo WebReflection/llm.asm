@@ -464,11 +464,72 @@ TP_STRESS_BIN  := $(if $(filter tiny,$(TP_SPIN)),$(A64_TINY),$(A64_BUILD))/tp_st
 $(A64_BUILD)/tp_stress.o: $(A64_DIR)/tests/tp_stress.s $(A64_DIR)/constants.inc | $(A64_BUILD)
 	$(A64_AS) $(A64_ASFLAGS) $< -o $@
 
-$(A64_BUILD)/tp_stress: $(A64_BUILD)/tp_stress.o $(A64_BUILD)/threads.o $(TP_STRESS_OBJS)
+# The stress binaries link a debug-instrumented pool (A64_TP_DEBUG=1: per-thread
+# state words + claim log, dumped on watchdog / mismatch); asm-llm never does.
+$(A64_BUILD)/threads_dbg.o: $(A64_DIR)/threads.s $(A64_DIR)/constants.inc $(A64_BUILD)/spin.stamp | $(A64_BUILD)
+	$(A64_AS) $(A64_ASFLAGS) $(strip $(A64_SPIN_DEFSYM)) --defsym A64_TP_DEBUG=1 $< -o $@
+
+$(A64_TINY)/threads_dbg.o: $(A64_DIR)/threads.s $(A64_DIR)/constants.inc $(A64_TINY)/spin.stamp | $(A64_TINY)
+	$(A64_AS) $(A64_ASFLAGS) --defsym A64_SPIN_LIMIT=$(A64_TINY_SPIN) --defsym A64_TP_DEBUG=1 $< -o $@
+
+$(A64_BUILD)/tp_stress: $(A64_BUILD)/tp_stress.o $(A64_BUILD)/threads_dbg.o $(TP_STRESS_OBJS)
 	$(A64_LD) $(A64_LDFLAGS) $^ -o $@
 
-$(A64_TINY)/tp_stress: $(A64_BUILD)/tp_stress.o $(A64_TINY)/threads.o $(TP_STRESS_OBJS)
+$(A64_TINY)/tp_stress: $(A64_BUILD)/tp_stress.o $(A64_TINY)/threads_dbg.o $(TP_STRESS_OBJS)
 	$(A64_LD) $(A64_LDFLAGS) $^ -o $@
+
+# Mechanism-isolation variants of the stress driver, for bisecting on hardware:
+#   make test-tp-stress-var TPV=<name> [TP_THREADS=8 TP_SECONDS=30 ...]
+# -> build/a64/tpv/<name>/tp_stress. Every variant is A64_TP_DEBUG=1 except dyn-nodbg.
+#   dyn       default pool (dynamic claiming, both sleep paths)
+#   static    x86 static partition (A64_STATIC_PARTITION=1)
+#   nosleep   dynamic, nobody ever futex-sleeps (pure spin on both sides)
+#   wsleep    dynamic, only workers may sleep (main join spins forever)
+#   jsleep    dynamic, only the main-thread join may sleep (workers spin forever)
+#   <name>-tiny  same with A64_SPIN_LIMIT=2 (sleep paths taken almost always)
+#   dyn-nodbg default pool without debug instrumentation
+TPV            ?= dyn
+TPV_DEFS_dyn       :=
+TPV_DEFS_static    := A64_STATIC_PARTITION=1
+TPV_DEFS_nosleep   := A64_WORKER_SLEEP=0 A64_JOIN_SLEEP=0
+TPV_DEFS_wsleep    := A64_JOIN_SLEEP=0
+TPV_DEFS_jsleep    := A64_WORKER_SLEEP=0
+TPV_BASE           := dyn static nosleep wsleep jsleep
+$(foreach n,$(TPV_BASE),$(eval TPV_DEFS_$(n)-tiny := $(TPV_DEFS_$(n)) A64_SPIN_LIMIT=$(A64_TINY_SPIN)))
+TPV_NAMES          := $(TPV_BASE) $(addsuffix -tiny,$(TPV_BASE)) dyn-nodbg
+
+.PHONY: tp-stress-vars test-tp-stress-var tp-stress-plant test-tp-stress-plant
+
+$(A64_BUILD)/tpv/dyn-nodbg/threads.o: $(A64_DIR)/threads.s $(A64_DIR)/constants.inc
+	mkdir -p $(@D)
+	$(A64_AS) $(A64_ASFLAGS) $< -o $@
+
+$(A64_BUILD)/tpv/%/threads.o: $(A64_DIR)/threads.s $(A64_DIR)/constants.inc
+	mkdir -p $(@D)
+	$(A64_AS) $(A64_ASFLAGS) --defsym A64_TP_DEBUG=1 $(foreach d,$(TPV_DEFS_$*),--defsym $(d)) $< -o $@
+
+$(A64_BUILD)/tpv/%/tp_stress: $(A64_BUILD)/tp_stress.o $(A64_BUILD)/tpv/%/threads.o $(TP_STRESS_OBJS)
+	$(A64_LD) $(A64_LDFLAGS) $^ -o $@
+
+tp-stress-vars: $(foreach n,$(TPV_NAMES),$(A64_BUILD)/tpv/$(n)/tp_stress)
+
+test-tp-stress-var: $(A64_BUILD)/tpv/$(TPV)/tp_stress
+	$(A64_RUN) $< $(TP_RUN_ARGS)
+
+# Planted concurrency bugs (aarch64/tests/plant_bugs.py patches a copy of
+# threads.s per bug; debug-instrumented): build/a64/plant/<bug>/tp_stress.
+#   make tp-stress-plant ; make test-tp-stress-plant PLANT=<bug> [TP_*=...]
+#   python3 aarch64/tests/plant_bugs.py --list
+PLANT          ?= b13_claim_trusts_ctl_M
+PLANT_PY       := $(A64_DIR)/tests/plant_bugs.py
+
+tp-stress-plant: $(A64_BUILD)/tp_stress.o $(TP_STRESS_OBJS)
+	$(PYTHON) $(PLANT_PY) --build --src $(A64_DIR)/threads.s --out $(A64_BUILD)/plant \
+		--as "$(A64_AS) $(A64_ASFLAGS)" --ld "$(A64_LD) $(A64_LDFLAGS)" \
+		--objs "$(A64_BUILD)/tp_stress.o $(TP_STRESS_OBJS)"
+
+test-tp-stress-plant: tp-stress-plant
+	$(A64_RUN) $(A64_BUILD)/plant/$(PLANT)/tp_stress $(TP_RUN_ARGS)
 
 TP_RUN_ARGS = -t $(TP_THREADS) -s $(TP_SECONDS) -i $(TP_ITERS) -m $(TP_MIX) -z $(TP_SIZE) \
               -p $(TP_PAUSE_US) -P $(TP_PAUSE_EVERY) -r $(TP_REINIT) -S $(TP_SEED) $(TP_ARGS)

@@ -338,49 +338,66 @@ RMWs on one location are totally ordered and never lose updates.
 `g_fp16_scales`, `g_ctx`), plain stores of `W x out M K chunk`,
 `CLAIM_WORD = G<<32`, `CLAIM_DONE = 0`, then `ldaddal gen` (G-1 -> G).
 
-**1. Publish -> participant start.** A worker's `ldar gen` that returns G
-synchronises with main's `ldaddal`; its later plain loads of `stop`, the
-fields, `chunk`, and its `ldar CLAIM_WORD` therefore see job G's values (or,
-for `CLAIM_WORD`, a later value in coherence order: a claim by someone else
-for G, or a newer job's tag). The range functions' input loads are after
-that too. Main itself is the writer (program order).
+**Fix 1 (found on Apple M5 hardware; the version in commit 5db362a was wrong).**
+The first claiming protocol read `M` and `chunk` from `tp_ctl` with plain
+loads right after the `ldar gen` that returned G, and main published the
+claim word with a plain store. A worker that latched G but arrived late
+(main had finished G without it: M_G = 0, or the others drained it) could
+then see job G+1's `M`/`chunk` while its `ldar CLAIM_WORD` still returned G's
+final word `(G<<32)|next` with `next >= M_G`. Since `next < M_{G+1}`, its
+`casal` on the OLD word succeeded: it computed rows of "job G" using G+1's
+fields with no synchronisation on G+1's inputs (wrong bytes, e.g. the first
+head of an attention job), and added them to `CLAIM_DONE` after main had reset
+it for G+1, so the count overshot M and the join never finished (watchdog,
+matmul jobs: the chunk >= 16 makes the stale range large). qemu could not show
+it: on a TSO host the window is the few instructions between main's `M` store
+and its claim-word store. Widening exactly that window
+(`plant_bugs.py b13w_claim_trusts_ctl_M_widened`) reproduces both the hang
+(`done_rows=26 M=21` in the dump) and the attention mismatch under qemu
+within seconds, while the fixed protocol with the same delay passes
+(`b13w_fixed_widened`); `b13_claim_trusts_ctl_M` is the unwidened bug.
 
-**2. Claim exclusivity.** A chunk is claimed only by a successful `casal`
-on `CLAIM_WORD` from `(G<<32)|next` to `(G<<32)|(next+chunk)` with
-`next < M`. The CAS is atomic, so each `next` value is claimed by exactly
-one thread; consecutive successful claims tile `[0, M)` with chunks (the last
-clipped to M); when `next >= M` nobody claims. The tag check (`gen` field
-== the participant's latched G) means a participant that latched G can claim
-only rows of G: once main has republished `CLAIM_WORD = (G+1)<<32` the CAS
-fails (compares the full 64-bit word) and the stale participant leaves.
-`next` stays below 2^32 because `M < 2^31` (callers: at most 151936).
+Fixed protocol: the claim word is self-describing,
+`[63:49] tag = G & 0x7FFF | [48] attention | [47:24] M | [23:0] next`
+(jobs with M >= 2^23 run on the caller), and main publishes it with `stlr`
+AFTER the job fields, `CLAIM_DONE = 0` and all inputs, then bumps `gen`.
 
-**3. Fields read by a claimant are job G's.** A participant reads `M`/
-`chunk` before claiming and `W x out K` after a successful claim of G. Main
-writes job G+1's fields only after its join observed `CLAIM_DONE == M_G`
-(acquire), which requires this participant's `ldaddal` for its chunk (a
-release, program-ordered after all of its field loads). So no field store
-of G+1 can be visible to those loads. A participant whose claim fails may
-have read newer fields; it discards them.
+**1. Publish -> claimant.** A claimant trusts nothing but the claim word.
+It takes M, the type (hence the chunk; any chunk >= 1 tiles correctly) and
+`next` from a word it read, and reads the job fields only AFTER its `casal`
+succeeded. That `casal` read a value in the release chain headed by main's
+`stlr` publish of the job (every claim is a `casal`: acquire read, release
+write), so the fields, `CLAIM_DONE = 0` and the inputs of THAT job are
+visible. The `ldar gen` is only a wake-up signal now; nothing is read on its
+authority except `stop`.
+
+**2. Claim exclusivity and liveness of the job.** A `casal` from
+`(T|M|next)` to `(T|M|next+chunk)` with `next < M` succeeds for exactly one
+thread per `next`; successful claims tile `[0, M)`. A successful claim implies
+the job is unfinished (those rows were unclaimed), so main is still inside
+that job's join and cannot touch its fields or `CLAIM_DONE`. This holds even
+under ABA (a word identical to an old one): the claim is then simply a claim
+of the CURRENT job, with the current job's fields (1). The tag check is only
+an early exit for stale threads; correctness does not depend on it (planted
+b9, which removes it, is therefore harmless now).
+
+**3. Fields read by a claimant are its job's.** Main writes the next job's
+fields only after its join saw `CLAIM_DONE == M`, which needs this claimant's
+release add, program-ordered after its field loads.
 
 **4. Completion -> main join (airtight).** Each claimant, after the range
 function wrote its rows, executes `ldaddal CLAIM_DONE += rows` (release).
-Main returns only after `ldar CLAIM_DONE == M` (acquire). By (2) the chunks
-are disjoint and cover `[0, M)`, and only completed chunks are added, so
-`CLAIM_DONE == M` implies every chunk was claimed AND completed; the
-`ldar` reading M reads the LAST of those RMWs (they are the only writers
-after main's reset and the counter only grows). Each increment is an
-`ldaddal`: its read half is an acquire of the previous increment and its
-write half a release, so the RMW chain transmits happens-before from every
-claimant's release to main's acquire: all output writes happen before main
-returns.
-Write-after-read: a claimant's input and field loads are before its release
-increment, main's next input/field writes after its acquire. Main's own
-chunks are counted the same way. A worker that never woke for job G (or woke
-late) claims nothing, writes nothing, and is not waited for: this is what
-removes the "wait for the slowest thread" coupling. In static mode (per-tid
-ranges, `stlr done[t]=G` / `ldar` per slot, as in the pre-claiming design)
-main waits for every worker; edges are the same pairs.
+Main returns only after `ldar CLAIM_DONE == M`. By (2) chunks are disjoint and
+cover `[0, M)`, and only completed chunks are added, so `CLAIM_DONE == M`
+implies every chunk was claimed and completed. The `ldar` reading M reads the
+last of these RMWs (they are the only writers after main's reset, which is
+ordered before them by the `stlr` publish, and the counter only grows); each
+increment is an `ldaddal` (acquire read of the previous one, release write),
+so the chain carries happens-before from every claimant to main. No add can
+belong to an older job: an add follows a successful claim of the job it is
+counted in (2), and that job cannot end before the add. The pre-fix protocol
+broke exactly this (fix 1). A worker that never woke for a job claims nothing
+and is not waited for. Static mode keeps per-tid `stlr done[t] = G` / `ldar`.
 
 **5. Never a job twice / never a stale job.** A worker latches `my_gen = G`
 from the `ldar gen` that started it and acts only when `gen != my_gen`; `gen`
@@ -458,6 +475,27 @@ worker; thread creation orders them before the child's first instruction
 (the guarantee pthread_create relies on). After a partial spawn failure `n`
 is lowered with a plain store, read by running workers only after a later
 publish (edge 1). x86 leaks the stack of a failed clone; A64 unmaps it.
+
+### Diagnostics and isolation builds (after the hardware failures)
+
+- Stress binaries link `A64_TP_DEBUG=1` pools: per-thread state word
+  (spinning-for-job / sleeping-on-gen / claiming / computing [lo,hi) / left-job
+  / main-spinning-in-join / main-sleeping-in-join / exited ...), last latched
+  generation, and a 4096-entry claim log `{gen, tid, tag, lo, hi}`. Cost: one
+  plain store per state change (not per poll), one `ldadd` + two stores per
+  claim. `asm-llm` never links them; `.text.tpdbg` is garbage-collected.
+- `tp_stress` watchdog / mismatch / late-write paths print the job, the
+  whole pool state (`tp_dbg_dump`) and, for a mismatch, the differing word
+  classified as poison / adjacent-job value / other, plus the claim-log
+  entries that covered the differing row. Arenas alternate between two pairs
+  so each job's output is re-verified after the next job (late writes).
+- `stage=` in the watchdog line: 1 in tp_shutdown (re-init), 2 in tp_init,
+  3 inside a job, 4 final shutdown. `last_type=`: 1 matmul, 2 attention.
+- Isolation variants `make test-tp-stress-var TPV=...`: `dyn`, `static`,
+  `nosleep`, `wsleep`, `jsleep`, each also `-tiny`, and `dyn-nodbg`;
+  switches `A64_WORKER_SLEEP=0`, `A64_JOIN_SLEEP=0`.
+- Planted bugs: `aarch64/tests/plant_bugs.py`, `make tp-stress-plant`,
+  `make test-tp-stress-plant PLANT=<name>`.
 
 ### Kernel precondition found by the stress driver
 

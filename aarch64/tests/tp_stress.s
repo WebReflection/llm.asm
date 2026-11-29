@@ -29,6 +29,14 @@
 //       thread asleep forever) and exits 4. It uses nanosleep, not signals:
 //       a signal would interrupt the stuck futex_wait and the pool's re-check
 //       loop would then "recover", hiding the bug.
+// Diagnostics (see DESIGN.md phase 4): arenas alternate between two pairs per
+// job, so after job j passes, the pair of job j-1 is compared AGAIN (catches a
+// late write into a job that already returned). On a mismatch / late write /
+// watchdog the driver prints the job parameters, the pool state
+// (tp_dbg_dump: words, claim word, per-thread state with A64_TP_DEBUG=1) and,
+// for a mismatch, the differing 32-bit word classified as
+// poison (never written) / adjacent-job-value / other, plus the claim-log
+// entries (thread, chunk) that covered the differing row.
 // Output: one summary line on stdout; on a mismatch, the job index and its
 // parameters on stderr and exit code 1. Usage errors: exit 2. Pool spawned
 // fewer threads than asked: exit 3. Watchdog: exit 4.
@@ -46,6 +54,7 @@
         .equ    Q_POOL,         (64 << 10)      // bytes of random q floats
         .equ    ARENA,          (128 << 10)     // output arena (x2: test, ref)
         .equ    GUARD,          256
+        .equ    JREC_Q,         20              // quads j_index .. j_gen (checked at the end)
         .equ    MAX_KB_SMALL,   4               // K <= 128
         .equ    MAX_KB_LARGE,   16              // K <= 512
         .equ    MAX_M_LARGE,    2048
@@ -240,14 +249,15 @@ _start:
         bl      sys_mmap_anon
         tbnz    x0, #63, .Lerr_mem
         STQ     x0, p_q
-        mov     x0, #ARENA
+        ADDR    x19, pair_a                     // pair_a[2], pair_b[2]
+        mov     x20, #0
+5:      mov     x0, #ARENA
         bl      sys_mmap_anon
         tbnz    x0, #63, .Lerr_mem
-        STQ     x0, p_a
-        mov     x0, #ARENA
-        bl      sys_mmap_anon
-        tbnz    x0, #63, .Lerr_mem
-        STQ     x0, p_b
+        str     x0, [x19, x20, lsl #3]          // pair_a[0], pair_a[1], pair_b[0], pair_b[1]
+        add     x20, x20, #1
+        cmp     x20, #4
+        b.lo    5b
 
         // W bytes: (r & 0xBF) per byte -> int8 in [0,63] U [-128,-65], and every
         // fp16 / fp32 scale read from it is finite.
@@ -284,6 +294,8 @@ _start:
         STQ     xzr, n_reinit
         STQ     xzr, n_pause
         STQ     xzr, prev_hi
+        ADDR    x9, pair_hi
+        stp     xzr, xzr, [x9]
 
         bl      arm_watchdog
         bl      sys_clock_ns
@@ -336,6 +348,21 @@ _start:
 3:      mov     x10, #3
         STQ     x10, stage                      // 3 = in a job
         STQ     x28, j_index
+        and     x11, x28, #1                    // arena pair of this job
+        ADDR    x12, pair_a
+        ldr     x13, [x12, x11, lsl #3]
+        STQ     x13, p_a
+        add     x12, x12, #16                   // pair_b
+        ldr     x13, [x12, x11, lsl #3]
+        STQ     x13, p_b
+        eor     x10, x11, #1
+        ldr     x13, [x12, x10, lsl #3]
+        STQ     x13, p_b_other                  // previous job's reference arena
+        ADDR    x12, pair_hi
+        ldr     x13, [x12, x11, lsl #3]
+        STQ     x13, prev_hi
+        ldr     x13, [x12, x10, lsl #3]
+        STQ     x13, hi_other
         LDQ     x9, o_mix
         cmp     x9, #1
         b.eq    5f
@@ -353,6 +380,14 @@ _start:
         add     x10, x10, #1
         STQ     x10, n_attn
 7:
+        // remember this pair's extent, then re-check the PREVIOUS job's pair
+        and     x11, x28, #1
+        ADDR    x12, pair_hi
+        LDQ     x13, prev_hi
+        str     x13, [x12, x11, lsl #3]
+        cbz     x28, 8f
+        bl      post_check
+8:      bl      save_jrec                       // jprev = this job's record
         add     x28, x28, #1
         STQ     x28, n_jobs
 
@@ -462,6 +497,11 @@ arm_watchdog:
         PUTKV   2, k_type, j_type
         PUTKV   2, k_stage, stage
         PUTS    2, msg_nl
+        PUTS    2, msg_wd_job
+        bl      print_params                    // the job in progress (stage 3)
+        PUTS    2, msg_nl
+        mov     x0, #2
+        bl      tp_dbg_dump
         mov     x0, #4
         bl      sys_exit_group
 
@@ -584,6 +624,8 @@ job_matmul:
         mov     x3, x20
         mov     x4, x21
         bl      tp_matmul_q8_0
+        bl      tp_get_gen
+        STQ     x0, j_gen
 
         bl      compare_arenas
 
@@ -715,6 +757,8 @@ job_attn:
         mov     x2, x28
         mov     x3, x20
         bl      tp_gqa_attn
+        bl      tp_get_gen
+        STQ     x0, j_gen
 
         bl      compare_arenas
 
@@ -838,9 +882,60 @@ fill32:
 
 // compare_arenas: A vs B over [0, j_hi). On a difference: report, exit 1.
 compare_arenas:
+        stp     x29, x30, [sp, #-16]!
+        mov     x29, sp
         LDQ     x0, p_a
         LDQ     x1, p_b
         LDQ     x2, j_hi
+        bl      cmp_region
+        tbnz    x0, #63, 9f
+        STQ     xzr, j_late
+        b       report_mismatch
+9:      ldp     x29, x30, [sp], #16
+        ret
+
+// post_check: the previous job's pair (A_other vs B_other over hi_other)
+// must still be identical: catches writes into a job after it returned.
+post_check:
+        stp     x29, x30, [sp, #-16]!
+        mov     x29, sp
+        and     x11, x28, #1
+        eor     x11, x11, #1
+        ADDR    x12, pair_a
+        ldr     x0, [x12, x11, lsl #3]
+        add     x12, x12, #16
+        ldr     x1, [x12, x11, lsl #3]
+        LDQ     x2, hi_other
+        bl      cmp_region
+        tbnz    x0, #63, 9f
+        // report as the PREVIOUS job, comparing against its own pair
+        mov     x19, x0                         // diff offset
+        and     x11, x28, #1
+        eor     x10, x11, #1
+        ADDR    x12, pair_a
+        ldr     x13, [x12, x10, lsl #3]
+        STQ     x13, p_a
+        add     x12, x12, #16
+        ldr     x13, [x12, x10, lsl #3]
+        STQ     x13, p_b
+        ldr     x13, [x12, x11, lsl #3]
+        STQ     x13, p_b_other                  // the job after it
+        ADDR    x12, pair_hi
+        ldr     x13, [x12, x11, lsl #3]
+        STQ     x13, hi_other
+        LDQ     x14, j_racy
+        bl      load_jprev                      // j_* = previous job's record
+        STQ     x14, j_racy
+        mov     x0, x19
+        mov     x10, #1
+        STQ     x10, j_late
+        b       report_mismatch
+9:      ldp     x29, x30, [sp], #16
+        ret
+
+// cmp_region(x0 A, x1 B, x2 bytes) -> x0 = first differing byte offset, or -1.
+// Sets j_racy if the differing 16-byte chunk compares equal on a re-read.
+cmp_region:
         mov     x3, #0
 1:      cmp     x3, x2
         b.hs    9f
@@ -853,32 +948,44 @@ compare_arenas:
         b.ne    2f
         add     x3, x3, #16
         b       1b
-9:      ret
-2:      add     x5, x3, #16                     // rescan this 16-byte chunk
-        STQ     x3, j_diff
+9:      mov     x0, #-1
+        ret
+2:      add     x5, x3, #16
+        mov     x10, x3
         STQ     xzr, j_racy
-21:     ldrb    w4, [x0, x3]                    // first differing byte
+21:     ldrb    w4, [x0, x3]
         ldrb    w6, [x1, x3]
         cmp     w4, w6
         b.ne    3f
         add     x3, x3, #1
         cmp     x3, x5
         b.lo    21b
-        // The chunk compared unequal but is equal now: something is still
-        // writing the arena (e.g. a worker the join did not wait for).
-        mov     x10, #1
-        STQ     x10, j_racy
-        LDQ     x3, j_diff
-        ldrb    w4, [x0, x3]
-        ldrb    w6, [x1, x3]
-3:      STQ     x3, j_diff
-        STQ     x4, j_got
-        STQ     x6, j_want
-        b       report_mismatch
+        mov     x11, #1                         // equal now: a concurrent writer
+        STQ     x11, j_racy
+        mov     x3, x10
+3:      mov     x0, x3
+        ret
 
-// ----------------------------------------------------------------------------
-report_mismatch:
-        PUTS    2, msg_mismatch
+// save_jrec / load_jprev: copy the j_* record (JREC_Q quads)
+save_jrec:
+        ADDR    x9, j_index
+        ADDR    x10, jprev
+        b       1f
+load_jprev:
+        ADDR    x9, jprev
+        ADDR    x10, j_index
+1:      mov     x11, #0
+2:      ldr     x12, [x9, x11, lsl #3]
+        str     x12, [x10, x11, lsl #3]
+        add     x11, x11, #1
+        cmp     x11, #JREC_Q
+        b.lo    2b
+        ret
+
+// print_params: " type=... threads=... <job parameters> out_off=... gen=..."
+print_params:
+        stp     x29, x30, [sp, #-16]!
+        mov     x29, sp
         PUTKV   2, k_job, j_index
         LDQ     x9, j_type
         cmp     x9, #1
@@ -900,14 +1007,109 @@ report_mismatch:
 2:      PUTKV   2, k_out, j_off
         PUTKV   2, k_end, j_end
         PUTKV   2, k_hi, j_hi
-        PUTKV   2, k_diff, j_diff
-        PUTKV   2, k_gotb, j_got
-        PUTKV   2, k_wantb, j_want
         PUTKV   2, k_poison, j_poison
-        LDQ     x9, j_racy
-        cbz     x9, 3f
+        PUTKV   2, k_gen, j_gen
+        ldp     x29, x30, [sp], #16
+        ret
+
+// ----------------------------------------------------------------------------
+// report_mismatch(x0 = first differing byte offset in p_a vs p_b). Exit 1.
+// ----------------------------------------------------------------------------
+report_mismatch:
+        mov     x19, x0
+        STQ     x19, j_diff
+        LDQ     x9, j_late
+        cbz     x9, 1f
+        PUTS    2, msg_late
+        b       2f
+1:      PUTS    2, msg_mismatch
+2:      bl      print_params
+        PUTKV   2, k_diff, j_diff
+        // the aligned 32-bit word at the difference
+        and     x20, x19, #~3
+        LDQ     x9, p_a
+        ldr     w21, [x9, x20]                  // got
+        LDQ     x9, p_b
+        ldr     w22, [x9, x20]                  // want
+        PUTS    2, k_gotw
+        mov     x0, #2
+        mov     x1, x21
+        bl      tp_dbg_hex
+        PUTS    2, k_wantw
+        mov     x0, #2
+        mov     x1, x22
+        bl      tp_dbg_hex
+        PUTS    2, k_class
+        LDQ     x9, j_poison
+        cmp     w21, w9
+        b.ne    3f
+        PUTS    2, s_cl_poison
+        b       5f
+3:      LDQ     x9, hi_other
+        cmp     x20, x9
+        b.hs    4f
+        LDQ     x9, p_b_other
+        ldr     w10, [x9, x20]
+        cmp     w21, w10
+        b.ne    4f
+        PUTS    2, s_cl_adj
+        b       5f
+4:      PUTS    2, s_cl_other
+5:
+        // which row / head, and who claimed it
+        LDQ     x10, j_off
+        cmp     x19, x10
+        b.lo    .Lrm_guard
+        LDQ     x9, j_type
+        cmp     x9, #1
+        b.ne    6f
+        LDQ     x11, j_end
+        cmp     x19, x11
+        b.hs    .Lrm_guard
+        sub     x23, x19, x10
+        lsr     x23, x23, #2                    // matmul row
+        PUTS    2, k_row
+        b       .Lrm_claims
+6:      LDQ     x11, j_seq                      // attention: scratch region?
+        LDQ     x12, j_m
+        mul     x13, x11, x12
+        add     x13, x10, x13, lsl #2           // end of scr
+        cmp     x19, x13
+        b.hs    7f
+        sub     x23, x19, x10
+        lsl     x11, x11, #2
+        udiv    x23, x23, x11
+        PUTS    2, k_scrhead
+        b       .Lrm_claims
+7:      LDQ     x10, j_off2
+        cmp     x19, x10
+        b.lo    .Lrm_guard
+        LDQ     x11, j_end
+        cmp     x19, x11
+        b.hs    .Lrm_guard
+        sub     x23, x19, x10
+        LDQ     x11, j_hd
+        lsl     x11, x11, #2
+        udiv    x23, x23, x11
+        PUTS    2, k_outhead
+.Lrm_claims:
+        mov     x0, #2
+        mov     x1, x23
+        bl      write_u64
+        PUTS    2, k_claims
+        mov     x0, #2
+        LDQ     x1, j_gen
+        mov     x2, x23
+        bl      tp_dbg_claims
+        b       8f
+.Lrm_guard:
+        PUTS    2, k_guard
+8:      LDQ     x9, j_racy
+        cbz     x9, 9f
         PUTS    2, msg_racy
-3:      PUTS    2, msg_nl
+9:      PUTS    2, msg_nl
+        mov     x0, #2
+        bl      tp_dbg_dump
         mov     x0, #1
         bl      sys_exit_group
 
@@ -1007,6 +1209,20 @@ msg_watchdog:   .asciz "tp_stress: WATCHDOG no job completed within the watchdog
 k_type:         .asciz " last_type="
 k_stage:        .asciz " stage="                // 1 tp_shutdown, 2 tp_init, 3 job, 4 final shutdown
 msg_mismatch:   .asciz "tp_stress: MISMATCH"
+msg_late:       .asciz "tp_stress: LATE-WRITE (previous job's output changed after it returned)"
+msg_wd_job:     .asciz "tp_stress: job in progress:"
+k_gen:          .asciz " gen="
+k_gotw:         .asciz " got_word="
+k_wantw:        .asciz " want_word="
+k_class:        .asciz " class="
+s_cl_poison:    .asciz "poison(never-written)"
+s_cl_adj:       .asciz "adjacent-job-value(stale-fields-or-inputs?)"
+s_cl_other:     .asciz "other(written-wrong)"
+k_row:          .asciz " row="
+k_scrhead:      .asciz " region=att_scr head="
+k_outhead:      .asciz " region=att_out head="
+k_claims:       .asciz " claimed_by:"
+k_guard:        .asciz " region=guard(outside-output)"
 msg_t_matmul:   .asciz " type=matmul"
 msg_t_attn:     .asciz " type=attn"
 msg_s_nl:       .asciz "s\n"
@@ -1089,3 +1305,15 @@ j_got:          .skip 8
 j_want:         .skip 8
 j_tmp:          .skip 8
 j_racy:         .skip 8
+j_gen:          .skip 8
+jrec_end:                                       // j_index .. j_gen = JREC_Q quads
+jprev:          .skip JREC_Q * 8
+j_late:         .skip 8
+pair_a:         .skip 16
+pair_b:         .skip 16
+pair_hi:        .skip 16
+p_b_other:      .skip 8
+hi_other:       .skip 8
+        .if (jrec_end - j_index) != JREC_Q * 8
+        .error "JREC_Q does not match the j_* record"
+        .endif
