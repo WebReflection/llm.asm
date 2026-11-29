@@ -31,8 +31,8 @@ archive per target was built with `OCI_OUT`; its index lists linux/amd64 and
 linux/arm64. The same build is published as
 `ghcr.io/jpr5/llm.asm:eval-qwen3-0.6b` and `:server-qwen3-0.6b` (one tag per
 target, both platforms), built from the merged code. The arm64 eval image
-was pulled from the registry and run on the M5; the amd64 half was not pulled
-and re-run (the same Dockerfile, built and loaded locally, ran on the EPYC). Known not to
+was pulled from the registry and run on the M5, the amd64 images on the
+EPYC (same output hashes as the native binaries). Known not to
 work: the amd64 image under Docker Desktop's x86 emulation on Apple silicon
 (the engine dies with SIGSEGV); it runs on real x86.
 
@@ -98,8 +98,9 @@ The images carry the weights: about 1.8 GB per platform for Qwen3-1.7B and
 `ghcr.io/jpr5/llm.asm:eval-qwen3-1.7b`, `:server-qwen3-1.7b`,
 `:eval-qwen3-4b` and `:server-qwen3-4b`. The arm64 eval images were pulled
 and run on the M5 (same output hash as the native build), and the arm64
-1.7B server image answered a chat completion there; the amd64 halves were
-not run.
+1.7B server image answered a chat completion there; the amd64 images
+for all three models were pulled and run on the EPYC (same output hashes;
+the server images answered a chat completion).
 
 ## Build
 

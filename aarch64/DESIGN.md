@@ -1239,9 +1239,10 @@ procedure for real weights.
 
 ## Not tested, or open
 
-- The kernel table as shipped on hardware: it was set from the forced-kernel
-  sweeps above after they ran, so the automatic choice with this table is
-  covered by `test-rt-sel-a64` under emulation only.
+- Kernel choice above 32 threads with the shipped table: the automatic
+  choice was confirmed on 32-vCPU instances of Graviton2-5 (table kernel at
+  each threshold, forced-kernel speed, same bytes); 64 threads rest on the
+  forced-kernel sweeps.
 
 - cgroup v1 hosts: the `/proc/self/cgroup` walk is covered there by fake trees
   only. On cgroup v2 it was confirmed on hardware before the merge of
