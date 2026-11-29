@@ -2,7 +2,8 @@
 // threads.s -- AArch64 port of shared/threads.asm: zero-libc clone() + futex()
 // thread pool for matmul_q8_0_range / gqa_attn_range.
 //
-//   tp_init            (x0 = requested n_threads)       -> void
+//   tp_init            (x0 = requested n_threads, 0 = tp_default_threads())
+//                      -> x0 = threads in the pool (as x86)
 //   tp_shutdown        ()                               -> void
 //   tp_matmul_q8_0     (x0 W, x1 x (f32), x2 out (f32), x3 M, x4 K)
 //                      quantize_x_q8_0(x, K) ONCE on the caller, then out[r] for
@@ -10,8 +11,9 @@
 //   tp_gqa_attn        (x0 layer_kv_base, x1 pos, x2 (gqa_ratio << 32) | scale_bits,
 //                       x3 n_heads)
 //                      heads [0, n_heads) via gqa_attn_range(x0, x1, x2, h0, h1)
-//   tp_default_threads ()  -> x0 = tp_usable_cpus() clamped to [1, MAX_THREADS]
-//                      (A64-only helper for main.s's -t default)
+//   tp_default_threads ()  -> x0 = min(32, max(1, tp_usable_cpus() - 1))
+//                      (x86's auto rule, leaving one CPU free); main.s's -t
+//                      default
 //   tp_usable_cpus     ()  -> x0 = min(affinity CPUs, cgroup CPU quota), >= 1
 //   tp_set_cpus        (x0 = n)     test hook: n > 0 overrides tp_usable_cpus
 //   tp_set_cgroup_root (x0 = dir)   test hook: quota files under dir
@@ -260,9 +262,10 @@
 .endm
 
 // ----------------------------------------------------------------------------
-// void tp_init(uint64 n_threads)
-// Clamp to [1, MAX_THREADS] with signed compares (as x86), reset the shared
-// words, spawn tids 1 .. n-1. On a failed mmap/clone at tid k, n becomes k.
+// uint64 tp_init(uint64 n_threads)
+// n = 0: tp_default_threads() (as x86's auto). Clamp to [1, MAX_THREADS] with
+// signed compares (as x86), reset the shared words, spawn tids 1 .. n-1. On a
+// failed mmap/clone at tid k, n becomes k. Returns n (as x86).
 // Must not be called while a pool is running (call tp_shutdown first).
 // ----------------------------------------------------------------------------
         .type tp_init, %function
@@ -272,6 +275,9 @@ tp_init:
         stp     x19, x20, [sp, #16]
         stp     x21, x22, [sp, #32]
 
+        cbnz    x0, 0f
+        bl      tp_default_threads
+0:
         cmp     x0, #1
         b.ge    1f
         mov     x0, #1
@@ -375,6 +381,8 @@ tp_init:
         // publish (acquire on their side), so this plain store is enough.
         str     x21, [x19, #CTL_N]
 .Lti_done:
+        ADDR    x9, tp_ctl
+        ldr     x0, [x9, #CTL_N]
         ldp     x19, x20, [sp, #16]
         ldp     x21, x22, [sp, #32]
         ldp     x29, x30, [sp], #48
@@ -1012,16 +1020,21 @@ tp_gqa_attn:
 
 // ----------------------------------------------------------------------------
 // uint64 tp_default_threads(void)
-// tp_usable_cpus() clamped to [1, MAX_THREADS]: the -t default of main.s.
+// The -t default (no -t, or -t 0) of main.s, x86's auto rule:
+// min(DEFAULT_MAX_THREADS, max(1, tp_usable_cpus() - 1)), as x86 tp_init.
 // ----------------------------------------------------------------------------
         .type tp_default_threads, %function
 tp_default_threads:
         stp     x29, x30, [sp, #-16]!
         mov     x29, sp
         bl      tp_usable_cpus
-        cmp     x0, #MAX_THREADS
+        cmp     x0, #1
+        b.ls    2f
+        sub     x0, x0, #1
+2:
+        cmp     x0, #DEFAULT_MAX_THREADS
         b.ls    1f
-        mov     x0, #MAX_THREADS
+        mov     x0, #DEFAULT_MAX_THREADS
 1:
         ldp     x29, x30, [sp], #16
         ret
@@ -1036,8 +1049,8 @@ tp_default_threads:
 // mount root and in the process's own cgroup directory and each parent named
 // by /proc/self/cgroup; the smallest limit of the readable ones, an
 // unreadable or malformed file = no limit. The mount root is /sys/fs/cgroup
-// unless tp_set_cgroup_root changed it. Affinity unreadable: the quota, or
-// 32 without one. tp_set_cpus(n > 0) replaces the whole result. Computed
+// unless tp_set_cgroup_root changed it. Affinity unreadable: 1 (as x86's
+// sys_detect_cpus). tp_set_cpus(n > 0) replaces the whole result. Computed
 // once, then cached.
 // ----------------------------------------------------------------------------
         .type tp_usable_cpus, %function
@@ -1053,17 +1066,13 @@ tp_usable_cpus:
         stp     x19, x20, [sp, #16]
         bl      tp_affinity_cpus
         mov     x19, x0                         // 0 = unknown
+        cbnz    x19, 2f
+        mov     x19, #1                         // as x86 sys_detect_cpus
+2:
         bl      tp_cgroup_cpus                  // 0 = no limit
-        cbz     x0, 1f
-        cbz     x19, 2f
+        cbz     x0, 3f
         cmp     x0, x19
         csel    x19, x0, x19, lo
-        b       1f
-2:
-        mov     x19, x0
-1:
-        cbnz    x19, 3f
-        mov     x19, #32
 3:
         ADDR    x9, tp_cpus_cache
         str     x19, [x9]

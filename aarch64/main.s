@@ -7,9 +7,10 @@
 //   - the usage banner names the architecture ("pure AArch64 NEON");
 //   - a startup CPU feature check (AT_HWCAP: ASIMDDP + ATOMICS) that prints
 //     msg_err_cpu and exits 4 on CPUs lacking dotprod or LSE.
-//   - default -t (no -t flag) is the number of usable CPUs (affinity mask
-//     and cgroup CPU quota, tp_default_threads) capped at 64, where x86 caps
-//     it at 32; the usage line for -t says so. --cpus <n> (replaces the usable-CPU count),
+//   - default -t (no -t, or -t 0): x86's auto rule, min(32, max(1, U - 1))
+//     with U = usable CPUs (affinity mask and cgroup CPU quota,
+//     tp_default_threads), computed before tp_init for the kernel choice.
+//     --cpus <n> (replaces U),
 //     --cgroup-root <dir> (quota files under dir instead of /sys/fs/cgroup)
 //     and --proc-cgroup <file> (instead of /proc/self/cgroup) are test hooks.
 //   - fast default build only: --kernel <name> forces a Q8 kernel and the
@@ -154,8 +155,7 @@ _start:
         STQ     x10, opt_prompt
         mov     x10, #128
         STQ     x10, opt_max_tok
-        STQ     xzr, opt_threads                // no -t: set after parsing
-        STQ     wzr, opt_t_given
+        STQ     xzr, opt_threads                // 0 = auto: set after parsing
         mov     x10, #2048
         STQ     x10, opt_ctx_len
         STQ     wzr, opt_think
@@ -204,6 +204,9 @@ _start:
         FLAG    flg_n, .Lchk_t
         NEXTARG
         bl      parse_u64
+        mov     x10, #MAX_GEN_TOKENS            // capacity of CTX_BUF_GEN (as x86)
+        cmp     x0, x10
+        csel    x0, x10, x0, hi
         STQ     x0, opt_max_tok
         b       .Larg_next
 .Lchk_t:
@@ -211,8 +214,6 @@ _start:
         NEXTARG
         bl      parse_u64
         STQ     x0, opt_threads
-        mov     w10, #1
-        STQ     w10, opt_t_given
         b       .Larg_next
 .Lchk_c:
         FLAG    flg_c, .Lchk_think
@@ -340,16 +341,16 @@ _start:
 
         // Usable CPUs (affinity mask and cgroup CPU quota; --cpus,
         // --cgroup-root and --proc-cgroup are test hooks). They set the
-        // pool's spin budgets and, without -t, the thread count: default -t =
-        // usable CPUs clamped to [1, MAX_THREADS]. See DESIGN.md.
+        // pool's spin budgets and, without -t or with -t 0, the thread count:
+        // tp_default_threads (x86's auto rule, max 32). See DESIGN.md.
         LDQ     x0, opt_cpus
         bl      tp_set_cpus
         LDQ     x0, opt_cg_root
         bl      tp_set_cgroup_root
         LDQ     x0, opt_proc_cg
         bl      tp_set_proc_cgroup
-        LDQ     w0, opt_t_given
-        cbnz    w0, 1f
+        LDQ     x0, opt_threads
+        cbnz    x0, 1f
         bl      tp_default_threads
         STQ     x0, opt_threads
 1:
@@ -403,6 +404,7 @@ _start:
         // Start thread pool
         LDQ     x0, opt_threads
         bl      tp_init
+        STQ     x0, opt_threads                 // threads in the pool (as x86)
 
         ADDR    x23, g_ctx
         LDQ     w10, opt_worker
@@ -1098,7 +1100,7 @@ worker_main:
         STQ     xzr, g_chat_pos
 
         // READY: {u32 version, vocab, max_seq, max_prompt, max_gen, eos1,
-        //         eos2, threads (raw -t), pool threads}
+        //         eos2, threads (as threads=), pool threads}
         ADDR    x24, w_tx
         mov     w10, #W_VERSION
         str     w10, [x24, #8]
@@ -1674,7 +1676,7 @@ msg_usage:
         .ascii "  -m <path>            Path to .asmbin model (required)\n"
         .ascii "  -p <prompt>          Prompt text (default: Hello!)\n"
         .ascii "  -n <max_tokens>      Max generated tokens (default: 128)\n"
-        .ascii "  -t <threads>         Thread count (default: usable CPUs, max 64)\n"
+        .ascii "  -t <threads>         Thread count (default: auto)\n"
         .ascii "  -c <ctx_len>         Max context / KV cache length (default: 2048)\n"
         .ascii "  --chat               Interactive multi-turn chat (preserves KV-cache)\n"
         .ascii "  --think              Enable Qwen3 <think> reasoning mode\n"
@@ -1713,7 +1715,6 @@ opt_chat:         .skip 4
 opt_has_prompt:   .skip 4
 opt_print_toks:   .skip 4
 opt_worker:       .skip 4
-opt_t_given:      .skip 4
         .balign 8
 tm_prefill_start: .skip 8
 tm_prefill_end:   .skip 8
