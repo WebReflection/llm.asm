@@ -390,6 +390,40 @@ a64-objs: $(A64_OBJS)
 a64-variants: $(A64_VAR_LLM) $(A64_VAR_BENCH) $(A64_VAR_KT)
 q8-bench-a64: $(A64_VAR_BENCH)
 
+# Tunable kernel (Q8_VARIANT=0, knobs in matmul.s "Tunable build"); several
+# names coexist, only matmul.o is per name:
+#   make tune-a64 TUNE_NAME=r1-pf512 TUNE="Q8T_R=1 Q8T_LEGACYPF=0 Q8T_PFD=512"
+#   -> build/a64/tune/<name>/{asm-llm,q8_bench} (+ kt_a64 via tune-kt-a64)
+TUNE_NAME   ?= default
+TUNE        ?=
+A64_TDIR    := $(A64_BUILD)/tune/$(TUNE_NAME)
+TUNE_DEFSYM := --defsym A64_EXACT=0 --defsym Q8_VARIANT=0 $(foreach d,$(TUNE),--defsym $(d))
+
+.PHONY: tune-a64 tune-kt-a64
+
+$(A64_TDIR)/tune.stamp: FORCE
+	@mkdir -p $(A64_TDIR)
+	@echo '$(strip $(TUNE_DEFSYM))' | cmp -s - $@ || echo '$(strip $(TUNE_DEFSYM))' > $@
+
+$(A64_TDIR)/matmul.o: $(A64_MM_DEPS) $(A64_TDIR)/tune.stamp
+	$(A64_AS) $(A64_ASFLAGS) $(TUNE_DEFSYM) $< -o $@
+
+$(A64_TDIR)/matmul_t.o: $(A64_TDIR)/matmul.o
+	$(A64_OBJCOPY) $(KT_GLOBALS) $< $@
+
+$(A64_TDIR)/asm-llm: $(subst @MM@,$(A64_TDIR)/matmul.o,$(A64_P1_TMPL))
+	$(A64_LD) $(A64_P1_LDFLAGS) $^ -o $@
+
+$(A64_TDIR)/q8_bench: $(A64_BUILD)/q8_bench.o $(A64_BUILD)/syscalls.o $(A64_TDIR)/matmul.o
+	$(A64_LD) $(A64_LDFLAGS) $^ -o $@
+
+$(A64_TDIR)/kt_a64: $(A64_BUILD)/kt_a64.o $(A64_BUILD)/syscalls.o $(A64_BUILD)/math.o $(A64_TDIR)/matmul_t.o
+	$(A64_LD) $(A64_LDFLAGS) $^ -o $@
+
+tune-a64: $(A64_TDIR)/asm-llm $(A64_TDIR)/q8_bench
+	@echo "tune-a64: $(A64_TDIR) [$(strip $(TUNE))]"
+tune-kt-a64: $(A64_TDIR)/kt_a64
+
 check-a64: $(A64_TARGET)
 	ls -la $(A64_TARGET)
 	file $(A64_TARGET)
@@ -414,6 +448,13 @@ check-a64-clang-fast: | $(A64_BUILD)
 		$(A64_CLANG) --target=aarch64-linux-gnu -march=armv8.2-a+dotprod -I$(A64_DIR) \
 			-Wa,-defsym,A64_EXACT=0 -Wa,-defsym,Q8_VARIANT=$$v -c $(A64_DIR)/matmul.s \
 			-o $(A64_BUILD)/clang/matmul-v$$v.o; \
+	done
+	@set -e; for c in $(TUNE_TESTS); do \
+		echo "clang -c $(A64_DIR)/matmul.s (tunable $$c)"; \
+		$(A64_CLANG) --target=aarch64-linux-gnu -march=armv8.2-a+dotprod -I$(A64_DIR) \
+			-Wa,-defsym,A64_EXACT=0 -Wa,-defsym,Q8_VARIANT=0 \
+			$$(echo $${c#*/} | tr , '\n' | sed 's/^/-Wa,-defsym,/') -c $(A64_DIR)/matmul.s \
+			-o $(A64_BUILD)/clang/matmul-tune.o; \
 	done
 	@echo "check-a64-clang-fast: all fast variants assemble with clang"
 
@@ -697,6 +738,36 @@ test-fast-e2e-a64: $(A64_EXACT_TARGET) $(A64_FAST_TARGET) $(GOLDEN_E2E_DEP)
 		--golden $(GOLDEN_E2E) --filter "$(E2E)" --timeout $(E2E_TIMEOUT) $(if $(E2E_JOBS),-j $(E2E_JOBS))
 
 test-fast-a64: test-fast-kernels-a64 test-fast-e2e-a64
+
+# Tunable kernel: name/knob,knob,... ; each config is checked by fast_kernels.py
+# (parts A and B) for byte-identity with V2 (A2) or V19 (A5). The tunables
+# that name a variant must also assemble to that variant's exact .text.
+TUNE_TESTS ?= r1-none/Q8T_LEGACYPF=0 \
+              r1-pf/Q8T_LEGACYPF=0,Q8T_PFD=512,Q8T_PFHINT=2,Q8T_PFSTEP=128,Q8T_PFSCALE=1,Q8T_PFNEXT=1,Q8T_UNROLL=8 \
+              r2/Q8T_R=2,Q8T_PFD=256,Q8T_PFHINT=1,Q8T_PFNEXT=1 \
+              r2-u8/Q8T_R=2,Q8T_PFD=1024,Q8T_PFSTEP=128,Q8T_PFSCALE=1,Q8T_UNROLL=8,Q8T_LEGACYPF=0,Q8T_R1_PFD=512 \
+              r4-u8/Q8T_R=4,Q8T_PFD=1024,Q8T_PFHINT=3,Q8T_PFSCALE=1,Q8T_PFNEXT=1,Q8T_PFNEXT_BYTES=512,Q8T_UNROLL=8,Q8T_R1_PFSCALE=1,Q8T_R1_PFNEXT=1 \
+              a5-r1/Q8T_ARITH=5,Q8T_LEGACYPF=0,Q8T_PFD=512,Q8T_PFSCALE=1,Q8T_UNROLL=8 \
+              a5-r2-u8/Q8T_ARITH=5,Q8T_R=2,Q8T_PFD=512,Q8T_PFNEXT=1,Q8T_UNROLL=8 \
+              a5-r4/Q8T_ARITH=5,Q8T_R=4,Q8T_PFD=128,Q8T_PFHINT=2,Q8T_PFSCALE=1,Q8T_R1_PFD=256
+TUNE_SAME  := 2/ 15/Q8T_R=2,Q8T_PFD=512,Q8T_PFSCALE=1 16/Q8T_R=4,Q8T_PFD=256,Q8T_PFSCALE=1 \
+              19/Q8T_ARITH=5,Q8T_R=4,Q8T_PFD=256,Q8T_PFSCALE=1
+
+.PHONY: test-tune-a64
+test-tune-a64: $(A64_KT) $(A64_VDIR)/kt_a64-v2 $(A64_VDIR)/kt_a64-v19 \
+               $(foreach v,2 15 16 19,$(A64_VDIR)/matmul-v$(v).o) $(GOLDEN_DEP)
+	@set -e; for c in $(TUNE_SAME); do v=$${c%%/*}; \
+		$(MAKE) --no-print-directory $(A64_BUILD)/tune/same-v$$v/matmul.o TUNE_NAME=same-v$$v TUNE="$$(echo $${c#*/} | tr , ' ')"; \
+		$(A64_OBJCOPY) -O binary -j .text $(A64_BUILD)/tune/same-v$$v/matmul.o $(A64_BUILD)/tune/same-v$$v/text.bin; \
+		$(A64_OBJCOPY) -O binary -j .text $(A64_VDIR)/matmul-v$$v.o $(A64_BUILD)/tune/same-v$$v/text-v.bin; \
+		cmp $(A64_BUILD)/tune/same-v$$v/text.bin $(A64_BUILD)/tune/same-v$$v/text-v.bin; \
+		echo "PASS  tunable [$${c#*/}] assembles to V$$v's .text"; done
+	@set -e; ex=""; for c in $(TUNE_TESTS); do n=test-$${c%%/*}; o=$$(echo $${c#*/} | tr , ' '); \
+		$(MAKE) --no-print-directory tune-kt-a64 TUNE_NAME=$$n TUNE="$$o"; \
+		f=2; case "$$o" in *Q8T_ARITH=5*) f=5;; esac; \
+		ex="$$ex $$n:$$f:$(A64_BUILD)/tune/$$n/kt_a64"; done; \
+	$(PYTHON) $(FAST_PY) --exact-kt $(A64_KT) --var-dir $(A64_VDIR) --variants "2 19" --tuned "$$ex" \
+		--a64-run "$(A64_RUN)" --golden $(GOLDEN)
 
 # Each mutant of matmul.s must make the fast tests fail.
 test-fast-bugs-a64: $(A64_KT) $(A64_EXACT_TARGET) $(A64_BUILD)/kt_a64.o $(A64_COMMON_OBJS) $(GOLDEN_DEP) $(GOLDEN_E2E_DEP)

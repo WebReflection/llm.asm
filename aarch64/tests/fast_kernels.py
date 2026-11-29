@@ -8,6 +8,9 @@ Drivers: the exact golden driver (build/a64/kt_a64, verified byte-exact with
 x86 by test-kernels-a64) and one kt_a64-vN per fast variant (same driver
 source linked with matmul.s assembled with A64_EXACT=0 Q8_VARIANT=N, so every
 call also goes through the AAPCS64 callee-saved check of kt_a64.s).
+--tuned adds drivers of tunable builds (Q8_VARIANT=0, make test-tune-a64): each
+gets every check of its family and must be byte-identical with the first
+listed variant of that family.
 
 Part A, golden inputs. The matmul_q8_0_range records of build/golden whose
 processed rows [r0, r1) contain no weight byte -128 (0x80) are replayed (the
@@ -62,6 +65,23 @@ FILL = b"\xA5\xA5\xA5\x7F"
 U = 2.0 ** -24
 FLT_MAX = struct.unpack("<f", b"\xff\xff\x7f\x7f")[0]
 FAMILY = {1: 1, 2: 2, 15: 2, 16: 2, 19: 5}
+
+
+def fam(v):
+    """Arithmetic family of a variant number or of a tuned config name."""
+    return FAMILY[v] if isinstance(v, int) else TUNED_FAMILY[v]
+
+
+def vname(v):
+    return f"v{v:<3d}" if isinstance(v, int) else v
+
+
+def lead_of(kts, v):
+    """First driver (in command-line order) of v's arithmetic family."""
+    return next(u for u, _ in kts if fam(u) == fam(v))
+
+
+TUNED_FAMILY = {}
 CHUNK = 48 * 1024 * 1024          # max driver input per run (kt_a64 IN_MAX is 96 MiB)
 
 
@@ -281,7 +301,7 @@ def part_a(args, kts, exact_kt):
         results[v] = outs
         maxrel = 0.0
         for c, got in zip(cases, outs):
-            exact_ref = c["exp"] if v == 1 else None
+            exact_ref = c["exp"] if fam(v) == 1 else None
             check_case(rep, c["label"], v, got, c["fill"], c["r0"], c["r1"], c["M"], exact_ref,
                        "exact", c.get("bounds"), f32s(c["exp"]))
             for r in range(c["r0"], c["r1"]) if c["r0"] < c["r1"] else ():
@@ -289,14 +309,14 @@ def part_a(args, kts, exact_kt):
                 if b:
                     d = abs(struct.unpack("<f", got[4 * r:4 * r + 4])[0] - f32s(c["exp"])[r])
                     maxrel = max(maxrel, d / b)
-        lead = min(u for u, _ in kts if FAMILY[u] == FAMILY[v])
+        lead = lead_of(kts, v)
         if lead != v:
             for c, got, ref in zip(cases, outs, results[lead]):
                 if got != ref:
-                    rep.fail(f"v{v} {c['label']}: differs from v{lead} (same arithmetic family)")
+                    rep.fail(f"{vname(v)} {c['label']}: differs from {vname(lead)} (same arithmetic family)")
         st = "PASS" if rep.bad == 0 else "FAIL"
-        extra = "byte-identical with exact" if v == 1 else f"max |diff|/bound {maxrel:.3f}"
-        print(f"{st}  A v{v:<3d} {len(cases):5d} cases  {rep.bad:4d} problems  ({extra})")
+        extra = "byte-identical with exact" if fam(v) == 1 else f"max |diff|/bound {maxrel:.3f}"
+        print(f"{st}  A {vname(v)} {len(cases):5d} cases  {rep.bad:4d} problems  ({extra})")
         for l in rep.lines:
             print(l)
         total_bad += rep.bad
@@ -415,18 +435,18 @@ def part_b(args, kts, exact_kt):
             lab = f"K={m['K']} M={M} fp16={m['fp16']}"
             # single-row results vs exact
             check_case(rep, lab + " singles", v, singles, fill(M), 0, M, M,
-                       m["exact"] if v == 1 else None, "exact", m["bounds"], f32s(m["exact"]))
+                       m["exact"] if fam(v) == 1 else None, "exact", m["bounds"], f32s(m["exact"]))
             for (r0, r1), got in got_by_range.items():
                 check_case(rep, lab + f" rows=[{r0},{r1})", v, got, fill(M), r0, r1, M, singles,
                            "single-row result", None, None)
         singles_by_v[v] = singles_all
-        lead = min(u for u, _ in kts if FAMILY[u] == FAMILY[v])
+        lead = lead_of(kts, v)
         if lead != v:
             for m, a, b in zip(mats, singles_all, singles_by_v[lead]):
                 if a != b:
-                    rep.fail(f"v{v} K={m['K']} M={m['M']}: differs from v{lead} (same arithmetic family)")
+                    rep.fail(f"{vname(v)} K={m['K']} M={m['M']}: differs from {vname(lead)} (same arithmetic family)")
         st = "PASS" if rep.bad == 0 else "FAIL"
-        print(f"{st}  B v{v:<3d} {nrec:5d} calls  {rep.bad:4d} problems")
+        print(f"{st}  B {vname(v)} {nrec:5d} calls  {rep.bad:4d} problems")
         for l in rep.lines:
             print(l)
         total_bad += rep.bad
@@ -438,6 +458,9 @@ def main():
     ap.add_argument("--exact-kt", required=True)
     ap.add_argument("--var-dir", required=True, help="directory with kt_a64-vN")
     ap.add_argument("--variants", default="1 2 15 16 19")
+    ap.add_argument("--tuned", default="",
+                    help="extra drivers 'name:family:path ...' (tunable builds); each must be "
+                         "byte-identical with the first listed driver of its family")
     ap.add_argument("--a64-run", default="")
     ap.add_argument("--golden", required=True)
     ap.add_argument("--seed", type=int, default=20261128)
@@ -449,6 +472,15 @@ def main():
         if v not in FAMILY:
             sys.exit(f"unknown variant {v}")
     kts = [(v, os.path.join(args.var_dir, f"kt_a64-v{v}")) for v in vs]
+    for t in args.tuned.split():
+        name, f, path = t.split(":", 2)
+        if int(f) not in (1, 2, 5):
+            sys.exit(f"bad family in {t}")
+        TUNED_FAMILY[name] = int(f)
+        kts.append((name, path))
+    for v, _ in kts:
+        if not isinstance(v, int) and not any(isinstance(u, int) and fam(u) == fam(v) for u, _ in kts):
+            sys.exit(f"tuned driver {v}: no variant of family {fam(v)} listed to compare with")
     for _, kt in kts + [(0, args.exact_kt)]:
         if not os.path.isfile(kt):
             sys.exit(f"missing driver {kt}")
@@ -457,7 +489,7 @@ def main():
         bad += part_a(args, kts, args.exact_kt)
     if "B" in args.parts:
         bad += part_b(args, kts, args.exact_kt)
-    print(f"{'ALL PASS' if bad == 0 else 'FAILURES'}: fast kernels ({len(vs)} variants), {bad} problems")
+    print(f"{'ALL PASS' if bad == 0 else 'FAILURES'}: fast kernels ({len(kts)} drivers), {bad} problems")
     return 0 if bad == 0 else 1
 
 

@@ -487,7 +487,116 @@ matmul_q8_0_range:
         .set    Q8_ARITH, 2
         .set    Q8_R, 1
         .set    Q8_PFD, 0                       // multi-row: bytes ahead of each weight pointer
-        .if     Q8_VARIANT == 1
+// Memory-walk knobs (only change prefetch / loop shape, never arithmetic).
+// The named variants use the values below; Q8_VARIANT 0 takes them from the
+// Q8T_* symbols (see "Tunable build" below).
+        .set    Q8_PFHINT, 0                    // 0 pldl1keep 1 pldl2keep 2 pldl1strm 3 pldl2strm
+        .set    Q8_PFSTEP, 64                   // weight prefetch every 64 B (2 per 128 B) or 128 B
+        .set    Q8_UNROLL, 4                    // blocks per inner-loop iteration (4 or 8)
+        .set    Q8_N_PFSCALE, 1                 // multi-row: prefetch each row's scales per pass
+        .set    Q8_N_PFNEXT, 0                  // multi-row: prefetch start of the next pass's rows
+        .set    Q8_R1_LEGACY, 1                 // one-row: x86-style prefetch of s_cur + b_q
+        .set    Q8_R1_PFD, 0                    // one-row: software prefetch distance (0 = none)
+        .set    Q8_R1_PFSCALE, 0                // one-row: prefetch the row's scales once
+        .set    Q8_R1_PFNEXT, 0                 // one-row: prefetch start of the next row
+        .set    Q8_PFNEXT_BYTES, 256
+        .if     Q8_VARIANT == 0
+// Tunable build (make tune-a64): every knob from an assemble-time symbol.
+//   Q8T_R 1|2|4 rows per pass       Q8T_ARITH 2|5 (1 at R=1)
+//   Q8T_PFD bytes ahead of each row's weight pointer (0 = no software prefetch)
+//   Q8T_PFHINT 0 l1keep 1 l2keep 2 l1strm 3 l2strm    Q8T_PFSTEP 64|128
+//   Q8T_PFSCALE 0|1 prefetch each row's scale area once per pass
+//   Q8T_PFNEXT 0|1 at pass start prefetch Q8T_PFNEXT_BYTES (256) of each row
+//                  of the next pass
+//   Q8T_LEGACYPF 0|1 x86-style prefetch (s_cur + b_q) in the one-row path
+//   Q8T_UNROLL 4|8 blocks per inner-loop iteration (8 = the 128 B group body
+//                  twice per iteration, odd group count peeled first)
+// At R=1 PFD/PFSCALE/PFNEXT apply to the one-row path. At R>1 the one-row
+// path (leftover rows) keeps the named variants' walk (legacy prefetch only)
+// unless Q8T_R1_PFD / Q8T_R1_PFSCALE / Q8T_R1_PFNEXT are given. Defaults
+// reproduce V2; R=2 PFD=512 PFSCALE=1 is V15, R=4 PFD=256 PFSCALE=1 is V16,
+// and that with ARITH=5 is V19 (identical .text; checked by test-tune-a64).
+// The hint applies to every software prefetch (weights, scales, next pass),
+// not to the legacy one.
+        .ifndef Q8T_R
+        .set    Q8T_R, 1
+        .endif
+        .ifndef Q8T_ARITH
+        .set    Q8T_ARITH, 2
+        .endif
+        .ifndef Q8T_PFD
+        .set    Q8T_PFD, 0
+        .endif
+        .ifndef Q8T_PFHINT
+        .set    Q8T_PFHINT, 0
+        .endif
+        .ifndef Q8T_PFSTEP
+        .set    Q8T_PFSTEP, 64
+        .endif
+        .ifndef Q8T_PFSCALE
+        .set    Q8T_PFSCALE, 0
+        .endif
+        .ifndef Q8T_PFNEXT
+        .set    Q8T_PFNEXT, 0
+        .endif
+        .ifndef Q8T_PFNEXT_BYTES
+        .set    Q8T_PFNEXT_BYTES, 256
+        .endif
+        .ifndef Q8T_LEGACYPF
+        .set    Q8T_LEGACYPF, 1
+        .endif
+        .ifndef Q8T_UNROLL
+        .set    Q8T_UNROLL, 4
+        .endif
+        .if     Q8T_R != 1 && Q8T_R != 2 && Q8T_R != 4
+        .error  "Q8T_R must be 1, 2 or 4"
+        .endif
+        .if     Q8T_ARITH != 1 && Q8T_ARITH != 2 && Q8T_ARITH != 5
+        .error  "Q8T_ARITH must be 1, 2 or 5"
+        .endif
+        .if     Q8T_PFD < 0 || Q8T_PFD > 16384 || (Q8T_PFD % 64) != 0
+        .error  "Q8T_PFD must be a multiple of 64 in [0, 16384]"
+        .endif
+        .if     Q8T_PFHINT < 0 || Q8T_PFHINT > 3
+        .error  "Q8T_PFHINT must be 0..3"
+        .endif
+        .if     Q8T_PFSTEP != 64 && Q8T_PFSTEP != 128
+        .error  "Q8T_PFSTEP must be 64 or 128"
+        .endif
+        .if     Q8T_PFNEXT_BYTES < 64 || Q8T_PFNEXT_BYTES > 16384 || (Q8T_PFNEXT_BYTES % 64) != 0
+        .error  "Q8T_PFNEXT_BYTES must be a multiple of 64 in [64, 16384]"
+        .endif
+        .if     Q8T_UNROLL != 4 && Q8T_UNROLL != 8
+        .error  "Q8T_UNROLL must be 4 or 8"
+        .endif
+        .set    Q8_R, Q8T_R
+        .set    Q8_ARITH, Q8T_ARITH
+        .set    Q8_PFD, Q8T_PFD
+        .set    Q8_PFHINT, Q8T_PFHINT
+        .set    Q8_PFSTEP, Q8T_PFSTEP
+        .set    Q8_UNROLL, Q8T_UNROLL
+        .set    Q8_N_PFSCALE, (Q8T_PFSCALE != 0)
+        .set    Q8_N_PFNEXT, (Q8T_PFNEXT != 0)
+        .set    Q8_R1_LEGACY, (Q8T_LEGACYPF != 0)
+        .if     Q8T_R == 1                      // one-row knobs: the pass knobs at R=1,
+        .set    Q8_R1_PFD, Q8T_PFD              // the named variants' leftover path at R>1,
+        .set    Q8_R1_PFSCALE, (Q8T_PFSCALE != 0)  // unless Q8T_R1_* is given
+        .set    Q8_R1_PFNEXT, (Q8T_PFNEXT != 0)
+        .endif
+        .ifdef  Q8T_R1_PFD
+        .if     Q8T_R1_PFD < 0 || Q8T_R1_PFD > 16384 || (Q8T_R1_PFD % 64) != 0
+        .error  "Q8T_R1_PFD must be a multiple of 64 in [0, 16384]"
+        .endif
+        .set    Q8_R1_PFD, Q8T_R1_PFD
+        .endif
+        .ifdef  Q8T_R1_PFSCALE
+        .set    Q8_R1_PFSCALE, (Q8T_R1_PFSCALE != 0)
+        .endif
+        .ifdef  Q8T_R1_PFNEXT
+        .set    Q8_R1_PFNEXT, (Q8T_R1_PFNEXT != 0)
+        .endif
+        .set    Q8_PFNEXT_BYTES, Q8T_PFNEXT_BYTES
+        .elseif Q8_VARIANT == 1
         .set    Q8_ARITH, 1
         .elseif Q8_VARIANT == 2
         .elseif Q8_VARIANT == 15
@@ -515,6 +624,43 @@ matmul_q8_0_range:
         movz    w17, #0xFFC0, lsl #16
         csel    w16, w17, w16, eq
         str     w16, [x2], #4
+.endm
+
+// Prefetch [reg, #off] with the Q8_PFHINT hint (off: multiple of 8, >= 0).
+.macro  PFW reg, off
+        .if     Q8_PFHINT == 0
+        prfm    pldl1keep, [\reg, #\off]
+        .elseif Q8_PFHINT == 1
+        prfm    pldl2keep, [\reg, #\off]
+        .elseif Q8_PFHINT == 2
+        prfm    pldl1strm, [\reg, #\off]
+        .else
+        prfm    pldl2strm, [\reg, #\off]
+        .endif
+.endm
+
+// Software prefetch of one weight stream at reg + pfd (and +64 when the step
+// is 64 B); nothing when pfd is 0.
+.macro  PFWS reg, pfd
+        .if     \pfd
+        PFW     \reg, \pfd
+        .if     Q8_PFSTEP == 64
+        PFW     \reg, (\pfd + 64)
+        .endif
+        .endif
+.endm
+
+// Prefetch the first Q8_PFNEXT_BYTES of n rows starting at t0 (stride x10).
+// t0 is advanced.
+.macro  PFNEXTROWS t0, n
+        .rept   \n
+        .set    q8_pfo, 0
+        .rept   (Q8_PFNEXT_BYTES / 64)
+        PFW     \t0, q8_pfo
+        .set    q8_pfo, q8_pfo + 64
+        .endr
+        add     \t0, \t0, x10
+        .endr
 .endm
 
 // A2 row reduction: s<a0> = faddp(faddp((a0+a1)+(a2+a3)))
@@ -673,11 +819,38 @@ matmul_q8_0_range:
 
         mov     x14, #0                         // b_q
         mov     x4, #0                          // b_s (scale byte offset)
+        .if     Q8_R1_PFSCALE
+        PFSCALE \fp16, x15, x16, x17
+        .endif
+        .if     Q8_R1_PFNEXT
+        add     x16, x11, x10
+        PFNEXTROWS x16, 1
+        .endif
         cbz     x9, 23f
+        .if     Q8_UNROLL == 8
+        tbz     x9, #7, 21f                     // odd number of 128 B groups: one first
+        ROW1G   \fp16
+        cmp     x14, x9
+        b.hs    23f
+        .endif
 21:
+        ROW1G   \fp16
+        .if     Q8_UNROLL == 8
+        ROW1G   \fp16
+        .endif
+        cmp     x14, x9
+        b.lo    21b
+23:
+        ROW1T   \fp16
+.endm
+
+// One 128 B group of the one-row path (advances x14, x4).
+.macro  ROW1G fp16
+        .if     Q8_R1_LEGACY
         add     x12, x15, x14                   // as exact: s_cur + b_q
         prfm    pldl1keep, [x12]
         prfm    pldl1keep, [x12, #64]
+        .endif
         .if     \fp16
         ldr     d24, [x15, x4]
         fcvtl   v24.4s, v24.4h
@@ -690,6 +863,7 @@ matmul_q8_0_range:
         fmul    v24.4s, v24.4s, v25.4s
         add     x12, x11, x14
         add     x13, x7, x14
+        PFWS    x12, Q8_R1_PFD
         .if     Q8_ARITH == 1
         B1      0,  16, 17, 24, 0
         B1      32, 18, 19, 24, 1
@@ -710,9 +884,11 @@ matmul_q8_0_range:
         .else
         add     x4, x4, #16
         .endif
-        cmp     x14, x9
-        b.lo    21b
-23:
+.endm
+
+// Tail blocks, reduction and store of the one-row path.
+.macro  ROW1T fp16
+24:
         cmp     x14, x3
         b.hs    25f
         .if     \fp16
@@ -743,7 +919,7 @@ matmul_q8_0_range:
         .else
         add     x4, x4, #4
         .endif
-        b       23b
+        b       24b
 25:
 
         .if     Q8_ARITH == 1
@@ -832,17 +1008,17 @@ matmul_q8_0_range:
 
 // Once per pass: prefetch the scale area of the row whose scale
 // pointer is \sr (K/16 or K/8 bytes, 64 B lines). Temps x0, x26.
-.macro  PFSCALE fp16, sr
-        mov     x0, \sr
+.macro  PFSCALE fp16, sr, t0=x0, t1=x26
+        mov     \t0, \sr
         .if     \fp16
-        lsr     x26, x3, #4
+        lsr     \t1, x3, #4
         .else
-        lsr     x26, x3, #3
+        lsr     \t1, x3, #3
         .endif
 60:
-        prfm    pldl1keep, [x0]
-        add     x0, x0, #64
-        subs    x26, x26, #64
+        PFW     \t0, 0
+        add     \t0, \t0, #64
+        subs    \t1, \t1, #64
         b.gt    60b
 .endm
 
@@ -887,23 +1063,44 @@ matmul_q8_0_range:
         movi    v31.2d, #0
         .endif
         .endif
+        .if     Q8_N_PFSCALE
         PFSCALE \fp16, x19
         PFSCALE \fp16, x20
         .if     Q8_R == 4
         PFSCALE \fp16, x21
         PFSCALE \fp16, x22
         .endif
+        .endif
+        .if     Q8_N_PFNEXT
+        add     x0, x11, x23
+        PFNEXTROWS x0, Q8_R
+        .endif
         cbz     x1, 33f
+        .if     Q8_UNROLL == 8
+        tbz     x1, #7, 31f                     // odd number of 128 B groups: one first
+        ROWNG   \fp16
+        subs    x1, x1, #128
+        b.eq    33f
+        .endif
 31:
-        prfm    pldl1keep, [x12, #Q8_PFD]
-        prfm    pldl1keep, [x12, #(Q8_PFD + 64)]
-        prfm    pldl1keep, [x13, #Q8_PFD]
-        prfm    pldl1keep, [x13, #(Q8_PFD + 64)]
+        ROWNG   \fp16
+        .if     Q8_UNROLL == 8
+        sub     x1, x1, #128
+        ROWNG   \fp16
+        .endif
+        subs    x1, x1, #128
+        b.ne    31b
+33:
+        ROWNE   \fp16
+.endm
+
+// One 128 B group of a multi-row pass (advances x12-x15, x4, x5).
+.macro  ROWNG fp16
+        PFWS    x12, Q8_PFD
+        PFWS    x13, Q8_PFD
         .if     Q8_R == 4
-        prfm    pldl1keep, [x14, #Q8_PFD]
-        prfm    pldl1keep, [x14, #(Q8_PFD + 64)]
-        prfm    pldl1keep, [x15, #Q8_PFD]
-        prfm    pldl1keep, [x15, #(Q8_PFD + 64)]
+        PFWS    x14, Q8_PFD
+        PFWS    x15, Q8_PFD
         .endif
         .if     Q8_ARITH == 2
         mov     x25, x5
@@ -944,10 +1141,10 @@ matmul_q8_0_range:
         .endif
         add     x4, x4, #128
         add     x5, x5, #16
-        subs    x1, x1, #128
-        b.ne    31b
-33:
-        // tails + reductions, one row at a time, in row order
+.endm
+
+// Tails + reductions of a multi-row pass, one row at a time, in row order.
+.macro  ROWNE fp16
         .if     Q8_ARITH == 2
         ROWEND2 \fp16, 16, 17, 18, 19, x12, x19
         ROWEND2 \fp16, 20, 21, 22, 23, x13, x20

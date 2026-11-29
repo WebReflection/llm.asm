@@ -632,6 +632,26 @@ and its scales are prefetched only in the iteration that already loads them.
 (A next-row variant fixing this gained ~3% at one row; the per-row-stream
 prefetch of the multi-row variants is what pays.)
 
+### Tunable build (`Q8_VARIANT=0`, `make tune-a64`)
+
+For native parameter sweeps: the memory walk comes from `Q8T_*` assemble-time
+symbols (list and defaults in the matmul.s header of the variant block):
+rows per pass, arithmetic family, software prefetch distance / hint / step,
+per-pass scale prefetch, next-pass prefetch, the legacy x86-style prefetch of
+the one-row path, and a 4- or 8-block inner loop (8 = the 128 B group body
+twice per iteration, an odd group count peeled first; no cross-group
+scheduling). Only prefetches and loop shape change, so every configuration is
+byte-identical with its family (V2 for A2, V19 for A5). Defaults reproduce V2;
+the V15/V16/V19 parameter sets assemble to the identical `.text`.
+
+    make tune-a64 TUNE_NAME=<name> TUNE="Q8T_R=1 Q8T_PFD=512 Q8T_LEGACYPF=0"
+    -> build/a64/tune/<name>/{asm-llm,q8_bench}   (only matmul.o per name)
+
+`make test-tune-a64` checks the `.text` identities and runs `fast_kernels.py`
+(parts A and B, `--tuned`) on `TUNE_TESTS` (R 1/2/4, both families, unroll 8,
+all hints, next-pass and scale prefetch); `check-a64-clang` assembles them
+with clang.
+
 ### Row independence (hard rule for every fast variant)
 
 The float result of a row depends only on that row's bytes and on
