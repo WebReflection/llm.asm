@@ -9,6 +9,10 @@ Fake cgroup trees are written to a temporary directory and passed with -g
   - quota parsing: v2 "max", v2 whole and fractional quotas (ceil), v2
     malformed, v1 quota/period, v1 -1, both v1 and v2 (smaller wins), missing
     files, a quota of 0 / period of 0 (no limit);
+  - the /proc/self/cgroup walk (-P / --proc-cgroup): v2 and v1 ("cpu" and
+    "cpu,cpuacct") paths, a limit on the leaf, on a parent only, the smallest
+    over several levels, missing directories, a missing or malformed proc
+    file;
   - usable = min(affinity, quota); -c (--cpus) replaces it;
   - spin budgets: 500 us when threads <= usable, 50 us otherwise; a build with
     A64_SPIN_US / A64_JOIN_SPIN_US given keeps them fixed;
@@ -122,6 +126,61 @@ def run_checks(a, run, tmp):
         check(r["usable"] == usable, "%s: usable=%d want %d" % (name, r["usable"], usable))
         check(r["default"] == max(1, min(64, usable)), "%s: default=%d" % (name, r["default"]))
         check(r["usable"] == e2e.a64_usable_cpus(root), "%s: harness usable differs" % name)
+    # /proc/self/cgroup path walk: (name, files {relpath: text}, proc text or
+    # None = no proc file, expected limit)
+    walk = [
+        ("w-v2-leaf", {"a/b/cpu.max": "300000 100000\n"}, "0::/a/b\n", 3),
+        ("w-v2-parent-only", {"a/cpu.max": "200000 100000\n", "a/b/cpu.max": "max 100000\n"},
+         "0::/a/b\n", 2),
+        ("w-v2-deep-min", {"a/cpu.max": "500000 100000\n", "a/b/cpu.max": "250000 100000\n",
+                           "a/b/c/d/cpu.max": "400000 100000\n"}, "0::/a/b/c/d\n", 3),
+        ("w-v2-root-and-leaf", {"cpu.max": "100000 100000\n", "a/cpu.max": "400000 100000\n"},
+         "0::/a\n", 1),
+        ("w-v2-missing-dirs", {"cpu.max": "max 100000\n"}, "0::/no/such/dir\n", 0),
+        ("w-v2-unrelated", {"x/cpu.max": "100000 100000\n"}, "0::/a/b\n", 0),
+        ("w-v1-cpu", {"cpu/s/t/cpu.cfs_quota_us": "200000\n", "cpu/s/t/cpu.cfs_period_us": "100000\n"},
+         "5:cpuacct:/q\n4:cpu:/s/t\n0::/\n", 2),
+        ("w-v1-cpu-cpuacct-parent", {"cpu,cpuacct/s/cpu.cfs_quota_us": "150000\n",
+                                     "cpu,cpuacct/s/cpu.cfs_period_us": "100000\n",
+                                     "cpu,cpuacct/s/t/cpu.cfs_quota_us": "-1\n",
+                                     "cpu,cpuacct/s/t/cpu.cfs_period_us": "100000\n"},
+         "12:pids:/s/t\n3:cpu,cpuacct:/s/t\n", 2),
+        ("w-v1-cpuacct-only", {"cpu/s/cpu.cfs_quota_us": "100000\n", "cpu/s/cpu.cfs_period_us": "100000\n"},
+         "3:cpuacct:/s\n", 0),
+        ("w-v1-no-period", {"cpu/s/cpu.cfs_quota_us": "100000\n"}, "4:cpu:/s\n", 0),
+        ("w-v1-and-v2", {"cpu/s/cpu.cfs_quota_us": "400000\n", "cpu/s/cpu.cfs_period_us": "100000\n",
+                         "u/cpu.max": "300000 100000\n"}, "4:cpu,cpuacct:/s\n0::/u\n", 3),
+        ("w-no-proc", {"a/cpu.max": "100000 100000\n"}, None, 0),
+        ("w-proc-garbage", {"a/cpu.max": "100000 100000\n"}, "nonsense\n0:a\n1::rel/a\n", 0),
+        ("w-proc-no-newline", {"a/cpu.max": "100000 100000\n"}, "0::/a", 1),
+        ("w-first-v2-wins", {"a/cpu.max": "100000 100000\n", "b/cpu.max": "300000 100000\n"},
+         "0::/b\n0::/a\n", 3),
+        ("w-trailing-slash", {"a/cpu.max": "200000 100000\n"}, "0::/a/b/\n", 2),
+    ]
+    for name, files, proc_text, want in walk:
+        root = os.path.join(tmp, name)
+        os.makedirs(root, exist_ok=True)
+        for rel, text in files.items():
+            os.makedirs(os.path.dirname(os.path.join(root, rel)), exist_ok=True)
+            with open(os.path.join(root, rel), "w") as f:
+                f.write(text)
+        proc = os.path.join(tmp, name + ".proc")
+        if proc_text is not None:
+            with open(proc, "w") as f:
+                f.write(proc_text)
+        lim = e2e.cgroup_cpu_limit(root, proc)
+        check((lim or 0) == want, "%s: harness limit %r, want %d" % (name, lim, want))
+        r, raw = probe(run, a.probe, "-g", root, "-P", proc, "-t", 1)
+        check(r["cgroup"] == want, "%s: cgroup=%d want %d (%r)" % (name, r["cgroup"], want, raw))
+        usable = min(aff, want) if want else aff
+        check(r["usable"] == usable, "%s: usable=%d want %d" % (name, r["usable"], usable))
+        check(r["usable"] == e2e.a64_usable_cpus(root, proc), "%s: harness usable differs" % name)
+    # this process's real /proc/self/cgroup under a fake root: whatever the
+    # walk finds there must agree with the harness
+    r, _ = probe(run, a.probe, "-g", os.path.join(tmp, "w-v2-leaf"), "-t", 1)
+    check(r["cgroup"] == (e2e.cgroup_cpu_limit(os.path.join(tmp, "w-v2-leaf")) or 0),
+          "real /proc/self/cgroup under a fake root")
+
     # unreadable root (a path that is a file)
     r, _ = probe(run, a.probe, "-g", os.path.join(tmp, "missing", "nope"), "-t", 1)
     check(r["cgroup"] == 0 and r["usable"] == aff, "nonexistent root")
@@ -168,6 +227,12 @@ def run_checks(a, run, tmp):
         (["--cgroup-root", os.path.join(tmp, "v2-one")], 1),
         (["--cgroup-root", os.path.join(tmp, "v1-unlimited")], max(1, min(64, aff))),
         (["--cgroup-root", os.path.join(tmp, "missing")], max(1, min(64, aff))),
+        (["--cgroup-root", os.path.join(tmp, "w-v2-parent-only"),
+          "--proc-cgroup", os.path.join(tmp, "w-v2-parent-only.proc")], min(2, aff)),
+        (["--cgroup-root", os.path.join(tmp, "w-v1-cpu"),
+          "--proc-cgroup", os.path.join(tmp, "w-v1-cpu.proc")], min(2, aff)),
+        (["--cgroup-root", os.path.join(tmp, "v2-one"),
+          "--proc-cgroup", os.path.join(tmp, "absent.proc")], 1),
         (["--cpus", "3"], 3),
         (["--cpus", "100"], 64),
         (["--cpus", "5", "-t", "2"], 2),

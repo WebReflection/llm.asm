@@ -4,9 +4,10 @@
 // Static, no libc. Links with threads.o and the objects it needs (as
 // tp_stress).
 //
-// Usage: cpus_probe [-c cpus] [-g cgroup_root] [-t threads]
+// Usage: cpus_probe [-c cpus] [-g cgroup_root] [-P proc_cgroup] [-t threads]
 //   -c  tp_set_cpus(cpus)           (asm-llm --cpus)
 //   -g  tp_set_cgroup_root(dir)     (asm-llm --cgroup-root)
+//   -P  tp_set_proc_cgroup(file)    (asm-llm --proc-cgroup)
 //   -t  pool size for tp_init (default: tp_default_threads())
 // Prints one line on stdout and exits 0:
 //   affinity=<A> cgroup=<C> usable=<U> default=<D> threads=<N> spin_us=<S> join_us=<J>
@@ -59,8 +60,14 @@ _start:
         ldr     x0, [x20, x21, lsl #3]
         add     x21, x21, #1
         cmp     w27, #'g'
-        b.ne    1f
+        b.ne    3f
         mov     x24, x0
+        b       .Larg
+3:
+        cmp     w27, #'P'
+        b.ne    1f
+        ADDR    x9, proc_arg
+        str     x0, [x9]
         b       .Larg
 1:
         mov     x28, x0
@@ -80,6 +87,9 @@ _start:
         bl      tp_set_cpus
         mov     x0, x24
         bl      tp_set_cgroup_root
+        ADDR    x9, proc_arg
+        ldr     x0, [x9]
+        bl      tp_set_proc_cgroup
 
         bl      tp_affinity_cpus
         FIELD   s_aff, x0
@@ -122,4 +132,8 @@ s_thr:    .asciz " threads="
 s_spin:   .asciz " spin_us="
 s_join:   .asciz " join_us="
 s_nl:     .asciz "\n"
-s_usage:  .asciz "usage: cpus_probe [-c cpus] [-g cgroup_root] [-t threads]\n"
+s_usage:  .asciz "usage: cpus_probe [-c cpus] [-g cgroup_root] [-P proc_cgroup] [-t threads]\n"
+
+        .bss
+        .balign 8
+proc_arg: .skip 8                               // -P value (0 = default)

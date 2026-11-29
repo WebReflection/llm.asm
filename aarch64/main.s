@@ -9,8 +9,9 @@
 //     msg_err_cpu and exits 4 on CPUs lacking dotprod or LSE.
 //   - default -t (no -t flag) is the number of usable CPUs: affinity mask
 //     and cgroup CPU quota (tp_default_threads), not 32; the usage line for
-//     -t says so. --cpus <n> (replaces the usable-CPU count) and
-//     --cgroup-root <dir> (quota files under dir) are test hooks.
+//     -t says so. --cpus <n> (replaces the usable-CPU count),
+//     --cgroup-root <dir> (quota files under dir instead of /sys/fs/cgroup)
+//     and --proc-cgroup <file> (instead of /proc/self/cgroup) are test hooks.
 //   - fast default build only: --kernel <name> forces a Q8 kernel and the
 //     decode statistics line ends with ", kernel=<name>" (q8sel.inc); other
 //     builds reject --kernel and print no kernel name. --midr <hex> replaces
@@ -171,6 +172,7 @@ _start:
         STQ     xzr, opt_numa_online
         STQ     xzr, opt_cpus
         STQ     xzr, opt_cg_root
+        STQ     xzr, opt_proc_cg
         mov     x10, #-1
         STQ     x10, opt_numa                   // -1: by NUMA node count
         STQ     wzr, opt_temp                   // 0.0f = greedy argmax
@@ -305,9 +307,14 @@ _start:
         STQ     x0, opt_cpus
         b       .Larg_next
 .Lchk_cg_root:
-        FLAG    flg_cg_root, .Lchk_keep
+        FLAG    flg_cg_root, .Lchk_proc_cg
         NEXTARG
         STQ     x0, opt_cg_root
+        b       .Larg_next
+.Lchk_proc_cg:
+        FLAG    flg_proc_cg, .Lchk_keep
+        NEXTARG
+        STQ     x0, opt_proc_cg
         b       .Larg_next
 .Lchk_keep:
         FLAG    flg_keep, .Lchk_help
@@ -331,14 +338,16 @@ _start:
         LDQ     x0, opt_model
         cbz     x0, .Lusage
 
-        // Usable CPUs (affinity mask and cgroup CPU quota; --cpus and
-        // --cgroup-root are test hooks). They set the pool's spin budgets and,
-        // without -t, the thread count: A64 default -t = usable CPUs clamped
-        // to [1, MAX_THREADS] (x86 hard-codes 32). See DESIGN.md.
+        // Usable CPUs (affinity mask and cgroup CPU quota; --cpus,
+        // --cgroup-root and --proc-cgroup are test hooks). They set the
+        // pool's spin budgets and, without -t, the thread count: default -t =
+        // usable CPUs clamped to [1, MAX_THREADS]. See DESIGN.md.
         LDQ     x0, opt_cpus
         bl      tp_set_cpus
         LDQ     x0, opt_cg_root
         bl      tp_set_cgroup_root
+        LDQ     x0, opt_proc_cg
+        bl      tp_set_proc_cgroup
         LDQ     w0, opt_t_given
         cbnz    w0, 1f
         bl      tp_default_threads
@@ -1615,6 +1624,7 @@ flg_numa1:      .asciz "--numa-interleave=1"
 flg_numa_online: .asciz "--numa-online"
 flg_cpus:       .asciz "--cpus"
 flg_cg_root:    .asciz "--cgroup-root"
+flg_proc_cg:    .asciz "--proc-cgroup"
 flg_keep:       .asciz "--keep-mapped-weights"
 flg_h:          .asciz "-h"
 flg_help:       .asciz "--help"
@@ -1691,6 +1701,7 @@ opt_numa:         .skip 8
 opt_numa_online:  .skip 8
 opt_cpus:         .skip 8
 opt_cg_root:      .skip 8
+opt_proc_cg:      .skip 8
 g_hwcap2:         .skip 8
 opt_rng:          .skip 8
 g_chat_pos:       .skip 8

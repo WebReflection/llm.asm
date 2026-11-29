@@ -15,6 +15,7 @@
 //   tp_usable_cpus     ()  -> x0 = min(affinity CPUs, cgroup CPU quota), >= 1
 //   tp_set_cpus        (x0 = n)     test hook: n > 0 overrides tp_usable_cpus
 //   tp_set_cgroup_root (x0 = dir)   test hook: quota files under dir
+//   tp_set_proc_cgroup (x0 = path)  test hook: cgroup membership file
 //   tp_get_spin_us     ()  -> x0, x1 = worker, join spin budget (us) of the
 //                      last tp_init, for test drivers
 //   tp_get_nthreads    ()  -> x0 = threads in the running pool (incl. main;
@@ -175,7 +176,8 @@
         .equ    JOIN_WAIT,  4           // u32 main thread is in the join sleep path
         .equ    DONE_SHIFT, 7           // 128-byte done slots
         .equ    CPUSET_BYTES, 1024      // sched_getaffinity buffer: 8192 CPUs
-        .equ    CG_PATH_BYTES, 512      // cgroup quota file path buffer
+        .equ    CG_PATH_BYTES, 4096     // cgroup quota file path buffer
+        .equ    CG_PROC_BYTES, 4096     // /proc/self/cgroup read buffer
         // x86 flags (CLONE_THREAD_FLAGS) | CLONE_SYSVSEM. CLONE_SYSVSEM only
         // shares SysV semaphore undo lists (unused here), but qemu-user's
         // do_fork() rejects a CLONE_VM clone with EINVAL unless the full glibc
@@ -192,6 +194,7 @@
         .global tp_usable_cpus
         .global tp_set_cpus
         .global tp_set_cgroup_root
+        .global tp_set_proc_cgroup
         .global tp_get_spin_us
         .global tp_affinity_cpus
         .global tp_cgroup_cpus
@@ -1026,13 +1029,15 @@ tp_default_threads:
 // ----------------------------------------------------------------------------
 // uint64 tp_usable_cpus(void)    (main thread only; AAPCS64)
 // min(CPUs in the affinity mask, cgroup CPU quota), >= 1, not clamped to
-// MAX_THREADS. Quota: <root>/cpu.max (cgroup v2: "max <period>" = no limit,
-// "<quota> <period>" -> ceil(quota / period)) and <root>/cpu/cpu.cfs_quota_us
-// with cpu.cfs_period_us (cgroup v1: -1 = no limit); the smaller limit of the
-// readable ones, an unreadable or malformed file = no limit. <root> is
-// /sys/fs/cgroup unless tp_set_cgroup_root changed it. Affinity unreadable:
-// the quota, or 32 (the x86 default) without one. tp_set_cpus(n > 0)
-// replaces the whole result. Computed once, then cached.
+// MAX_THREADS. Quota files (tp_cgroup_cpus): cpu.max (cgroup v2: "max
+// <period>" = no limit, "<quota> <period>" -> ceil(quota / period)) and
+// cpu.cfs_quota_us with cpu.cfs_period_us (cgroup v1: -1 = no limit), at the
+// mount root and in the process's own cgroup directory and each parent named
+// by /proc/self/cgroup; the smallest limit of the readable ones, an
+// unreadable or malformed file = no limit. The mount root is /sys/fs/cgroup
+// unless tp_set_cgroup_root changed it. Affinity unreadable: the quota, or
+// 32 without one. tp_set_cpus(n > 0) replaces the whole result. Computed
+// once, then cached.
 // ----------------------------------------------------------------------------
         .type tp_usable_cpus, %function
 tp_usable_cpus:
@@ -1088,6 +1093,18 @@ tp_set_cgroup_root:
         ret
         .size tp_set_cgroup_root, . - tp_set_cgroup_root
 
+// void tp_set_proc_cgroup(const char *path)  test hook (--proc-cgroup):
+// read the cgroup membership from path instead of /proc/self/cgroup (0 =
+// default).
+        .type tp_set_proc_cgroup, %function
+tp_set_proc_cgroup:
+        ADDR    x9, tp_proc_cg
+        str     x0, [x9]
+        ADDR    x9, tp_cpus_cache
+        str     xzr, [x9]
+        ret
+        .size tp_set_proc_cgroup, . - tp_set_proc_cgroup
+
 // (x0, x1) tp_get_spin_us(void)       worker / join spin budgets (us) chosen
 // by the last tp_init, for test drivers
         .type tp_get_spin_us, %function
@@ -1126,63 +1143,307 @@ tp_affinity_cpus:
 
 // uint64 tp_cgroup_cpus(void): CPU limit from the cgroup quota files
 // (see tp_usable_cpus), 0 = no limit.
+//   1. the mount root: <root>/cpu.max, <root>/cpu/... and <root>/cpu,cpuacct/...
+//      (a container with its own cgroup namespace sees its limit here);
+//   2. /proc/self/cgroup: the v2 line "0::<path>" -> <root><dir>/cpu.max and
+//      the v1 line whose controller list holds "cpu" ->
+//      <root>/cpu<dir>/cpu.cfs_*_us and <root>/cpu,cpuacct<dir>/cpu.cfs_*_us,
+//      for <dir> = <path> and each parent up to (not including) "/".
+// The smallest limit found wins.
         .type tp_cgroup_cpus, %function
 tp_cgroup_cpus:
+        stp     x29, x30, [sp, #-64]!
+        mov     x29, sp
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        mov     x21, #0                         // limit so far (0 = none)
+        // 1. mount root
+        mov     x1, #0
+        mov     x2, #0
+        bl      tp_cg_v2
+        mov     x1, #0
+        mov     x2, #0
+        bl      tp_cg_v1_both
+        // 2. /proc/self/cgroup, at most CG_PROC_BYTES - 1 bytes
+        ADDR    x9, tp_proc_cg
+        ldr     x0, [x9]
+        cbnz    x0, 1f
+        ADDR    x0, s_proc_cg
+1:
+        bl      sys_openat_ro
+        tbnz    x0, #63, .Lcg_done
+        mov     x19, x0                         // fd
+        mov     x20, #0                         // bytes so far
+2:
+        mov     x0, x19
+        ADDR    x1, tp_cg_proc
+        add     x1, x1, x20
+        mov     x2, #CG_PROC_BYTES - 1
+        sub     x2, x2, x20
+        cbz     x2, 3f
+        mov     x8, #SYS_read
+        svc     #0
+        cmp     x0, #0
+        b.le    3f
+        add     x20, x20, x0
+        b       2b
+3:
+        mov     x0, x19
+        bl      sys_close
+        ADDR    x0, tp_cg_proc
+        strb    wzr, [x0, x20]
+        bl      tp_cg_parse                     // x0, x1 = v2 path; x2, x3 = v1
+        mov     x22, x2
+        mov     x23, x3
+        cbz     x0, 4f
+        mov     x2, x1
+        mov     x1, x0
+        mov     x0, #0
+        bl      tp_cg_walk
+4:
+        cbz     x22, .Lcg_done
+        mov     x0, #1
+        mov     x1, x22
+        mov     x2, x23
+        bl      tp_cg_walk
+.Lcg_done:
+        mov     x0, x21
+        ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #64
+        ret
+        .size tp_cgroup_cpus, . - tp_cgroup_cpus
+
+// tp_cg_parse(x0 = NUL-terminated /proc/self/cgroup text) -> x0 = v2 path
+// (0 = none), x1 = its length, x2 = v1 "cpu" path (0 = none), x3 = its
+// length. Lines are "<id>:<controllers>:<path>"; an empty controller list is
+// the v2 line, a comma-separated list holding "cpu" the v1 cpu line. Paths
+// must start with '/'; the first match of each kind is kept. A line cut off
+// by the read limit still names an ancestor (or a missing directory).
+// Leaf, x4-x15 scratch.
+tp_cg_parse:
+        mov     x10, x0
+        mov     x0, #0
+        mov     x1, #0
+        mov     x2, #0
+        mov     x3, #0
+.Lcgp_line:
+        ldrb    w4, [x10]
+        cbz     w4, .Lcgp_done
+        mov     x11, x10
+1:                                              // hierarchy id, up to ':'
+        ldrb    w4, [x11]
+        cbz     w4, .Lcgp_done
+        cmp     w4, #'\n'
+        b.eq    .Lcgp_next
+        cmp     w4, #':'
+        b.eq    2f
+        add     x11, x11, #1
+        b       1b
+2:
+        add     x11, x11, #1
+        mov     x12, x11                        // controllers start
+3:
+        ldrb    w4, [x11]
+        cbz     w4, .Lcgp_done
+        cmp     w4, #'\n'
+        b.eq    .Lcgp_next
+        cmp     w4, #':'
+        b.eq    4f
+        add     x11, x11, #1
+        b       3b
+4:
+        mov     x13, x11                        // controllers end
+        add     x11, x11, #1
+        mov     x14, x11                        // path start
+5:
+        ldrb    w4, [x11]
+        cbz     w4, 6f
+        cmp     w4, #'\n'
+        b.eq    6f
+        add     x11, x11, #1
+        b       5b
+6:
+        sub     x15, x11, x14                   // path length
+        cbz     x15, .Lcgp_next
+        ldrb    w4, [x14]
+        cmp     w4, #'/'
+        b.ne    .Lcgp_next
+        cmp     x12, x13
+        b.ne    7f
+        cbnz    x0, .Lcgp_next                  // v2 line
+        mov     x0, x14
+        mov     x1, x15
+        b       .Lcgp_next
+7:
+        cbnz    x2, .Lcgp_next
+        mov     x5, x12                         // token start
+8:
+        mov     x6, x5
+9:
+        cmp     x6, x13
+        b.hs    10f
+        ldrb    w4, [x6]
+        cmp     w4, #','
+        b.eq    10f
+        add     x6, x6, #1
+        b       9b
+10:
+        sub     x7, x6, x5
+        cmp     x7, #3
+        b.ne    11f
+        ldrb    w4, [x5]
+        cmp     w4, #'c'
+        b.ne    11f
+        ldrb    w4, [x5, #1]
+        cmp     w4, #'p'
+        b.ne    11f
+        ldrb    w4, [x5, #2]
+        cmp     w4, #'u'
+        b.ne    11f
+        mov     x2, x14
+        mov     x3, x15
+        b       .Lcgp_next
+11:
+        cmp     x6, x13
+        b.hs    .Lcgp_next
+        add     x5, x6, #1
+        b       8b
+.Lcgp_next:                                     // x11 at '\n' or NUL
+        ldrb    w4, [x11]
+        cbz     w4, .Lcgp_done
+        add     x10, x11, #1
+        b       .Lcgp_line
+.Lcgp_done:
+        ret
+
+// tp_cg_walk(x0 = 0: v2 / 1: v1, x1 = path, x2 = length): quota files of
+// <path> and each parent directory, stopping before "/" (the mount root is
+// read separately).
+tp_cg_walk:
         stp     x29, x30, [sp, #-48]!
         mov     x29, sp
         stp     x19, x20, [sp, #16]
-        str     x21, [sp, #32]
-        mov     x21, #0                         // limit so far (0 = none)
-        // cgroup v2: "<quota|max> <period>"
-        ADDR    x1, s_cg_v2
+        str     x22, [sp, #32]
+        mov     x19, x0
+        mov     x20, x1
+        mov     x22, x2
+1:
+        cmp     x22, #1
+        b.ls    9f
+        mov     x1, x20
+        mov     x2, x22
+        cbnz    x19, 2f
+        bl      tp_cg_v2
+        b       3f
+2:
+        bl      tp_cg_v1_both
+3:
+        sub     x22, x22, #1                    // parent: up to the last '/'
+4:
+        ldrb    w0, [x20, x22]
+        cmp     w0, #'/'
+        b.eq    1b
+        cbz     x22, 9f
+        sub     x22, x22, #1
+        b       4b
+9:
+        ldr     x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
+        ret
+
+// tp_cg_v2(x1 = dir, x2 = length): <root><dir>/cpu.max, "<quota|max>
+// <period>", into x21 (tp_cg_min).
+tp_cg_v2:
+        stp     x29, x30, [sp, #-32]!
+        mov     x29, sp
+        str     x19, [sp, #16]
+        ADDR    x0, s_cg_none
+        ADDR    x3, s_cg_v2
         bl      tp_cg_read
         cmp     x0, #0
-        b.le    .Lcg_v1
+        b.le    9f
         ADDR    x0, tp_cg_buf
         ldrb    w1, [x0]
         cmp     w1, #'m'                        // "max": no limit
-        b.eq    .Lcg_v1
+        b.eq    9f
         bl      tp_cg_num
-        cbz     x2, .Lcg_v1
+        cbz     x2, 9f
         mov     x19, x0                         // quota
         ldrb    w3, [x1]
         cmp     w3, #' '
-        b.ne    .Lcg_v1
+        b.ne    9f
         add     x0, x1, #1
         bl      tp_cg_num
-        cbz     x2, .Lcg_v1
+        cbz     x2, 9f
         mov     x1, x0                          // period
         mov     x0, x19
         bl      tp_cg_ceil
         bl      tp_cg_min
-.Lcg_v1:
-        // cgroup v1: cpu.cfs_quota_us (-1 = no limit), cpu.cfs_period_us
-        ADDR    x1, s_cg_v1q
+9:
+        ldr     x19, [sp, #16]
+        ldp     x29, x30, [sp], #32
+        ret
+
+// tp_cg_v1_both(x1 = dir, x2 = length): tp_cg_v1 under <root>/cpu and
+// <root>/cpu,cpuacct.
+tp_cg_v1_both:
+        stp     x29, x30, [sp, #-32]!
+        mov     x29, sp
+        stp     x19, x20, [sp, #16]
+        mov     x19, x1
+        mov     x20, x2
+        ADDR    x0, s_cg_v1a
+        bl      tp_cg_v1
+        ADDR    x0, s_cg_v1b
+        mov     x1, x19
+        mov     x2, x20
+        bl      tp_cg_v1
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #32
+        ret
+
+// tp_cg_v1(x0 = controller dir, x1 = dir, x2 = length): cpu.cfs_quota_us
+// (-1 = no limit) and cpu.cfs_period_us under <root><controller><dir>, into
+// x21 (tp_cg_min).
+tp_cg_v1:
+        stp     x29, x30, [sp, #-48]!
+        mov     x29, sp
+        stp     x19, x20, [sp, #16]
+        stp     x22, x23, [sp, #32]
+        mov     x19, x0
+        mov     x20, x1
+        mov     x22, x2
+        ADDR    x3, s_cg_v1q
         bl      tp_cg_read
         cmp     x0, #0
-        b.le    .Lcg_done
+        b.le    9f
         ADDR    x0, tp_cg_buf
         bl      tp_cg_num                       // "-1": no digits first
-        cbz     x2, .Lcg_done
-        mov     x19, x0
-        ADDR    x1, s_cg_v1p
+        cbz     x2, 9f
+        mov     x23, x0
+        mov     x0, x19
+        mov     x1, x20
+        mov     x2, x22
+        ADDR    x3, s_cg_v1p
         bl      tp_cg_read
         cmp     x0, #0
-        b.le    .Lcg_done
+        b.le    9f
         ADDR    x0, tp_cg_buf
         bl      tp_cg_num
-        cbz     x2, .Lcg_done
+        cbz     x2, 9f
         mov     x1, x0
-        mov     x0, x19
+        mov     x0, x23
         bl      tp_cg_ceil
         bl      tp_cg_min
-.Lcg_done:
-        mov     x0, x21
-        ldr     x21, [sp, #32]
+9:
+        ldp     x22, x23, [sp, #32]
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #48
         ret
-        .size tp_cgroup_cpus, . - tp_cgroup_cpus
 
 // x0 = ceil(x0 / x1), 0 if either is 0. Leaf.
 tp_cg_ceil:
@@ -1229,33 +1490,58 @@ tp_cg_num:
 2:
         ret
 
-// int64 tp_cg_read(x1 = suffix): read <root><suffix> into tp_cg_buf (at most
-// 63 bytes, NUL-terminated) -> bytes read, <= 0 if unreadable / empty.
+// tp_cg_cat: append the C string x6 to tp_cg_path (x4) at index x5; x5 =
+// CG_PATH_BYTES if it does not fit (the path is then dropped). Leaf, x7.
+tp_cg_cat:
+        ldrb    w7, [x6], #1
+        cbz     w7, 2f
+        cmp     x5, #CG_PATH_BYTES - 1          // room for the NUL
+        b.hs    1f
+        strb    w7, [x4, x5]
+        add     x5, x5, #1
+        b       tp_cg_cat
+1:
+        mov     x5, #CG_PATH_BYTES
+2:
+        ret
+
+// int64 tp_cg_read(x0 = C string, x1 = dir, x2 = dir length, x3 = C string):
+// read <root><x0><dir><x3> into tp_cg_buf (at most 63 bytes, NUL-terminated)
+// -> bytes read, <= 0 if unreadable / empty / the path is too long.
 tp_cg_read:
         stp     x29, x30, [sp, #-32]!
         mov     x29, sp
         stp     x19, x20, [sp, #16]
+        ADDR    x4, tp_cg_path
+        mov     x5, #0
         ADDR    x9, tp_cg_root
-        ldr     x2, [x9]
-        cbnz    x2, 1f
-        ADDR    x2, s_cg_root
+        ldr     x6, [x9]
+        cbnz    x6, 1f
+        ADDR    x6, s_cg_root
 1:
-        ADDR    x3, tp_cg_path
-        mov     x4, #0
+        bl      tp_cg_cat
+        mov     x6, x0
+        bl      tp_cg_cat
+        mov     x7, #0
 2:
-        ldrb    w5, [x2], #1
-        cbz     w5, 3f
-        cmp     x4, #CG_PATH_BYTES - 64         // room for the suffix + NUL
-        b.hs    8f
-        strb    w5, [x3, x4]
-        add     x4, x4, #1
+        cmp     x7, x2
+        b.hs    4f
+        cmp     x5, #CG_PATH_BYTES - 1
+        b.hs    3f
+        ldrb    w6, [x1, x7]
+        strb    w6, [x4, x5]
+        add     x5, x5, #1
+        add     x7, x7, #1
         b       2b
 3:
-        ldrb    w5, [x1], #1
-        strb    w5, [x3, x4]
-        add     x4, x4, #1
-        cbnz    w5, 3b
-        mov     x0, x3
+        mov     x5, #CG_PATH_BYTES
+4:
+        mov     x6, x3
+        bl      tp_cg_cat
+        cmp     x5, #CG_PATH_BYTES
+        b.hs    8f
+        strb    wzr, [x4, x5]
+        mov     x0, x4
         bl      sys_openat_ro
         tbnz    x0, #63, 8f
         mov     x19, x0
@@ -1281,9 +1567,13 @@ tp_cg_read:
 
         .section .rodata
 s_cg_root:  .asciz "/sys/fs/cgroup"
+s_proc_cg:  .asciz "/proc/self/cgroup"
+s_cg_none:  .asciz ""
 s_cg_v2:    .asciz "/cpu.max"
-s_cg_v1q:   .asciz "/cpu/cpu.cfs_quota_us"
-s_cg_v1p:   .asciz "/cpu/cpu.cfs_period_us"
+s_cg_v1a:   .asciz "/cpu"
+s_cg_v1b:   .asciz "/cpu,cpuacct"
+s_cg_v1q:   .asciz "/cpu.cfs_quota_us"
+s_cg_v1p:   .asciz "/cpu.cfs_period_us"
         .text
 
 // ----------------------------------------------------------------------------
@@ -1618,12 +1908,16 @@ tp_cpus_cache:
         .skip   8                       // tp_usable_cpus result (0 = not yet)
 tp_cg_root:
         .skip   8                       // tp_set_cgroup_root value (0 = default)
+tp_proc_cg:
+        .skip   8                       // tp_set_proc_cgroup value (0 = default)
 tp_spin_us:
         .skip   16                      // u64 worker, u64 join spin budget (us)
 tp_cg_path:
         .skip   CG_PATH_BYTES
 tp_cg_buf:
         .skip   64
+tp_cg_proc:
+        .skip   CG_PROC_BYTES
         .if A64_TP_DEBUG
         .balign 128
 tp_dbg:

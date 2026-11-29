@@ -5,21 +5,29 @@ import (
 	"io/fs"
 	"os"
 	"runtime"
+	"slices"
+	"strings"
 )
 
-// cgroupRoot holds the cgroup quota files read by usableCPUs.
-const cgroupRoot = "/sys/fs/cgroup"
+// cgroupRoot is the cgroup mount; procCgroup names the process's cgroups.
+const (
+	cgroupRoot = "/sys/fs/cgroup"
+	procCgroup = "/proc/self/cgroup"
+)
 
 // cpuCount returns the CPU count used for -t when THREADS is 0 (a variable so
 // tests can replace it).
-var cpuCount = func() int { return usableCPUs(os.DirFS(cgroupRoot), runtime.NumCPU()) }
+var cpuCount = func() int {
+	return usableCPUs(os.DirFS(cgroupRoot), readProcCgroup(procCgroup), runtime.NumCPU())
+}
 
-// usableCPUs is the AArch64 engine's rule (aarch64/threads.s, tp_usable_cpus):
-// min(CPUs in the affinity mask, cgroup CPU quota), at least 1. affinity is
-// runtime.NumCPU(), which on Linux counts the affinity mask; 0 = unknown.
-func usableCPUs(root fs.FS, affinity int) int {
+// usableCPUs is the engines' rule (aarch64/threads.s tp_usable_cpus, the x86
+// engine's default -t): min(CPUs in the affinity mask, cgroup CPU quota), at
+// least 1. affinity is runtime.NumCPU(), which on Linux counts the affinity
+// mask; 0 = unknown. proc is the text of /proc/self/cgroup ("" = unknown).
+func usableCPUs(root fs.FS, proc string, affinity int) int {
 	n := affinity
-	if lim := cgroupCPULimit(root); lim > 0 && (n <= 0 || lim < n) {
+	if lim := cgroupCPULimit(root, proc); lim > 0 && (n <= 0 || lim < n) {
 		n = lim
 	}
 	if n <= 0 {
@@ -28,13 +36,62 @@ func usableCPUs(root fs.FS, affinity int) int {
 	return n
 }
 
+// readProcCgroup returns at most the first 4095 bytes of the file (what the
+// engines read), "" if it cannot be read.
+func readProcCgroup(name string) string {
+	f, err := os.Open(name)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	b := make([]byte, 4095)
+	n, _ := io.ReadFull(f, b)
+	return string(b[:n])
+}
+
+// cgroupPaths returns the v2 path ("0::<path>") and the v1 path of the line
+// whose controller list holds "cpu" from /proc/self/cgroup text; "" = none.
+// Paths must start with '/'; the first match of each kind wins.
+func cgroupPaths(proc string) (v2, v1 string) {
+	if i := strings.IndexByte(proc, 0); i >= 0 {
+		proc = proc[:i]
+	}
+	for _, line := range strings.Split(proc, "\n") {
+		f := strings.SplitN(line, ":", 3)
+		if len(f) < 3 || !strings.HasPrefix(f[2], "/") {
+			continue
+		}
+		if f[1] == "" {
+			if v2 == "" {
+				v2 = f[2]
+			}
+		} else if v1 == "" && slices.Contains(strings.Split(f[1], ","), "cpu") {
+			v1 = f[2]
+		}
+	}
+	return v2, v1
+}
+
+// cgroupDirs returns path and each parent directory, without the leading
+// '/' (fs.FS names), stopping before the root.
+func cgroupDirs(path string) []string {
+	var out []string
+	for n := len(path); n > 1; {
+		out = append(out, path[1:n])
+		n = max(strings.LastIndexByte(path[:n], '/'), 0)
+	}
+	return out
+}
+
 // cgroupCPULimit reads the CPU quota under root (the cgroup mount):
 // cpu.max (v2: "max <period>" = no limit, "<quota> <period>") and
-// cpu/cpu.cfs_quota_us with cpu/cpu.cfs_period_us (v1: -1 = no limit).
-// The limit is ceil(quota / period); with both readable, the smaller one.
-// Unreadable or malformed files and a zero quota or period mean no limit
-// (0).
-func cgroupCPULimit(root fs.FS) int {
+// cpu.cfs_quota_us with cpu.cfs_period_us under cpu/ and cpu,cpuacct/ (v1:
+// -1 = no limit), at the mount root (what a container with its own cgroup
+// namespace sees) and in the process's own cgroup directory and each parent
+// named by proc (a quota set on the host, e.g. a systemd scope). The limit
+// is ceil(quota / period); the smallest one found wins. Unreadable or
+// malformed files and a zero quota or period mean no limit (0).
+func cgroupCPULimit(root fs.FS, proc string) int {
 	limit := 0
 	take := func(q, p uint64) {
 		if q == 0 || p == 0 {
@@ -44,21 +101,45 @@ func cgroupCPULimit(root fs.FS) int {
 			limit = l
 		}
 	}
-	if b, ok := readHead(root, "cpu.max"); ok && b[0] != 'm' {
-		if q, rest, ok := leadingUint(b); ok && len(rest) > 0 && rest[0] == ' ' {
-			if p, _, ok := leadingUint(rest[1:]); ok {
-				take(q, p)
+	join := func(parts ...string) string {
+		var keep []string
+		for _, p := range parts {
+			if p != "" {
+				keep = append(keep, p)
 			}
 		}
+		return strings.Join(keep, "/")
 	}
-	if b, ok := readHead(root, "cpu/cpu.cfs_quota_us"); ok {
-		if q, _, ok := leadingUint(b); ok {
-			if b, ok := readHead(root, "cpu/cpu.cfs_period_us"); ok {
-				if p, _, ok := leadingUint(b); ok {
+	v2 := func(dir string) {
+		if b, ok := readHead(root, join(dir, "cpu.max")); ok && b[0] != 'm' {
+			if q, rest, ok := leadingUint(b); ok && len(rest) > 0 && rest[0] == ' ' {
+				if p, _, ok := leadingUint(rest[1:]); ok {
 					take(q, p)
 				}
 			}
 		}
+	}
+	v1 := func(dir string) {
+		for _, ctl := range []string{"cpu", "cpu,cpuacct"} {
+			if b, ok := readHead(root, join(ctl, dir, "cpu.cfs_quota_us")); ok {
+				if q, _, ok := leadingUint(b); ok {
+					if b, ok := readHead(root, join(ctl, dir, "cpu.cfs_period_us")); ok {
+						if p, _, ok := leadingUint(b); ok {
+							take(q, p)
+						}
+					}
+				}
+			}
+		}
+	}
+	v2("")
+	v1("")
+	p2, p1 := cgroupPaths(proc)
+	for _, d := range cgroupDirs(p2) {
+		v2(d)
+	}
+	for _, d := range cgroupDirs(p1) {
+		v1(d)
 	}
 	return limit
 }

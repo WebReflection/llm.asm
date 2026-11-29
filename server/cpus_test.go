@@ -49,7 +49,7 @@ func TestCgroupCPULimit(t *testing.T) {
 		{"both-v2-smaller", map[string]string{"cpu.max": "150000 100000\n", q: "900000\n", p: "100000\n"}, 2},
 		{"v2-max-v1", map[string]string{"cpu.max": "max 100000\n", q: "200000\n", p: "100000\n"}, 2},
 	} {
-		if got := cgroupCPULimit(cgFS(c.files)); got != c.want {
+		if got := cgroupCPULimit(cgFS(c.files), "0::/\n"); got != c.want {
 			t.Errorf("%s: limit %d, want %d", c.name, got, c.want)
 		}
 	}
@@ -70,7 +70,7 @@ func TestUsableCPUs(t *testing.T) {
 		{none, 0, 32},
 		{none, 128, 128}, // engineArgv clamps to 64
 	} {
-		if got := usableCPUs(c.root, c.affinity); got != c.want {
+		if got := usableCPUs(c.root, "", c.affinity); got != c.want {
 			t.Errorf("usableCPUs(affinity %d) = %d, want %d", c.affinity, got, c.want)
 		}
 	}
@@ -84,11 +84,72 @@ func TestUsableCPUsDir(t *testing.T) {
 	}
 	os.WriteFile(filepath.Join(dir, "cpu", "cpu.cfs_quota_us"), []byte("150000\n"), 0o644)
 	os.WriteFile(filepath.Join(dir, "cpu", "cpu.cfs_period_us"), []byte("100000\n"), 0o644)
-	if got := usableCPUs(os.DirFS(dir), 16); got != 2 {
+	if got := usableCPUs(os.DirFS(dir), "", 16); got != 2 {
 		t.Fatalf("got %d, want 2", got)
 	}
-	if got := usableCPUs(os.DirFS(filepath.Join(dir, "absent")), 16); got != 16 {
+	if got := usableCPUs(os.DirFS(filepath.Join(dir, "absent")), "", 16); got != 16 {
 		t.Fatalf("missing root: got %d, want 16", got)
+	}
+}
+
+// The /proc/self/cgroup walk: the process's own cgroup and each parent.
+func TestCgroupCPULimitWalk(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		files map[string]string
+		proc  string
+		want  int
+	}{
+		{"v2-leaf", map[string]string{"a/b/cpu.max": "300000 100000\n"}, "0::/a/b\n", 3},
+		{"v2-parent-only", map[string]string{"a/cpu.max": "200000 100000\n", "a/b/cpu.max": "max 100000\n"}, "0::/a/b\n", 2},
+		{"v2-deep-min", map[string]string{"a/cpu.max": "500000 100000\n", "a/b/cpu.max": "250000 100000\n",
+			"a/b/c/d/cpu.max": "400000 100000\n"}, "0::/a/b/c/d\n", 3},
+		{"v2-root-and-leaf", map[string]string{"cpu.max": "100000 100000\n", "a/cpu.max": "400000 100000\n"}, "0::/a\n", 1},
+		{"v2-missing-dirs", map[string]string{"cpu.max": "max 100000\n"}, "0::/no/such/dir\n", 0},
+		{"v2-unrelated", map[string]string{"x/cpu.max": "100000 100000\n"}, "0::/a/b\n", 0},
+		{"v1-cpu", map[string]string{"cpu/s/t/cpu.cfs_quota_us": "200000\n", "cpu/s/t/cpu.cfs_period_us": "100000\n"},
+			"5:cpuacct:/q\n4:cpu:/s/t\n0::/\n", 2},
+		{"v1-cpu-cpuacct-parent", map[string]string{"cpu,cpuacct/s/cpu.cfs_quota_us": "150000\n",
+			"cpu,cpuacct/s/cpu.cfs_period_us": "100000\n", "cpu,cpuacct/s/t/cpu.cfs_quota_us": "-1\n",
+			"cpu,cpuacct/s/t/cpu.cfs_period_us": "100000\n"}, "12:pids:/s/t\n3:cpu,cpuacct:/s/t\n", 2},
+		{"v1-mount-root-cpuacct", map[string]string{"cpu,cpuacct/cpu.cfs_quota_us": "100000\n",
+			"cpu,cpuacct/cpu.cfs_period_us": "100000\n"}, "", 1},
+		{"v1-cpuacct-only", map[string]string{"cpu/s/cpu.cfs_quota_us": "100000\n", "cpu/s/cpu.cfs_period_us": "100000\n"},
+			"3:cpuacct:/s\n", 0},
+		{"v1-no-period", map[string]string{"cpu/s/cpu.cfs_quota_us": "100000\n"}, "4:cpu:/s\n", 0},
+		{"v1-and-v2", map[string]string{"cpu/s/cpu.cfs_quota_us": "400000\n", "cpu/s/cpu.cfs_period_us": "100000\n",
+			"u/cpu.max": "300000 100000\n"}, "4:cpu,cpuacct:/s\n0::/u\n", 3},
+		{"no-proc", map[string]string{"a/cpu.max": "100000 100000\n"}, "", 0},
+		{"proc-garbage", map[string]string{"a/cpu.max": "100000 100000\n"}, "nonsense\n0:a\n1::rel/a\n", 0},
+		{"proc-no-newline", map[string]string{"a/cpu.max": "100000 100000\n"}, "0::/a", 1},
+		{"first-v2-wins", map[string]string{"a/cpu.max": "100000 100000\n", "b/cpu.max": "300000 100000\n"}, "0::/b\n0::/a\n", 3},
+		{"trailing-slash", map[string]string{"a/cpu.max": "200000 100000\n"}, "0::/a/b/\n", 2},
+	} {
+		if got := cgroupCPULimit(cgFS(c.files), c.proc); got != c.want {
+			t.Errorf("%s: limit %d, want %d", c.name, got, c.want)
+		}
+	}
+	if got := usableCPUs(cgFS(map[string]string{"a/b/cpu.max": "300000 100000\n"}), "0::/a/b\n", 16); got != 3 {
+		t.Errorf("usableCPUs with a nested quota: %d, want 3", got)
+	}
+}
+
+// A real directory tree and proc file, as the server reads them.
+func TestCgroupWalkDir(t *testing.T) {
+	dir := t.TempDir()
+	scope := filepath.Join(dir, "system.slice", "run-u1.scope")
+	if err := os.MkdirAll(scope, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(dir, "cpu.max"), []byte("max 100000\n"), 0o644)
+	os.WriteFile(filepath.Join(scope, "cpu.max"), []byte("400000 100000\n"), 0o644)
+	proc := filepath.Join(dir, "proc-cgroup")
+	os.WriteFile(proc, []byte("0::/system.slice/run-u1.scope\n"), 0o644)
+	if got := usableCPUs(os.DirFS(dir), readProcCgroup(proc), 64); got != 4 {
+		t.Fatalf("got %d, want 4", got)
+	}
+	if got := readProcCgroup(filepath.Join(dir, "absent")); got != "" {
+		t.Fatalf("missing proc file: %q", got)
 	}
 }
 

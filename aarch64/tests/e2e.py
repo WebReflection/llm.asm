@@ -100,12 +100,53 @@ TIMING_RES = [
 DECODE_THREADS_RE = re.compile(rb"(\[asm-llm\] decode : [0-9]+ tok in # ms \(# tok/s, threads=)([0-9]+)")
 
 
-def cgroup_cpu_limit(root="/sys/fs/cgroup"):
+def cgroup_paths(proc="/proc/self/cgroup"):
+    """(v2 path, v1 cpu path) from a /proc/self/cgroup text, None = absent.
+    Same rule as tp_cg_parse in threads.s: lines "<id>:<controllers>:<path>",
+    an empty controller list is the v2 line, a comma-separated list holding
+    "cpu" the v1 cpu line; the path must start with '/'; first match wins;
+    at most 4095 bytes are read."""
+    try:
+        with open(proc, "rb") as f:
+            text = f.read(4095)
+    except OSError:
+        return None, None
+    text = text.split(b"\0", 1)[0]
+    v2 = v1 = None
+    for line in text.split(b"\n"):
+        parts = line.split(b":", 2)
+        if len(parts) < 3 or not parts[2].startswith(b"/"):
+            continue
+        path = parts[2].decode("utf-8", "surrogateescape")
+        if parts[1] == b"":
+            if v2 is None:
+                v2 = path
+        elif v1 is None and b"cpu" in parts[1].split(b","):
+            v1 = path
+    return v2, v1
+
+
+def cgroup_dirs(path):
+    """path and each parent directory, stopping before "/" (tp_cg_walk)."""
+    out = []
+    n = len(path)
+    while n > 1:
+        out.append(path[:n])
+        n = path.rfind("/", 0, n)   # parent: up to the last '/' before n
+        n = max(n, 0)
+    return out
+
+
+def cgroup_cpu_limit(root="/sys/fs/cgroup", proc="/proc/self/cgroup"):
     """CPU limit from the cgroup quota files, None = no limit. Same rule as
-    tp_usable_cpus in threads.s: <root>/cpu.max (v2, "max <period>" or
-    "<quota> <period>") and <root>/cpu/cpu.cfs_{quota,period}_us (v1, -1 = no
-    limit), ceil(quota / period), the smaller of the readable limits."""
+    tp_cgroup_cpus in threads.s: cpu.max (v2, "max <period>" or "<quota>
+    <period>") and cpu.cfs_{quota,period}_us (v1 under <root>/cpu and
+    <root>/cpu,cpuacct, -1 = no limit), ceil(quota / period), at the mount
+    root and in each directory from the process's own cgroup (from proc) up
+    to the root; the smallest of the readable limits."""
     def read(path):
+        if len(path.encode("utf-8", "surrogateescape")) >= 4095:
+            return None
         try:
             with open(path, "rb") as f:
                 return f.read(63).decode("ascii", "replace")
@@ -115,26 +156,36 @@ def cgroup_cpu_limit(root="/sys/fs/cgroup"):
         m = re.match(r"[0-9]{1,19}", t or "")
         return int(m.group(0)) if m else None
     limits = []
-    v2 = read(os.path.join(root, "cpu.max"))
-    if v2 and not v2.startswith("m"):
-        m = re.match(r"([0-9]{1,19}) ([0-9]{1,19})", v2)
-        if m and int(m.group(1)) and int(m.group(2)):
-            q, p = int(m.group(1)), int(m.group(2))
-            limits.append(-(-q // p))
-    q = num(read(os.path.join(root, "cpu", "cpu.cfs_quota_us")))
-    if q is not None:
-        p = num(read(os.path.join(root, "cpu", "cpu.cfs_period_us")))
-        if q and p:
-            limits.append(-(-q // p))
+    def v2(d):
+        t = read(root + d + "/cpu.max")
+        if t and not t.startswith("m"):
+            m = re.match(r"([0-9]{1,19}) ([0-9]{1,19})", t)
+            if m and int(m.group(1)) and int(m.group(2)):
+                q, p = int(m.group(1)), int(m.group(2))
+                limits.append(-(-q // p))
+    def v1(d):
+        for ctl in ("/cpu", "/cpu,cpuacct"):
+            q = num(read(root + ctl + d + "/cpu.cfs_quota_us"))
+            if q is not None:
+                p = num(read(root + ctl + d + "/cpu.cfs_period_us"))
+                if q and p:
+                    limits.append(-(-q // p))
+    v2("")
+    v1("")
+    p2, p1 = cgroup_paths(proc)
+    for d in cgroup_dirs(p2 or ""):
+        v2(d)
+    for d in cgroup_dirs(p1 or ""):
+        v1(d)
     return min(limits) if limits else None
 
 
-def a64_usable_cpus(root="/sys/fs/cgroup"):
+def a64_usable_cpus(root="/sys/fs/cgroup", proc="/proc/self/cgroup"):
     try:
         n = len(os.sched_getaffinity(0))
     except (AttributeError, OSError):
         n = 0
-    lim = cgroup_cpu_limit(root)
+    lim = cgroup_cpu_limit(root, proc)
     if lim is not None:
         n = min(n, lim) if n else lim
     return n or 32
