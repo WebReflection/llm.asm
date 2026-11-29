@@ -1,6 +1,6 @@
 # Contributing to llm.asm
 
-Thank you for checking out **llm.asm**! This repository explores how far extreme low-level AI can go without runtime bloat—tens of kilobytes, zero libc, deterministic math, and hard hardware verification.
+Thank you for checking out **llm.asm**! This repository explores how far extreme low-level AI can go without runtime bloat: tens of kilobytes, zero libc, deterministic math, and hard hardware verification.
 
 To keep `main` focused and maintainable, please review our scope and pull request guidelines before contributing.
 
@@ -20,7 +20,7 @@ PRs that directly strengthen the existing phases and core ethos are welcome:
 - **Bug fixes & safety:** Bounds checks, argument parsing safety, ELF/Multiboot/NPT edge cases, register/ABI preservation, and crash or leak fixes.
 - **Docs & size accuracy:** Fixing broken commands, clarifying reproduction steps, and keeping binary sizes and benchmark numbers strictly factual.
 - **Pure x86-64 NASM optimizations & ISA fallbacks:** Faster AVX2/FMA/F16C kernels, clean fallback paths (e.g., AVX1) that preserve `FAST_Q8=1|0` and bit-exactness, and compact zero-dependency kernel or model work.
-- **Unified bare-metal boot & hardware fixes:** Real-hardware ACPI/APIC, VGA/serial, and loader fixes—please check open PRs first so we do not duplicate loaders.
+- **Unified bare-metal boot & hardware fixes:** Real-hardware ACPI/APIC, VGA/serial, and loader fixes - please check open PRs first so we do not duplicate loaders.
 - **CI & automated verification:** Clean scripts and CI workflows covering `make all`, `make check-all`, and existing parity harnesses.
 
 ## What Belongs in Your Own Fork / Repo (Out of Scope for `main`)

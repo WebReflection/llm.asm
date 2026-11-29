@@ -81,7 +81,6 @@ extern sample_top_p
 extern tp_init
 extern tp_shutdown
 extern tp_n_threads
-extern tp_default_threads
 extern tp_set_cpus
 extern tp_set_cgroup_root
 extern tp_set_proc_cgroup
@@ -128,8 +127,7 @@ _start:
     lea     rax, [rel def_prompt]
     mov     [rel opt_prompt], rax
     mov     qword [rel opt_max_tok], 128
-    mov     qword [rel opt_threads], 0
-    mov     dword [rel opt_t_given], 0
+    mov     qword [rel opt_threads], 0  ; 0 = auto-detect available CPUs
     mov     qword [rel opt_ctx_len], 2048
     mov     dword [rel opt_think], 0
     mov     dword [rel opt_raw], 0
@@ -191,6 +189,9 @@ _start:
     jae     .usage
     mov     rdi, [r13 + rbx*8]
     call    parse_u64
+    mov     ecx, MAX_GEN_TOKENS         ; capacity of CTX_BUF_GEN
+    cmp     rax, rcx
+    cmova   rax, rcx
     mov     [rel opt_max_tok], rax
     jmp     .arg_next
 
@@ -206,7 +207,6 @@ _start:
     mov     rdi, [r13 + rbx*8]
     call    parse_u64
     mov     [rel opt_threads], rax
-    mov     dword [rel opt_t_given], 1
     jmp     .arg_next
 
 .chk_c:
@@ -402,13 +402,6 @@ _start:
     test    rdi, rdi
     jz      .usage
 
-    ; Default -t: usable CPUs (affinity mask, cgroup CPU quota), at most 32
-    cmp     dword [rel opt_t_given], 0
-    jne     .threads_set
-    call    tp_default_threads
-    mov     [rel opt_threads], rax
-.threads_set:
-    mov     rdi, [rel opt_model]
 
     ; Load & mmap model
     mov     rsi, [rel opt_ctx_len]
@@ -419,6 +412,7 @@ _start:
     ; Start thread pool
     mov     rdi, [rel opt_threads]
     call    tp_init
+    mov     [rel opt_threads], rax
 
     lea     rbp, [rel g_ctx]
     cmp     dword [rel opt_worker], 0
@@ -1702,7 +1696,7 @@ msg_usage:
     db "  -m <path>            Path to .asmbin model (required)", 10
     db "  -p <prompt>          Prompt text (default: Hello!)", 10
     db "  -n <max_tokens>      Max generated tokens (default: 128)", 10
-    db "  -t <threads>         Thread count (default: usable CPUs, max 32)", 10
+    db "  -t <threads>         Thread count (default: auto)", 10
     db "  -c <ctx_len>         Max context / KV cache length (default: 2048)", 10
     db "  --chat               Interactive multi-turn chat (preserves KV-cache)", 10
     db "  --think              Enable Qwen3 <think> reasoning mode", 10
@@ -1733,7 +1727,6 @@ opt_chat:         resd 1
 opt_has_prompt:   resd 1
 opt_print_toks:   resd 1
 opt_worker:       resd 1
-opt_t_given:      resd 1
 alignb 8
 tm_prefill_start: resq 1
 tm_prefill_end:   resq 1

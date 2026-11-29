@@ -30,7 +30,8 @@ images ran on an Apple M5 (Linux VM under Docker Desktop). One multi-arch OCI
 archive per target was built with `OCI_OUT`; its index lists linux/amd64 and
 linux/arm64. The same build is published as
 `ghcr.io/jpr5/llm.asm:eval-qwen3-0.6b` and `:server-qwen3-0.6b` (one tag per
-target, both platforms); the pulled images themselves were not re-tested. Known not to
+target, both platforms). The arm64 images were pulled from the registry and
+run on the M5; the amd64 half was not pulled and re-run. Known not to
 work: the amd64 image under Docker Desktop's x86 emulation on Apple silicon
 (the engine dies with SIGSEGV); it runs on real x86.
 

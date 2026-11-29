@@ -10,6 +10,7 @@
 %define SYS_fstat           5
 %define SYS_mmap            9
 %define SYS_munmap          11
+%define SYS_sched_yield     24
 %define SYS_clone           56
 %define SYS_exit            60
 %define SYS_futex           202

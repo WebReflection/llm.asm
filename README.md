@@ -219,7 +219,7 @@ Not tested:
 
 - The ECS deployment in `deploy/aws/`: never applied to an AWS account.
 - Real pre-AVX2 x86 hardware: the CPU check was only exercised under qemu.
-- The images as pulled from the registry: they were pushed with `make image-eval-multi` / `image-server-multi` and the registry index lists both platforms, but the tested images were the same build loaded locally, not pulled.
+- The amd64 half of the published images as pulled from the registry. The arm64 eval and server images were pulled and run on the M5 (same output hash as the local build); the amd64 images tested on the EPYC were the same Dockerfile built and loaded locally.
 - The amd64 image under x86 emulation on Apple silicon: with Docker Desktop the engine dies with SIGSEGV there. It runs on real x86.
 - cgroup v1 hosts and machines with more than two NUMA nodes: covered by tests with fake directory trees only.
 - Assemblers other than those used here: GNU binutils 2.41 and 2.42 and clang 18 for A64, nasm 2.16 for x86, and the Debian bookworm packages the Dockerfile installs.
