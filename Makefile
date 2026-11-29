@@ -1066,6 +1066,17 @@ test-threads-x86: $(TARGET) $(WORKER_DEP)
 	$(PYTHON) $(A64_DIR)/tests/x86_threads_test.py --bin $(TARGET) \
 		--model $(WORKER_MODELS)/synth-s1-v2.asmbin --run "$(X86_RUN)"
 
+# Exporter (scripts/test_export.py): fabricated checkpoints (scripts/make_synth_hf.py),
+# single file vs shards vs the exporter at EXPORT_REF (byte-identical), untied
+# lm_head refused; on an x86_64 host also x86 vs A64 exact on the exported files.
+EXPORT_REF ?= 765a25d
+.PHONY: test-export
+test-export: $(if $(filter x86_64,$(HOST_ARCH)),$(TARGET) $(A64_EXACT_TARGET))
+	mkdir -p $(BUILD)/export-test
+	git show $(EXPORT_REF):scripts/export_weights.py > $(BUILD)/export-test/export_weights_ref.py
+	$(PYTHON) scripts/test_export.py --work $(BUILD)/export-test --old $(BUILD)/export-test/export_weights_ref.py \
+		$(if $(filter x86_64,$(HOST_ARCH)),--engines $(TARGET) $(A64_EXACT_TARGET) --run "$(A64_RUN)")
+
 # Decode benchmark (scripts/bench_compare.sh; sh + awk only, see its header).
 #   make bench-a64 MODEL=models/qwen3-0.6b-q8_0.asmbin [BENCH_THREADS="1 2 4 8 16 32 64"]
 #        [BENCH_ROUNDS=5] [BENCH_NGEN=64] [VARIANTS="15 16 19 2 exact"]
