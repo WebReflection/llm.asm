@@ -1,0 +1,127 @@
+# server: HTTP front end for asm-llm
+
+A static Go binary (standard library only) that runs `asm-llm --worker` as a
+supervised child process and serves an OpenAI-compatible API. The worker
+protocol is specified in [aarch64/DESIGN.md](../aarch64/DESIGN.md), "Worker
+mode".
+
+```bash
+make server                     # build/server/server, build/server/server-linux-arm64
+make test-server                # go vet, unit tests, integration test with the real engine
+build/server/server -engine build/a64/asm-llm -model models/qwen3-0.6b-q8_0.asmbin -threads 8
+```
+
+On an x86 host the engine can run under qemu for testing:
+`-engine-run "qemu-aarch64 -cpu max"`.
+
+## API
+
+| endpoint | |
+|---|---|
+| `POST /v1/chat/completions` | OpenAI chat completions, `stream` false or true (SSE `data:` chunks, then `data: [DONE]`) |
+| `GET /v1/models` | the one model, id `MODEL_NAME` |
+| `GET /healthz` | liveness: 200 while the process runs |
+| `GET /readyz` | readiness: 200 when the engine has loaded the model and is not shutting down, else 503 |
+| `GET /metrics` | Prometheus text format |
+
+Request fields used: `model` (empty or `MODEL_NAME`, otherwise 404),
+`messages` (roles `system`, `developer` = system, `user`, `assistant`;
+content as a string or an array of `text` parts; the last message must be
+`user`), `max_tokens` / `max_completion_tokens` (1..8192, default
+`DEFAULT_MAX_TOKENS`), `temperature` (0..2, default 0 = greedy, as the CLI),
+`top_p` ((0, 1], default 0.95, as the CLI), `seed` (default: random),
+`stream`, `stream_options.include_usage`. Rejected with 400: `n` other than
+1, `stop`, `tools`, `logprobs: true`. Other fields are ignored. Errors use the
+OpenAI shape `{"error": {"message", "type", "param", "code"}}`.
+
+`finish_reason` is `stop` at an end-of-sequence token and `length` at
+`max_tokens` or when the context (`CTX_LEN`) is full. `usage` reports the
+engine's prompt and generated token counts.
+
+### Thinking
+
+Off by default, as in the CLI: the prompt ends with an empty
+`<think>\n\n</think>\n\n` block and the model answers directly. `"think":
+true` or `"chat_template_kwargs": {"enable_thinking": true}` leaves it out;
+the model then writes its reasoning as `<think>...</think>` at the start of
+`content` (it is not split into a separate field). In earlier assistant
+messages everything up to the last `</think>` is dropped, as in the Qwen3
+template.
+
+### Prompt construction
+
+The front end builds the Qwen3 chat template itself and sends the engine
+special tokens and role names as token ids and message contents as text,
+which the engine encodes with its built-in BPE (the encoder the CLI uses).
+For a single user message this gives exactly the tokens of
+`asm-llm -p TEXT` (tested). The API is stateless: every request carries the
+whole conversation and starts from an empty KV cache; there is no prefix
+reuse between requests.
+
+## Concurrency, timeouts, cancellation
+
+The engine runs one request at a time. Further requests wait in a FIFO queue
+of `QUEUE_SIZE`; when it is full the server answers 503 with `Retry-After`.
+`REQUEST_TIMEOUT` covers queueing and generation (504, or an error event in
+a stream). When the client disconnects or the timeout fires, the server sends
+the worker a CANCEL frame; the worker checks for it before every prefill
+token and after every generated token, stops, and answers with its final
+frame. If it does not answer within `ENGINE_CANCEL_TIMEOUT` it is killed and
+restarted.
+
+The worker is restarted with exponential backoff (0.5 s up to 30 s) whenever
+it exits; `/readyz` fails while it is down and requests get 503. On SIGTERM or
+SIGINT the server fails readiness, stops accepting connections, lets running
+requests finish for `SHUTDOWN_TIMEOUT`, then cancels them, then stops the
+worker (EOF on its stdin, then SIGTERM, then SIGKILL). As PID 1 it also reaps
+orphaned processes.
+
+## Configuration
+
+Every flag has an environment variable; the flag wins.
+
+| flag | env | default | |
+|---|---|---|---|
+| `-listen` | `LISTEN` | `:8080` | listen address |
+| `-engine` | `ENGINE_PATH` | `/asm-llm` | engine binary |
+| `-engine-run` | `ENGINE_RUN` | empty | runner prefix (e.g. qemu) |
+| `-model` | `MODEL_PATH` | `/model/model.asmbin` | model file |
+| `-model-name` | `MODEL_NAME` | `qwen3-0.6b` | model id in the API |
+| `-threads` | `THREADS` | 0 | engine `-t`; 0 = CPUs in the affinity mask |
+| `-ctx` | `CTX_LEN` | 2048 | engine `-c` (capped by the model's max sequence length) |
+| `-queue` | `QUEUE_SIZE` | 4 | waiting requests |
+| `-request-timeout` | `REQUEST_TIMEOUT` | 5m | per request, including the queue |
+| `-shutdown-timeout` | `SHUTDOWN_TIMEOUT` | 25s | drain time on SIGTERM |
+| `-startup-timeout` | `ENGINE_STARTUP_TIMEOUT` | 2m | model load |
+| `-cancel-timeout` | `ENGINE_CANCEL_TIMEOUT` | 10s | cancel acknowledgement |
+| `-max-body` | `MAX_BODY_BYTES` | 1048576 | request body limit (413) |
+| `-max-messages` | `MAX_MESSAGES` | 256 | messages per request |
+| `-default-max-tokens` | `DEFAULT_MAX_TOKENS` | 512 | |
+| `-default-temperature` | `DEFAULT_TEMPERATURE` | 0 | |
+| `-default-top-p` | `DEFAULT_TOP_P` | 0.95 | |
+| `-retry-after` | `RETRY_AFTER` | 1 | seconds, on 503 |
+| `-log-format` | `LOG_FORMAT` | `text` | `text` or `json` (stderr) |
+| `-healthcheck` | | | probe `/readyz` on the listen port, exit 0 or 1 |
+
+Logs: one line per request on stderr (method, path, status, duration, token
+counts, stop reason, queue wait); prompt and output text are never logged.
+Engine stderr lines are logged as warnings.
+
+## Limits
+
+- Prompt length: the context (`CTX_LEN` tokens) and the engine's 8192-slot
+  prompt buffer. The engine's BPE starts from one token per byte, so each
+  message's UTF-8 length must also fit the buffer slots still free when it is
+  encoded. Over-long prompts get 400 `context_length_exceeded`.
+- Generated tokens: at most 8192 per request, and generation stops when the
+  context is full.
+- One request at a time per engine; scale by running more containers.
+
+## Metrics
+
+`asmllm_requests_total{code}`, `asmllm_requests_in_flight`,
+`asmllm_queue_depth`, `asmllm_engine_up`, `asmllm_engine_restarts_total`,
+`asmllm_prompt_tokens_total`, `asmllm_generated_tokens_total`,
+`asmllm_cancelled_total`, histograms `asmllm_prefill_seconds`,
+`asmllm_decode_seconds`, `asmllm_decode_tokens_per_second`. Code 499 counts
+requests whose client went away.

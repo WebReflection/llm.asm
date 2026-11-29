@@ -709,7 +709,7 @@ test-fast-bugs-a64: $(A64_KT) $(A64_EXACT_TARGET) $(A64_BUILD)/kt_a64.o $(A64_CO
 # Everything: exact golden tests + fast-mode tests.
 test-a64-modes: test-kernels-a64 test-e2e-a64 test-fast-a64
 
-# --- 8. Worker mode, benchmark ------------------------------------------------
+# --- 8. Worker mode, benchmark, HTTP front end ---------------------------------
 # Synthetic models for the worker and server tests: the e2e recordings' copy
 # when present, otherwise generated into build/synth (python3 + numpy).
 SYNTH_DIR     := $(BUILD)/synth
@@ -718,7 +718,7 @@ WORKER_BIN    ?= $(A64_TARGET)
 WORKER_ARGS   ?=
 WORKER_DEP    := $(if $(filter $(SYNTH_DIR),$(WORKER_MODELS)),$(SYNTH_DIR)/models.json)
 
-.PHONY: synth-models test-worker-a64 bench-a64
+.PHONY: synth-models test-worker-a64 bench-a64 server test-server
 
 $(SYNTH_DIR)/models.json: $(SYNTH_PY)
 	$(PYTHON) $(SYNTH_PY) --out $(SYNTH_DIR)
@@ -751,6 +751,26 @@ bench-a64: $(BENCH_BINS)
 	BUILD_DIR="$(A64_BUILD)" THREADS="$(BENCH_THREADS)" ROUNDS="$(BENCH_ROUNDS)" NGEN="$(BENCH_NGEN)" \
 	RUN="$(A64_RUN)" LLAMA_BENCH="$(LLAMA_BENCH)" GGUF="$(GGUF)" OVERSUB="$(OVERSUB)" \
 	$(if $(BENCH_OUT),OUT="$(BENCH_OUT)") sh scripts/bench_compare.sh
+
+# HTTP front end (server/, Go standard library only).
+#   build/server/server              host build
+#   build/server/server-linux-arm64  static linux/arm64 build (what the image ships)
+# test-server: go vet + unit tests + an integration test that drives the real
+# engine (under A64_RUN when cross) with a synthetic model.
+SERVER_SRC := $(wildcard server/*.go) server/go.mod
+
+server: $(BUILD)/server/server $(BUILD)/server/server-linux-arm64
+
+$(BUILD)/server/server: $(SERVER_SRC)
+	cd server && CGO_ENABLED=0 $(GO) build -trimpath -o ../$@ .
+
+$(BUILD)/server/server-linux-arm64: $(SERVER_SRC)
+	cd server && CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GO) build -trimpath -ldflags="-s -w" -o ../$@ .
+
+test-server: $(A64_TARGET) $(WORKER_DEP)
+	cd server && $(GO) vet ./...
+	cd server && ASMLLM_ENGINE=$(abspath $(A64_TARGET)) ASMLLM_MODEL=$(abspath $(WORKER_MODELS))/synth-s1-v2.asmbin \
+		ENGINE_RUN="$(A64_RUN)" $(GO) test -count=1 ./...
 
 clean:
 	rm -rf $(BUILD)

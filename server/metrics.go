@@ -1,0 +1,132 @@
+package main
+
+// Prometheus text exposition (format 0.0.4), written by hand to stay within
+// the standard library.
+
+import (
+	"fmt"
+	"io"
+	"math"
+	"sort"
+	"strconv"
+	"sync"
+)
+
+type histogram struct {
+	bounds []float64
+	counts []uint64 // per bucket, not cumulative
+	sum    float64
+	count  uint64
+}
+
+func newHistogram(bounds ...float64) *histogram {
+	return &histogram{bounds: bounds, counts: make([]uint64, len(bounds)+1)}
+}
+
+func (h *histogram) observe(v float64) {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return
+	}
+	i := sort.SearchFloat64s(h.bounds, v) // first bound >= v (le semantics)
+	h.counts[i]++
+	h.sum += v
+	h.count++
+}
+
+func (h *histogram) write(w io.Writer, name, help string) {
+	fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s histogram\n", name, help, name)
+	var cum uint64
+	for i, b := range h.bounds {
+		cum += h.counts[i]
+		fmt.Fprintf(w, "%s_bucket{le=\"%s\"} %d\n", name, strconv.FormatFloat(b, 'g', -1, 64), cum)
+	}
+	cum += h.counts[len(h.bounds)]
+	fmt.Fprintf(w, "%s_bucket{le=\"+Inf\"} %d\n%s_sum %s\n%s_count %d\n", name, cum, name,
+		strconv.FormatFloat(h.sum, 'g', -1, 64), name, h.count)
+}
+
+// Metrics holds the server's counters; gauges are read from callbacks at scrape time.
+type Metrics struct {
+	mu           sync.Mutex
+	requests     map[string]uint64 // by HTTP status code
+	promptTokens uint64
+	genTokens    uint64
+	cancelled    uint64
+	prefill      *histogram
+	decode       *histogram
+	tps          *histogram
+
+	InFlight   func() int
+	QueueDepth func() int
+	EngineUp   func() bool
+	Restarts   func() uint64
+}
+
+func NewMetrics() *Metrics {
+	secs := []float64{0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300}
+	return &Metrics{
+		requests: map[string]uint64{},
+		prefill:  newHistogram(secs...),
+		decode:   newHistogram(secs...),
+		tps:      newHistogram(1, 2, 5, 10, 20, 30, 50, 75, 100, 150, 200, 300, 500),
+	}
+}
+
+func (m *Metrics) Request(status int) {
+	m.mu.Lock()
+	m.requests[strconv.Itoa(status)]++
+	m.mu.Unlock()
+}
+
+// Generation records one finished engine request.
+func (m *Metrics) Generation(d *Done) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.promptTokens += uint64(d.NPrompt)
+	m.genTokens += uint64(d.NGen)
+	if d.Stop == stopCancelled {
+		m.cancelled++
+	}
+	pre, dec := float64(d.PrefillNS)/1e9, float64(d.DecodeNS)/1e9
+	m.prefill.observe(pre)
+	m.decode.observe(dec)
+	if d.NGen > 1 && dec > 0 { // same definition as the CLI: decode passes / decode time
+		m.tps.observe(float64(d.NGen-1) / dec)
+	}
+}
+
+func (m *Metrics) Write(w io.Writer) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	fmt.Fprintf(w, "# HELP asmllm_requests_total Chat completion requests by HTTP status.\n# TYPE asmllm_requests_total counter\n")
+	codes := make([]string, 0, len(m.requests))
+	for c := range m.requests {
+		codes = append(codes, c)
+	}
+	sort.Strings(codes)
+	for _, c := range codes {
+		fmt.Fprintf(w, "asmllm_requests_total{code=%q} %d\n", c, m.requests[c])
+	}
+	gauge := func(name, help string, v float64) {
+		fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s gauge\n%s %s\n", name, help, name, name, strconv.FormatFloat(v, 'g', -1, 64))
+	}
+	counter := func(name, help string, v uint64) {
+		fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s counter\n%s %d\n", name, help, name, name, v)
+	}
+	b2f := func(b bool) float64 {
+		if b {
+			return 1
+		}
+		return 0
+	}
+	gauge("asmllm_requests_in_flight", "Requests currently running in the engine (0 or 1).", float64(m.InFlight()))
+	gauge("asmllm_queue_depth", "Requests waiting for the engine.", float64(m.QueueDepth()))
+	gauge("asmllm_engine_up", "1 if the engine worker is running and has loaded the model.", b2f(m.EngineUp()))
+	counter("asmllm_engine_restarts_total", "Engine worker restarts.", m.Restarts())
+	counter("asmllm_prompt_tokens_total", "Prompt tokens processed.", m.promptTokens)
+	counter("asmllm_generated_tokens_total", "Tokens generated.", m.genTokens)
+	counter("asmllm_cancelled_total", "Engine requests stopped by cancellation (client gone or timeout).", m.cancelled)
+	m.prefill.write(w, "asmllm_prefill_seconds", "Prefill time per request.")
+	m.decode.write(w, "asmllm_decode_seconds", "Decode time per request.")
+	m.tps.write(w, "asmllm_decode_tokens_per_second", "Decode throughput per request (requests with at least 2 tokens).")
+}
