@@ -28,6 +28,10 @@ fi
 [ -f "$tarball" ] || { echo "test-a64-native: no such tarball: $tarball"; exit 2; }
 
 root=$(pwd)
+# Without HOME (cloud-init) go has no build cache directory.
+if [ -z "${HOME:-}" ] && [ -z "${GOCACHE:-}" ]; then
+	GOCACHE=$root/build/gocache; export GOCACHE
+fi
 dest=$root/build/golden-native
 logs=$root/build/native-logs
 sum=$(cksum < "$tarball" | tr ' ' -)

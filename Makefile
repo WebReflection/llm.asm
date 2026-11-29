@@ -1072,25 +1072,27 @@ bench-a64: $(BENCH_BINS)
 # A64 engine (under A64_RUN when cross) with a synthetic model; test-server-x86
 # the same with the x86 engine (x86_64 host).
 SERVER_SRC := $(wildcard server/*.go) server/go.mod
+# Without HOME (cloud-init, some CI runners) go has no build cache directory.
+GO_ENV     := $(if $(HOME)$(GOCACHE),,GOCACHE=$(abspath $(BUILD))/gocache)
 
 server: $(BUILD)/server/server $(BUILD)/server/server-linux-arm64 $(BUILD)/server/server-linux-amd64
 
 $(BUILD)/server/server: $(SERVER_SRC)
-	cd server && CGO_ENABLED=0 $(GO) build -trimpath -o ../$@ .
+	cd server && $(GO_ENV) CGO_ENABLED=0 $(GO) build -trimpath -o ../$@ .
 
 $(BUILD)/server/server-linux-%: $(SERVER_SRC)
-	cd server && CGO_ENABLED=0 GOOS=linux GOARCH=$* $(GO) build -trimpath -ldflags="-s -w" -o ../$@ .
+	cd server && $(GO_ENV) CGO_ENABLED=0 GOOS=linux GOARCH=$* $(GO) build -trimpath -ldflags="-s -w" -o ../$@ .
 
 test-server: $(A64_TARGET) $(WORKER_DEP)
-	cd server && $(GO) vet ./...
+	cd server && $(GO_ENV) $(GO) vet ./...
 	cd server && ASMLLM_ENGINE=$(abspath $(A64_TARGET)) ASMLLM_MODEL=$(abspath $(WORKER_MODELS))/synth-s1-v2.asmbin \
-		ENGINE_RUN="$(A64_RUN)" $(GO) test -count=1 ./...
+		ENGINE_RUN="$(A64_RUN)" $(GO_ENV) $(GO) test -count=1 ./...
 
 test-server-x86: $(TARGET) $(WORKER_DEP)
 	@test "$(HOST_ARCH)" = x86_64 || { echo "$@ tests the x86 binary: x86_64 host only"; exit 1; }
-	cd server && $(GO) vet ./...
+	cd server && $(GO_ENV) $(GO) vet ./...
 	cd server && ASMLLM_ENGINE=$(abspath $(TARGET)) ASMLLM_MODEL=$(abspath $(WORKER_MODELS))/synth-s1-v2.asmbin \
-		ENGINE_RUN="$(X86_RUN)" $(GO) test -count=1 ./...
+		ENGINE_RUN="$(X86_RUN)" $(GO_ENV) $(GO) test -count=1 ./...
 
 # Container images (Dockerfile): linux/amd64 ships the x86 engine, linux/arm64
 # the A64 engine; every build step runs on the build platform (no emulation).
