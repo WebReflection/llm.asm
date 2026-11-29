@@ -153,8 +153,10 @@ requests whose client went away.
 
 ## Tested
 
-`make test-server` passed natively on an Apple M5 (Linux VM, A64 engine) and
-under qemu on x86-64; on Graviton it has not been re-run yet after a first
-run failed only because `HOME` was unset (Go build cache). `make
-test-server-x86` passed on an AWS c7a (AMD EPYC 9R14) with `HOME` set. The
-amd64 server image answered a chat completion on the same instance.
+`make test-server` passed natively on Graviton2, 3, 4 and 5 and on an Apple M5
+(Linux VM), with the A64 engine, and under qemu on x86-64. `make
+test-server-x86` passed on an AWS c7a (AMD EPYC 9R14). Both also pass with
+`HOME` unset. On the Gravitons and the c7a the server answered a chat completion
+on the real model; on the c7a it also streamed and returned 400 on bad JSON.
+The amd64 server image answered a chat completion on the c7a with `--cpus=4`
+(engine started with `-t 4`), the arm64 server image on the M5.

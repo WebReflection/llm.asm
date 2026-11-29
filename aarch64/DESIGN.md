@@ -1073,26 +1073,30 @@ is ahead from 8 threads up.
 
 ## Not tested, or open
 
-- The `/proc/self/cgroup` walk on hardware: under `systemd-run --scope -p
-  CPUQuota=400%` on a cgroup v2 host (it was measured to fail before the
-  walk existed), and on a cgroup v1 host. Covered here by fake trees only.
-- The x86 default thread count in `docker run --cpus=4` of the amd64 image
-  (it ran 32 threads before; covered here by fake trees and `taskset`).
-- The NUMA threshold of 3 as shipped (the 3- and 4-thread numbers above were
-  taken with the copy forced on and off), machines with more than two nodes,
-  and the actual page placement (qemu-user has no set_mempolicy; the dev host
-  has one node).
-- The native `test-numa-a64` and `test-server` runs on the Gravitons after
-  the last fixes (a test-detection bug and the missing Go build cache under
-  cloud-init made them fail there; everything else passed natively on
-  Graviton2/3/4/5 and the M5 VM).
+- cgroup v1 hosts: the `/proc/self/cgroup` walk is covered there by fake trees
+  only. On cgroup v2 it was confirmed on hardware: under `systemd-run --scope
+  -p CPUQuota=400%` Graviton2-5 and the EPYC pick 4 threads and run at the
+  `-t 4` speed, and the server passes `-t 4`.
+- Machines with more than two NUMA nodes, and the actual page placement
+  (only the `set_mempolicy` calls were observed: none at 1-2 threads, two from
+  3 threads up on Graviton5; 111 tok/s at 3 threads, 144 at 4, 242 at 8, 310
+  at 16 with the rule as shipped).
 - The x86 engine's CPU check on real pre-AVX2 hardware (tested under qemu CPU
   models Westmere, SandyBridge, IvyBridge only: exit status 4, one line).
+- The amd64 image under x86 emulation on Apple silicon (Docker Desktop): the
+  engine dies with SIGSEGV there. It runs on real x86.
 - Graviton5 at two threads: forcing `il16sdot` measured 81.9 tok/s while the
   automatic choice (also `il16sdot`) measured 88.8; not explained beyond
   run-to-run variation.
 - More than 64 CPUs in one process (the pool caps at 64 threads; the affinity
   buffer holds 8192 CPUs).
+- The ECS files in `deploy/aws/` were never applied.
+
+Confirmed natively after the last change: `make test-a64-native` passes all
+twelve suites on Graviton2, 3, 4 and 5 (HOME unset) and in a Linux VM on an
+Apple M5; the x86 targets pass on an EPYC 9R14, where the amd64 eval image
+with `--cpus=1` picks one thread and the server image with `--cpus=4` passes
+`-t 4`.
 
 ## Worker mode (`--worker`)
 

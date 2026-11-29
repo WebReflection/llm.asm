@@ -25,9 +25,12 @@ with a read-only root filesystem and all capabilities dropped.
 Status. Built and run: the amd64 eval and server images on an AWS c7a
 instance (AMD EPYC 9R14): both run as uid 65532 with a read-only root
 filesystem, a chat completion returns, and the engine inside the image gives
-the same output bytes as the native x86 binary. The arm64 eval image ran on
-an Apple M5 (Linux VM under Docker Desktop). Not done: pushing a multi-arch
-tag to a registry.
+the same output bytes as the native x86 binary. The arm64 eval and server
+images ran on an Apple M5 (Linux VM under Docker Desktop). One multi-arch OCI
+archive per target was built with `OCI_OUT`; its index lists linux/amd64 and
+linux/arm64. Not done: pushing a multi-arch tag to a registry. Known not to
+work: the amd64 image under Docker Desktop's x86 emulation on Apple silicon
+(the engine dies with SIGSEGV); it runs on real x86.
 
 The amd64 image needs a CPU with AVX2, FMA and F16C. On a CPU without them
 the engine prints one error line and exits with status 4 (checked only under

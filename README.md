@@ -300,9 +300,11 @@ What was run, and where:
 - Same output across machines: exact mode on Graviton2, 3, 4 and 5 and the x86 engine on an EPYC 9R14 (c7a), natively and inside the amd64 image, produce the same bytes on the real model at 1, 8 and 16 threads, greedy and with `--temp 0.8 --seed 7`.
 - Fast mode: all five kernels, at 1, 8 and 64 threads, with the NUMA copy on and off, give identical bytes on every chip tested (30-36 combinations per chip).
 - x86 references recorded on the EPYC instance match those recorded on the development host (all 246 stdout files, all 65 logit dumps, all models).
-- `make test-a64-native` on Graviton2, 3, 4, 5 and the M5 Linux VM: `kernels`, `cpus`, `e2e`, `fast`, `rt`, `tune`, `repack-e2e`, `tp-stress`, `worker` and `rss` pass. `numa` failed on the first run because of a bug in the test's detection, fixed in 942ee64, and has not been re-run on hardware since. `server` passed on the M5 and failed on AWS only because `HOME` was unset in cloud-init (Go build cache); not re-run yet.
-- x86 on the EPYC instance: `test-math`, `scripts/test_math.py`, `test-worker-x86` pass; `test-server-x86` passes with `HOME` set.
-- amd64 images on the EPYC instance: the eval and server images run as uid 65532 with a read-only root filesystem, and a chat completion returns. arm64 eval image on the M5: with `docker run --cpus=4` the engine picks 4 threads by itself.
+- `make test-a64-native` on Graviton2, 3, 4 and 5 (with `HOME` unset, as under cloud-init) and in the M5 Linux VM: all twelve suites pass (`kernels`, `cpus`, `e2e`, `fast`, `rt`, `numa`, `tune`, `repack-e2e`, `tp-stress`, `worker`, `rss`, `server`). On Graviton2 the `il8mmla` kernel and the smmla builds are skipped (no i8mm). The checks that need qemu (`-strace`, hiding i8mm) skip natively.
+- x86 on the EPYC instance: `test-math`, `scripts/test_math.py`, `test-threads-x86`, `test-worker-x86` and `test-server-x86` pass. The server with the real model answers a chat completion, streams, and returns 400 on bad JSON.
+- CPU quota: under `systemd-run --scope -p CPUQuota=400%` each Graviton picks 4 threads and runs at the `-t 4` speed (Graviton4: 128.6 vs 128.4 tok/s), and the server started the same way passes `-t 4`. The x86 engine under the same scope picks 4 threads. In containers: the arm64 eval image with `--cpus=4` picks 4 threads (M5), the amd64 eval image with `--cpus=1` picks 1, and the amd64 server image with `--cpus=4` passes `-t 4` (EPYC).
+- NUMA rule as shipped, on Graviton5: no `set_mempolicy` call at 1 and 2 threads, two from 3 threads up (strace); 111 tok/s at 3 threads, 144 at 4, 242 at 8, 310 at 16.
+- Images: built for both platforms with `docker buildx` on an Apple silicon Mac, and as one multi-arch OCI archive whose index lists linux/amd64 and linux/arm64. The amd64 eval and server images were loaded and run on the EPYC instance (uid 65532, read-only root filesystem, chat completion returns, health check healthy; eval output has the same sha256 as the native binaries). The arm64 images were run on the M5.
 - CPUs without AVX2/FMA/F16C: the x86 engine exits with status 4 and one error line under qemu CPU models Westmere, SandyBridge and IvyBridge.
 
 The comparisons against Python and PyTorch references in the sections above are upstream's. This fork's checks compare the engines with each other: the A64 exact mode and the x86 engine give byte-identical output, and fast mode is checked against exact mode.
@@ -311,7 +313,9 @@ Not tested:
 
 - The ECS deployment in `deploy/aws/`: never applied to an AWS account.
 - Real pre-AVX2 x86 hardware: the CPU check was only exercised under qemu.
-- Pushing a multi-arch image to a registry (`make image-server-multi` / `image-eval-multi`).
+- Pushing a multi-arch image to a registry (`make image-server-multi` / `image-eval-multi` without `OCI_OUT`).
+- The amd64 image under x86 emulation on Apple silicon: with Docker Desktop the engine dies with SIGSEGV there. It runs on real x86.
+- cgroup v1 hosts and machines with more than two NUMA nodes: covered by tests with fake directory trees only.
 - Assemblers other than those used here: GNU binutils 2.41 and 2.42 and clang 18 for A64, nasm 2.16 for x86, and the Debian bookworm packages the Dockerfile installs.
 - Benchmark repeatability across days and across instances of the same type: every number above is from one day and one instance per type.
 
