@@ -38,11 +38,11 @@
         .equ    Q8_MPOL_INTERLEAVE, 3
         .equ    Q8_MAXNODE, 65                  // the kernel reads maxnode - 1 = 64 bits
         // Automatic NUMA copy: more than one node online AND at least this
-        // many threads. Measured on 2-node Graviton5: 1 thread 45.5 tok/s
-        // with the copy vs 49.6 without (-7%), 8 threads 242 vs 200, 16
-        // threads 315 vs 197. 2 and 4 threads are not measured yet; 4 is a
-        // guess between the two.
-        .equ    Q8_NUMA_MIN_THREADS, 4
+        // many threads. Measured on 2-node Graviton5 (Qwen3-0.6B, tok/s,
+        // copy off / on): 1T 49.7 / 46.1, 2T 88.5 / 83.0, 3T 104.2 / 119.6,
+        // 4T 129.8 / 147.0, 8T 196.7 / 241.8, 16T 191.2 / 320.4. The copy
+        // costs 6-7% at 1-2 threads and wins from 3 up.
+        .equ    Q8_NUMA_MIN_THREADS, 3
 
         .global matmul_q8_0_range
         .global q8_kernel_lookup

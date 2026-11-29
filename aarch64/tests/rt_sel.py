@@ -26,7 +26,7 @@ Q8_RTSEL=1, q8sel.inc). Python 3 stdlib only.
       The NUMA weight copy: whether it is made (peak RSS of the process grows
       by about the size of the matmul weights; the synthetic models are mostly
       their 151936-row LM head) for the auto rule through the --numa-online
-      test hook ("0" off, "0-1" and "0,2-3" on at -t >= 4 and off below,
+      test hook ("0" off, "0-1" and "0,2-3" on at -t >= 3 and off below,
       unreadable/empty off) and for
       --numa-interleave=0/1; under qemu-user (-strace) that set_mempolicy is
       called exactly twice (interleave, then default) when on and never when
@@ -47,7 +47,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import e2e  # noqa: E402
 
 KERNELS = ["r1legacy", "r1none", "r2pf512", "il16sdot", "il8mmla"]
-NUMA_MIN_THREADS = 4    # q8sel.inc Q8_NUMA_MIN_THREADS
+NUMA_MIN_THREADS = 3    # q8sel.inc Q8_NUMA_MIN_THREADS
 KSUFFIX_RE = e2e.KERNEL_SUFFIX_RE
 DECODE_RE = re.compile(rb"\[asm-llm\] decode : ")
 strip_kernel = e2e.strip_kernel_suffix

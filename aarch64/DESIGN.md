@@ -826,19 +826,17 @@ Reported measurement (not reproduced here): on a 2-node Graviton5 with kernel
 to 303 tok/s; without it the weights sat on one node (page cache of the
 model file). The engine now does the equivalent itself.
 
-Reported measurement of the engine's own copy (2-node Graviton5, decode
-tok/s, copy vs no copy, not reproduced here): 1 thread 45.5 vs 49.6 (the
-copy costs about 7%), 8 threads 242 vs 200, 16 threads 315 vs 197. For
-comparison, llama.cpp under `numactl --interleave=all` reached 284 tok/s at
-16 threads against 319-322 for this engine. Hence the thread threshold of
-the automatic rule: at least 4 threads. 2 and 4 threads are not measured;
-the threshold is one constant (`Q8_NUMA_MIN_THREADS`) to move when they are.
+Measured with the engine's own copy (2-node Graviton5, decode tok/s, copy
+off / on): 1 thread 49.7 / 46.1, 2 threads 88.5 / 83.0, 3 threads 104.2 /
+119.6, 4 threads 129.8 / 147.0, 8 threads 196.7 / 241.8, 16 threads 191.2 /
+320.4. The copy costs 6-7% at one and two threads and wins from three up,
+hence the thread threshold of the automatic rule: at least 3 threads.
 
 - `q8_numa_init(mode, list)` (main.s, before `model_init`): counts the nodes
   in `/sys/devices/system/node/online` ("0", "0-1", "0,2-3"; unreadable =
   none) and keeps a mask of nodes 0..63. On by default only when more than
   one node is online and the thread count (`-t` clamped to [1, 64], or the
-  default) is at least `Q8_NUMA_MIN_THREADS` (4, q8sel.inc);
+  default) is at least `Q8_NUMA_MIN_THREADS` (3, q8sel.inc);
   `--numa-interleave=0` / `=1` override both conditions. `--numa-online
   <list>` replaces the sysfs text (test hook). Other builds reject
   `--numa-interleave` (exit 1).

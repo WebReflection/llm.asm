@@ -17,7 +17,7 @@
 //     builds reject --kernel and print no kernel name. --midr <hex> replaces
 //     the MIDR_EL1 value read from sysfs (test hook for the selection table).
 //     --numa-interleave=0|1 turns the interleaved weight copy off / on
-//     (default: on when more than one NUMA node is online and -t >= 4,
+//     (default: on when more than one NUMA node is online and -t >= 3,
 //     Q8_NUMA_MIN_THREADS in q8sel.inc; --numa-online
 //     <list> replaces the sysfs node list, a test hook).
 //     --keep-mapped-weights (test hook, every build): keep the file pages of
