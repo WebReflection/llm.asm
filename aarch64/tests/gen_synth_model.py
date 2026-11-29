@@ -380,6 +380,15 @@ def main():
             models.append(write_model(p, shape, fp16, tok_blob, args.seed))
             print(f"wrote {p} ({models[-1]['bytes']:,} B)", file=sys.stderr)
     write_bad_files(args.out)
+    s3v2 = os.path.join(args.out, "synth-s3-v2.asmbin")
+    if os.path.exists(s3v2):
+        # same model with max_seq 8448 (header offset 36): room for more than
+        # MAX_GEN_TOKENS generated tokens (e2e case long-n-above-gen-buffer)
+        with open(s3v2, "rb") as f:
+            b = bytearray(f.read())
+        struct.pack_into("<I", b, 36, 8448)
+        with open(os.path.join(args.out, "long_ctx.asmbin"), "wb") as f:
+            f.write(b)
     with open(os.path.join(args.out, "models.json"), "w") as f:
         json.dump(dict(seed=args.seed, tokenizer=tinfo, models=models), f, indent=1, sort_keys=True)
         f.write("\n")

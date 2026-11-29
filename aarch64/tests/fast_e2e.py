@@ -215,7 +215,7 @@ def main():
     a = ap.parse_args()
     man = e2e.load_manifest(a.golden)
     models_dir = os.path.join(a.golden, "models")
-    cases = man["cases"]
+    cases = e2e.kernel_suite_cases(man["cases"])
     if a.filter:
         rx = re.compile(a.filter)
         cases = [c for c in cases if rx.search(c["name"])]
@@ -239,7 +239,7 @@ def main():
         problems, notes = [], []
         if knames and len(knames) != n_dec:
             problems.append(f"{len(knames)} kernel suffixes for {n_dec} decode lines")
-        if not e2e.passes_t(c["args"]):
+        if e2e.default_t(c["args"]):
             gm_err, n_rw, n_dec = e2e.set_decode_threads(gm_err, e2e.X86_DEFAULT_THREADS, e2e.a64_default_threads())
             if n_rw != n_dec:
                 problems.append(f"default-threads rule: rewrote {n_rw} of {n_dec} decode lines")

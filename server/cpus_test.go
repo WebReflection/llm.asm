@@ -157,7 +157,7 @@ func TestEngineArgvThreads(t *testing.T) {
 	old := cpuCount
 	defer func() { cpuCount = old }()
 	c := Config{EnginePath: "/asm-llm", ModelPath: "/m", CtxLen: 2048}
-	for _, n := range []struct{ cpus, want int }{{3, 3}, {64, 64}, {96, 64}, {1, 1}} {
+	for _, n := range []struct{ cpus, want int }{{3, 2}, {2, 1}, {33, 32}, {64, 32}, {96, 32}, {1, 1}} {
 		cpuCount = func() int { return n.cpus }
 		if a := strings.Join(engineArgv(c), " "); !strings.Contains(a, " -t "+strconv.Itoa(n.want)+" --worker") {
 			t.Errorf("cpus %d: argv %q", n.cpus, a)

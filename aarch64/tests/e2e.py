@@ -26,21 +26,18 @@ Comparison rules (the ONLY transformations applied; see DESIGN.md):
      the two wall-clock derived numbers <MS> and <TPS> (each [0-9]+.[0-9][0-9],
      printed by write_f64_2dp) are replaced by "#". Token counts <N>, the
      thread count <T> and every other byte are compared unmasked.
-  2. Intentional usage-text differences: the x86 usage banner line
+  2. Intentional usage-text difference: the x86 usage banner line
         "asm-llm (pure x86-64 AVX2/FMA Qwen3-0.6B Q8_0, zero libc)\\n"
      is expected to appear as
         "asm-llm (pure AArch64 NEON Qwen3-0.6B Q8_0, zero libc)\\n"
-     and the x86 usage line
-        "  -t <threads>         Thread count (default: usable CPUs, max 32)\\n"
-     (or "(default: 32)" in recordings of the older x86 binary) as
-        "  -t <threads>         Thread count (default: usable CPUs, max 64)\\n"
      in A64 stderr (the golden side is rewritten before comparing).
-  3. Default thread count, ONLY for cases whose argv contains no "-t"
-     element: both binaries default -t to the number of usable CPUs (affinity
-     mask and cgroup CPU quota), x86 clamped to [1, 32], A64 to [1, 64], so
-     the value depends on the machine. The recording stores the x86 default
-     of the recording host in MANIFEST "x86_default_threads" (absent = 32,
-     the fixed default of older x86 binaries). In the golden stderr, each
+  3. Default thread count, ONLY for cases that use the automatic -t (no
+     "-t" element in argv, or the last -t value parses to 0, as parse_u64
+     does): both binaries pick max(1, U - 1) threads, U = usable CPUs
+     (affinity mask capped by the cgroup CPU quota), at most 32, so the
+     value depends on the machine. The recording stores the
+     x86 default of the recording host in MANIFEST "x86_default_threads"
+     (recordings without it are refused). In the golden stderr, each
      decode statistics line's "threads=<that value>" is rewritten to
      "threads=<D>", D = a64_default_threads() of this harness process (the
      binary inherits its mask and cgroup; under qemu-user the syscall and the
@@ -87,12 +84,11 @@ FORMAT = 1
 
 X86_BANNER = b"asm-llm (pure x86-64 AVX2/FMA Qwen3-0.6B Q8_0, zero libc)\n"
 A64_BANNER = b"asm-llm (pure AArch64 NEON Qwen3-0.6B Q8_0, zero libc)\n"
-X86_USAGE_T = b"  -t <threads>         Thread count (default: usable CPUs, max 32)\n"
-X86_USAGE_T_FIXED = b"  -t <threads>         Thread count (default: 32)\n"   # recordings made before
-A64_USAGE_T = b"  -t <threads>         Thread count (default: usable CPUs, max 64)\n"
-# x86 default -t of the recording: MANIFEST "x86_default_threads", 32 in
-# recordings that predate the field (set by load_manifest)
-X86_DEFAULT_THREADS = 32
+# -t usage line, the same in both binaries
+X86_USAGE_T = A64_USAGE_T = b"  -t <threads>         Thread count (default: auto)\n"
+# x86 default -t of the recording: MANIFEST "x86_default_threads" (set by
+# load_manifest)
+X86_DEFAULT_THREADS = None
 X86_MAX_DEFAULT = 32
 MAX_THREADS = 64
 
@@ -102,14 +98,16 @@ def load_manifest(golden):
     global X86_DEFAULT_THREADS
     with open(os.path.join(golden, MANIFEST)) as f:
         man = json.load(f)
-    X86_DEFAULT_THREADS = int(man.get("x86_default_threads", 32))
+    if "x86_default_threads" not in man or b"default: auto" not in open(
+            os.path.join(golden, "cases", "usage-h.stderr"), "rb").read():
+        sys.exit(f"{golden}: recorded by an x86 binary older than upstream's automatic -t; re-record")
+    X86_DEFAULT_THREADS = int(man["x86_default_threads"])
     return man
 
 
 def usage_to_a64(golden_stderr):
-    """Rule 2: the x86 usage banner and -t lines as the A64 binary prints them."""
-    return (golden_stderr.replace(X86_BANNER, A64_BANNER)
-            .replace(X86_USAGE_T, A64_USAGE_T).replace(X86_USAGE_T_FIXED, A64_USAGE_T))
+    """Rule 2: the x86 usage banner as the A64 binary prints it."""
+    return golden_stderr.replace(X86_BANNER, A64_BANNER)
 
 _NUM = rb"[0-9]+\.[0-9][0-9]"
 TIMING_RES = [
@@ -203,27 +201,61 @@ def cgroup_cpu_limit(root="/sys/fs/cgroup", proc="/proc/self/cgroup"):
 
 
 def a64_usable_cpus(root="/sys/fs/cgroup", proc="/proc/self/cgroup"):
+    """U of both engines: CPUs in the affinity mask (1 if unreadable, as x86
+    sys_detect_cpus), capped by the cgroup CPU quota."""
     try:
-        n = len(os.sched_getaffinity(0))
+        n = len(os.sched_getaffinity(0)) or 1
     except (AttributeError, OSError):
-        n = 0
+        n = 1
     lim = cgroup_cpu_limit(root, proc)
     if lim is not None:
-        n = min(n, lim) if n else lim
-    return n or 32
+        n = min(n, lim)
+    return n
 
 
-def a64_default_threads():
-    return max(1, min(MAX_THREADS, a64_usable_cpus()))
+def a64_default_threads(root="/sys/fs/cgroup", proc="/proc/self/cgroup"):
+    """A64 engine automatic -t: the x86 rule, max(1, U - 1), at most 32."""
+    return min(X86_MAX_DEFAULT, max(1, a64_usable_cpus(root, proc) - 1))
 
 
 def x86_default_threads(root="/sys/fs/cgroup", proc="/proc/self/cgroup"):
-    """x86 engine default -t: the same usable-CPU rule, at most 32."""
-    return max(1, min(X86_MAX_DEFAULT, a64_usable_cpus(root, proc)))
+    """x86 engine automatic -t (upstream's rule): max(1, U - 1), at most 32."""
+    return min(X86_MAX_DEFAULT, max(1, a64_usable_cpus(root, proc) - 1))
+
+
+def parse_u64(s):
+    """The engines' parse_u64: leading decimal digits, wrapping mod 2^64."""
+    v = 0
+    for ch in s:
+        if not "0" <= ch <= "9":
+            break
+        v = (v * 10 + ord(ch) - 48) & 0xFFFFFFFFFFFFFFFF
+    return v
 
 
 def passes_t(args):
     return "-t" in args
+
+
+def kernel_suite_cases(cases):
+    """Cases for the suites that compare kernels or builds with each other
+    (fast_e2e, rt_sel e2e, same_bytes): all but those marked "slow" (over
+    8192 decode steps, minutes under qemu; test-e2e-a64 runs them)."""
+    return [c for c in cases if not c.get("slow")]
+
+
+def default_t(args):
+    """True if the run uses the automatic -t: no -t, or -t parsing to 0."""
+    idx = [i for i, x in enumerate(args) if x == "-t" and i + 1 < len(args)]
+    return not idx or parse_u64(args[idx[-1] + 1]) == 0
+
+
+def effective_threads(t):
+    """Pool size, as printed in threads=, for an explicit nonzero -t value:
+    signed clamp to [1, MAX_THREADS] (both engines)."""
+    if t >= 1 << 63:
+        return 1
+    return max(1, min(MAX_THREADS, t))
 
 
 def set_decode_threads(masked_stderr, old, new):
@@ -269,6 +301,7 @@ def mask_timing(stderr):
 # Invocation matrix
 # ----------------------------------------------------------------------------
 MODELS = [f"synth-{s}-v{v}.asmbin" for s in ("s1", "s2", "s3") for v in (1, 2)]
+LONG_MODEL = "long_ctx.asmbin"   # synth-s3-v2 with max_seq 8448 (gen_synth_model.py)
 
 LONG_EN = ("The quick brown fox jumps over the lazy dog while the assistant explains how attention "
            "mixes information between tokens. ")
@@ -278,11 +311,13 @@ UTF8_MIX = "Café naïve résumé Straße — 日本語のテキスト 中文测
 def build_matrix():
     cases = []
 
-    def add(name, args, stdin=None, timeout_scale=1, group=None, stdin_pause=0):
+    def add(name, args, stdin=None, timeout_scale=1, group=None, stdin_pause=0, slow=False):
         assert all(c["name"] != name for c in cases), name
         c = dict(name=name, args=args, stdin=stdin, timeout_scale=timeout_scale)
         if group:
             c["group"] = group
+        if slow:
+            c["slow"] = True
         if stdin_pause:
             c["stdin_pause"] = stdin_pause
         cases.append(c)
@@ -353,6 +388,10 @@ def build_matrix():
     add("s1v2-n1", ["-m", s1b, "-n", "1", "-t", "1", "--print-tokens"])
     add("s2v1-n2", ["-m", s2, "-n", "2", "-t", "1", "--print-tokens"])
     add("s1v1-n-huge-stops-at-ctx", ["-m", s1, "-c", "96", "-n", "100000", "-t", "2", "--print-tokens"])
+    # -n is clamped to the generated-token buffer (MAX_GEN_TOKENS = 8192): the
+    # context (8448) would allow 8192 + 256 tokens
+    add("long-n-above-gen-buffer", ["-m", LONG_MODEL, "-c", "8448", "-p", "Hi", "-n", "8193", "-t", "2"],
+        timeout_scale=4, slow=True)
     add("s3v2-n-200", ["-m", s3b, "-p", "Tell me a long story.", "-n", "200", "-t", "2", "--print-tokens"],
         timeout_scale=2)
     add("s1v2-n-nonnumeric", ["-m", s1b, "-n", "abc", "-t", "1", "--print-tokens"])
@@ -387,6 +426,13 @@ def build_matrix():
     for t in ("0", "3", "7", "64", "1000"):
         add(f"s2v2-threads-{t}", ["-m", s2b, "-p", "Hi", "-n", "6", "-t", t, "--print-tokens"],
             timeout_scale=2)
+    # -t wrapping to 0 (automatic) and to a negative signed value (clamped to 1)
+    add("s2v1-threads-wraps-to-0", ["-m", s2, "-p", "Hi", "-n", "6", "-t", "18446744073709551616",
+                                    "--print-tokens"], timeout_scale=2)
+    add("s2v1-threads-negative-signed", ["-m", s2, "-p", "Hi", "-n", "6", "-t", "18446744073709551615",
+                                         "--print-tokens"])
+    add("s3v2-threads-0-chat", ["-m", s3b, "--chat", "-n", "6", "-t", "0"], stdin="hi\nagain\n",
+        timeout_scale=2)
     add("s1v1-threads-default", ["-m", s1, "-p", "Hi", "-n", "4", "--print-tokens"], timeout_scale=2)
     add("s3v1-threads-5-sample", ["-m", s3, "-p", "Hi", "-n", "6", "-t", "5", "--temp", "0.8",
                                   "--print-tokens"], timeout_scale=2)
@@ -615,7 +661,7 @@ def cmd_record(a):
                   timeout_scale=c["timeout_scale"], rc=r["rc"],
                   stdout_sha256=sha(r["stdout"]), stderr_sha256=sha(r["stderr"]),
                   files=files, timing_lines=nm, x86_secs=round(r["secs"], 3))
-        for k in ("group", "stdin_pause"):
+        for k in ("group", "stdin_pause", "slow"):
             if k in c:
                 oc[k] = c[k]
         out_cases.append(oc)
@@ -737,14 +783,15 @@ def check_case(c, r, cdir, golden_case=None, soak_threads=None):
     gm_err, g_nm = mask_timing(g_err)
     am_err, a_nm = mask_timing(r["stderr"])
     problems = []
-    # rule 3: default -t, only for cases that do not pass -t
-    if not passes_t(gc["args"]):
+    # rule 3: default -t, only for cases that use the automatic -t
+    if default_t(gc["args"]):
         gm_err, n_rw, n_dec = set_decode_threads(gm_err, X86_DEFAULT_THREADS, a64_default_threads())
         if n_rw != n_dec:
             problems.append(f"default-threads rule: rewrote {n_rw} of {n_dec} decode lines")
     if soak_threads is not None:
         t_ref = int(gc["args"][gc["args"].index("-t") + 1])
-        gm_err, n_rw, n_dec = set_decode_threads(gm_err, t_ref, soak_threads)
+        gm_err, n_rw, n_dec = set_decode_threads(gm_err, effective_threads(t_ref),
+                                                 effective_threads(soak_threads))
         if n_rw != n_dec:
             problems.append(f"soak threads rewrite: rewrote {n_rw} of {n_dec} decode lines")
     if r["rc"] != gc["rc"]:

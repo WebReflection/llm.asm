@@ -31,7 +31,7 @@ def main():
     a = ap.parse_args()
     man = e2e.load_manifest(a.golden)
     models_dir = os.path.join(a.golden, "models")
-    cases = man["cases"]
+    cases = e2e.kernel_suite_cases(man["cases"])
     if a.filter:
         rx = re.compile(a.filter)
         cases = [c for c in cases if rx.search(c["name"])]

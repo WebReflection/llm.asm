@@ -3,13 +3,15 @@
 
   x86_threads_test.py --bin build/asm-llm --model <synth .asmbin> [--run "..."]
 
-Without -t the x86 engine runs min(affinity CPUs, cgroup CPU quota) threads,
-clamped to [1, 32] (shared/threads.asm, tp_default_threads); the decode
-statistics line reports it as threads=<T>. Checked against the harness copy
-of the rule (e2e.cgroup_cpu_limit) with fake cgroup trees and
-/proc/self/cgroup files (--cgroup-root, --proc-cgroup), --cpus, and taskset
-(when available and the host has more than one CPU). With -t the value given
-is used whatever the quota or mask. stdout is the same in every run.
+Without -t (or with -t 0) the x86 engine runs upstream's automatic count,
+min(32, max(1, U - 1)), with U = CPUs in the affinity mask capped by the
+cgroup CPU quota (shared/threads.asm, tp_init); the decode statistics line
+reports the pool size as threads=<T>. Checked against the harness copy of
+the rule (e2e.cgroup_cpu_limit, e2e.x86_default_threads) with fake cgroup
+trees and /proc/self/cgroup files (--cgroup-root, --proc-cgroup), --cpus
+(replaces U), and taskset (when available and the host has more than one
+CPU). With -t N > 0 the pool has N threads (clamped to [1, 64]) whatever the
+quota or mask. stdout is the same in every run.
 python3 stdlib only. Exit 0 if every check passes.
 """
 
@@ -96,7 +98,8 @@ def main():
                     f.write(proc_text)
             lim = e2e.cgroup_cpu_limit(root, proc) or 0
             check(lim == want, "%s: harness limit %d, want %d" % (name, lim, want))
-            exp = max(1, min(X86_MAX_DEFAULT, min(aff, want) if want else aff))
+            u = min(aff, want) if want else aff
+            exp = min(X86_MAX_DEFAULT, max(1, u - 1))
             check(exp == e2e.x86_default_threads(root, proc), "%s: harness default differs" % name)
             out, t = llm("--cgroup-root", root, "--proc-cgroup", proc)
             check(t == exp, "%s: threads=%r want %d" % (name, t, exp))
@@ -105,9 +108,13 @@ def main():
             out, t = llm("-t", "3", "--cgroup-root", root, "--proc-cgroup", proc)
             check(t == 3 and out == ref, "%s -t 3: threads=%r" % (name, t))
 
-        for args, want in [(["--cpus", "5"], 5), (["--cpus", "32"], 32), (["--cpus", "33"], 32),
-                           (["--cpus", "1000"], 32), (["--cpus", "7", "-t", "2"], 2),
-                           (["-t", "0"], 0), (["-t", "64"], 64), (["-t", "100"], 100),
+        q1 = ["--cgroup-root", os.path.join(tmp, "v2-root"), "--proc-cgroup", os.path.join(tmp, "v2-root.proc")]
+        for args, want in [(["--cpus", "1"], 1), (["--cpus", "2"], 1), (["--cpus", "5"], 4),
+                           (["--cpus", "32"], 31), (["--cpus", "33"], 32), (["--cpus", "1000"], 32),
+                           (["--cpus", "7", "-t", "2"], 2), (["--cpus", "6", "-t", "0"], 5),
+                           (["--cpus", "6"] + q1, 5),
+                           (["-t", "0"], e2e.x86_default_threads()), (["-t", "64"], 64),
+                           (["-t", "100"], 64), (["-t", "18446744073709551615"], 1),
                            ([], e2e.x86_default_threads())]:
             out, t = llm(*args)
             check(t == want, "%s: threads=%r want %d" % (args, t, want))
@@ -121,7 +128,9 @@ def main():
             check(t == 4 and out == ref, "taskset 1 CPU, -t 4: threads=%r" % t)
             two = ",".join(str(c) for c in sorted(os.sched_getaffinity(0))[:2])
             out, t = llm(pre=("taskset", "-c", two))
-            check(t == 2 and out == ref, "taskset 2 CPUs: threads=%r" % t)
+            check(t == 1 and out == ref, "taskset 2 CPUs: threads=%r" % t)
+            out, t = llm("--cpus", "3", pre=("taskset", "-c", two))
+            check(t == 2 and out == ref, "taskset 2 CPUs, --cpus 3: threads=%r" % t)
             out, t = llm("--cgroup-root", os.path.join(tmp, "v2-root"), "--proc-cgroup",
                          os.path.join(tmp, "v2-root.proc"), pre=("taskset", "-c", two))
             check(t == 1, "taskset 2 CPUs, quota 1: threads=%r" % t)
