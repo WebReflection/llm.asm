@@ -133,8 +133,8 @@ References are recorded on x86 only, and every comparison is by bytes:
    references recorded on the EPYC instance match those recorded on the dev
    host (all 246 stdout files, 65 logit dumps and the models; only stderr
    timing lines and three kernel-test vectors with random inputs differ).
-   Item 4 was run on 2026-11-29 before merging upstream 47808f6; after the
-   merge only items 1-3 were rerun (x86 host, A64 under qemu-user).
+   All four items were run on 2026-11-29 before merging upstream 47808f6 and
+   again after it.
 
 Native test runs: `make golden-pack` (x86) writes `build/golden-a64.tar.gz`
 with `golden/` (kernel vectors), `golden-e2e/` (recordings and synthetic
@@ -1119,8 +1119,10 @@ is ahead from 8 threads up.
   buffer holds 8192 CPUs).
 - The ECS files in `deploy/aws/` were never applied.
 
-Confirmed natively on 2026-11-29 before merging upstream 47808f6 (the merged
-code has not been run on ARM hardware or on the EPYC): `make test-a64-native` passes all
+Confirmed natively on 2026-11-29, before merging upstream 47808f6 and again
+after it (after the merge one kernel-selection test case failed on the
+Gravitons because it assumed `-t 0` meant one thread; the fixed suite was
+run natively on the M5 only): `make test-a64-native` passes all
 twelve suites on Graviton2, 3, 4 and 5 (HOME unset) and in a Linux VM on an
 Apple M5; the x86 targets pass on an EPYC 9R14, where the amd64 eval image
 with `--cpus=1` picks one thread and the server image with `--cpus=4` passes

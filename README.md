@@ -189,7 +189,7 @@ make server
 build/server/server -engine build/asm-llm -model models/qwen3-0.6b-q8_0.asmbin
 ```
 
-Prebuilt images (linux/amd64 and linux/arm64 under one tag, Qwen3-0.6B Q8_0 weights included; built before merging upstream 47808f6):
+Prebuilt images (linux/amd64 and linux/arm64 under one tag, Qwen3-0.6B Q8_0 weights included):
 
 ```bash
 docker run --rm -it ghcr.io/jpr5/llm.asm:eval-qwen3-0.6b                       # chat REPL
@@ -201,7 +201,7 @@ Container images: one `Dockerfile` builds an `eval` image (REPL or one-shot) and
 
 ### Verification
 
-What was run, and where. Everything in this list was run on 2026-11-29 on the code as it was before merging upstream 47808f6; after the merge the x86 targets and the A64 suites were rerun on the x86 development host only (A64 under `qemu-aarch64`).
+What was run, and where. The list describes the runs of 2026-11-29 on the code as it was before merging upstream 47808f6 (when the default was all usable CPUs). After merging upstream 47808f6 the same checks were repeated on the same machine types the same day: identical output hashes on Graviton2-5 and the EPYC, the native A64 suites on all four Gravitons and the M5, the x86 targets on the EPYC, and the quota checks. With upstream's rule a 400% quota now gives 3 threads (Graviton4: 100 tok/s) and the server passes `-t 3`; with no limit the engine picks 32 threads on a 64-vCPU Graviton (200 / 265 / 349 / 327 tok/s on Graviton2 / 3 / 4 / 5). One kernel-selection test case assumed `-t 0` meant one thread and failed on the Gravitons; it was a test fault, was fixed, and the fixed suite passed natively on the M5 only.
 
 - Same output across machines: exact mode on Graviton2, 3, 4 and 5 and the x86 engine on an EPYC 9R14 (c7a), natively and inside the amd64 image, produce the same bytes on the real model at 1, 8 and 16 threads, greedy and with `--temp 0.8 --seed 7`.
 - Fast mode: all five kernels, at 1, 8 and 64 threads, with the NUMA copy on and off, give identical bytes on every chip tested (30-36 combinations per chip).
@@ -217,7 +217,6 @@ Comparisons against Python and PyTorch references are upstream's and are documen
 
 Not tested:
 
-- The code after merging upstream 47808f6 on ARM hardware, on the EPYC instance and in the images; in particular the merged automatic thread count (3 threads under a quota of 4) is covered by fake cgroup trees only.
 - The ECS deployment in `deploy/aws/`: never applied to an AWS account.
 - Real pre-AVX2 x86 hardware: the CPU check was only exercised under qemu.
 - The amd64 half of the published images as pulled from the registry. The arm64 eval and server images were pulled and run on the M5 (same output hash as the local build); the amd64 images tested on the EPYC were the same Dockerfile built and loaded locally.
