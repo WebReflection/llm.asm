@@ -709,7 +709,7 @@ test-fast-bugs-a64: $(A64_KT) $(A64_EXACT_TARGET) $(A64_BUILD)/kt_a64.o $(A64_CO
 # Everything: exact golden tests + fast-mode tests.
 test-a64-modes: test-kernels-a64 test-e2e-a64 test-fast-a64
 
-# --- 8. Worker mode, benchmark, HTTP front end ---------------------------------
+# --- 8. Worker mode, benchmark, HTTP front end, container images --------------
 # Synthetic models for the worker and server tests: the e2e recordings' copy
 # when present, otherwise generated into build/synth (python3 + numpy).
 SYNTH_DIR     := $(BUILD)/synth
@@ -718,7 +718,7 @@ WORKER_BIN    ?= $(A64_TARGET)
 WORKER_ARGS   ?=
 WORKER_DEP    := $(if $(filter $(SYNTH_DIR),$(WORKER_MODELS)),$(SYNTH_DIR)/models.json)
 
-.PHONY: synth-models test-worker-a64 bench-a64 server test-server
+.PHONY: synth-models test-worker-a64 bench-a64 server test-server image-eval image-server image-test
 
 $(SYNTH_DIR)/models.json: $(SYNTH_PY)
 	$(PYTHON) $(SYNTH_PY) --out $(SYNTH_DIR)
@@ -771,6 +771,28 @@ test-server: $(A64_TARGET) $(WORKER_DEP)
 	cd server && $(GO) vet ./...
 	cd server && ASMLLM_ENGINE=$(abspath $(A64_TARGET)) ASMLLM_MODEL=$(abspath $(WORKER_MODELS))/synth-s1-v2.asmbin \
 		ENGINE_RUN="$(A64_RUN)" $(GO) test -count=1 ./...
+
+# Container images (Dockerfile; linux/arm64). WEIGHTS: directory with the
+# Qwen3-0.6B Hugging Face files or one pre-exported .asmbin. HF_DOWNLOAD=1
+# downloads from huggingface.co instead (then WEIGHTS may be absent).
+IMAGE        ?= asm-llm
+TAG          ?= latest
+WEIGHTS      ?= models/qwen3-0.6b-bf16
+HF_DOWNLOAD  ?= 0
+DOCKER_FLAGS ?=
+IMAGE_ARGS    = --platform linux/arm64 --build-arg A64_EXACT=$(A64_EXACT) --build-arg Q8_VARIANT=$(Q8_VARIANT) \
+                --build-arg HF_DOWNLOAD=$(HF_DOWNLOAD) \
+                $(if $(wildcard $(WEIGHTS)),--build-context hf-weights=$(WEIGHTS)) $(DOCKER_FLAGS)
+
+image-eval:
+	$(DOCKER) build $(IMAGE_ARGS) --target eval -t $(IMAGE):$(TAG)-eval .
+
+image-server:
+	$(DOCKER) build $(IMAGE_ARGS) --target server -t $(IMAGE):$(TAG)-server .
+
+# Runs make test-worker-a64 and test-server natively inside a linux/arm64 build.
+image-test:
+	$(DOCKER) build --platform linux/arm64 --progress=plain --target test $(DOCKER_FLAGS) .
 
 clean:
 	rm -rf $(BUILD)
