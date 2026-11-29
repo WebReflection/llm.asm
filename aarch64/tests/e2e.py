@@ -33,15 +33,15 @@ Comparison rules (the ONLY transformations applied; see DESIGN.md):
      and the x86 usage line
         "  -t <threads>         Thread count (default: 32)\\n"
      as
-        "  -t <threads>         Thread count (default: CPUs in affinity mask, max 64)\\n"
+        "  -t <threads>         Thread count (default: usable CPUs, max 64)\\n"
      in A64 stderr (the golden side is rewritten before comparing).
   3. Default thread count (phase 4), ONLY for cases whose argv contains no
-     "-t" element: x86 defaults -t to 32, A64 to the number of CPUs in the
-     process affinity mask clamped to [1, 64]. In the golden stderr, each
-     decode statistics line's "threads=32" is rewritten to
-     "threads=<D>", D = clamp(len(os.sched_getaffinity(0)), 1, 64) of this
-     harness process (the binary inherits that mask; under qemu-user the
-     syscall is passed through to the host). The number of rewritten lines
+     "-t" element: x86 defaults -t to 32, A64 to the number of usable CPUs
+     (affinity mask and cgroup CPU quota) clamped to [1, 64]. In the golden
+     stderr, each decode statistics line's "threads=32" is rewritten to
+     "threads=<D>", D = a64_default_threads() of this harness process (the
+     binary inherits its mask and cgroup; under qemu-user the syscall and the
+     file reads are passed through to the host). The number of rewritten lines
      must equal the number of decode lines in the golden. The A64 value is
      then compared byte for byte like everything else.
 
@@ -85,7 +85,7 @@ FORMAT = 1
 X86_BANNER = b"asm-llm (pure x86-64 AVX2/FMA Qwen3-0.6B Q8_0, zero libc)\n"
 A64_BANNER = b"asm-llm (pure AArch64 NEON Qwen3-0.6B Q8_0, zero libc)\n"
 X86_USAGE_T = b"  -t <threads>         Thread count (default: 32)\n"
-A64_USAGE_T = b"  -t <threads>         Thread count (default: CPUs in affinity mask, max 64)\n"
+A64_USAGE_T = b"  -t <threads>         Thread count (default: usable CPUs, max 64)\n"
 X86_DEFAULT_THREADS = 32
 MAX_THREADS = 64
 
@@ -100,12 +100,48 @@ TIMING_RES = [
 DECODE_THREADS_RE = re.compile(rb"(\[asm-llm\] decode : [0-9]+ tok in # ms \(# tok/s, threads=)([0-9]+)")
 
 
-def a64_default_threads():
+def cgroup_cpu_limit(root="/sys/fs/cgroup"):
+    """CPU limit from the cgroup quota files, None = no limit. Same rule as
+    tp_usable_cpus in threads.s: <root>/cpu.max (v2, "max <period>" or
+    "<quota> <period>") and <root>/cpu/cpu.cfs_{quota,period}_us (v1, -1 = no
+    limit), ceil(quota / period), the smaller of the readable limits."""
+    def read(path):
+        try:
+            with open(path, "rb") as f:
+                return f.read(63).decode("ascii", "replace")
+        except OSError:
+            return None
+    def num(t):
+        m = re.match(r"[0-9]{1,19}", t or "")
+        return int(m.group(0)) if m else None
+    limits = []
+    v2 = read(os.path.join(root, "cpu.max"))
+    if v2 and not v2.startswith("m"):
+        m = re.match(r"([0-9]{1,19}) ([0-9]{1,19})", v2)
+        if m and int(m.group(1)) and int(m.group(2)):
+            q, p = int(m.group(1)), int(m.group(2))
+            limits.append(-(-q // p))
+    q = num(read(os.path.join(root, "cpu", "cpu.cfs_quota_us")))
+    if q is not None:
+        p = num(read(os.path.join(root, "cpu", "cpu.cfs_period_us")))
+        if q and p:
+            limits.append(-(-q // p))
+    return min(limits) if limits else None
+
+
+def a64_usable_cpus(root="/sys/fs/cgroup"):
     try:
         n = len(os.sched_getaffinity(0))
     except (AttributeError, OSError):
-        n = os.cpu_count() or 1
-    return max(1, min(MAX_THREADS, n))
+        n = 0
+    lim = cgroup_cpu_limit(root)
+    if lim is not None:
+        n = min(n, lim) if n else lim
+    return n or 32
+
+
+def a64_default_threads():
+    return max(1, min(MAX_THREADS, a64_usable_cpus()))
 
 
 def passes_t(args):

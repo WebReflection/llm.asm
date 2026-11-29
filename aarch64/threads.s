@@ -10,8 +10,13 @@
 //   tp_gqa_attn        (x0 layer_kv_base, x1 pos, x2 (gqa_ratio << 32) | scale_bits,
 //                       x3 n_heads)
 //                      heads [0, n_heads) via gqa_attn_range(x0, x1, x2, h0, h1)
-//   tp_default_threads ()  -> x0 = popcount(sched_getaffinity) clamped to
-//                      [1, MAX_THREADS] (A64-only helper for main.s's -t default)
+//   tp_default_threads ()  -> x0 = tp_usable_cpus() clamped to [1, MAX_THREADS]
+//                      (A64-only helper for main.s's -t default)
+//   tp_usable_cpus     ()  -> x0 = min(affinity CPUs, cgroup CPU quota), >= 1
+//   tp_set_cpus        (x0 = n)     test hook: n > 0 overrides tp_usable_cpus
+//   tp_set_cgroup_root (x0 = dir)   test hook: quota files under dir
+//   tp_get_spin_us     ()  -> x0, x1 = worker, join spin budget (us) of the
+//                      last tp_init, for test drivers
 //   tp_get_nthreads    ()  -> x0 = threads in the running pool (incl. main;
 //                      1 if none / after tp_shutdown), for test drivers
 //   tp_spin_limit      (.rodata u32) = A64_SPIN_LIMIT, for test drivers
@@ -51,23 +56,40 @@
 // Spin bounds before blocking on a futex. A spin ends at whichever comes
 // first: A64_SPIN_LIMIT polls (ldar + isb), or a time budget measured with the
 // generic timer (cntvct_el0 / cntfrq_el0), so the default does not depend on
-// how long `isb` takes on a given core:
-//   A64_SPIN_US       worker waiting for the next job        (default 500 us)
-//   A64_JOIN_SPIN_US  main thread waiting for a done slot    (default 500 us)
-//                     (500, not 50: on Graviton2 at 56-64 threads 50 us gave
-//                     56 tok/s against 190 with 500; 500 was no worse at 32)
+// how long `isb` takes on a given core.
+//
+// The time budgets are chosen by tp_init from the pool size n and the usable
+// CPU count U (tp_usable_cpus: affinity mask and cgroup CPU quota):
+//   n <= U  A64_SPIN_US_FIT  (500 us; on Graviton2 at 56-64 threads on 64
+//                             cores 50 us gave 56 tok/s against 190 with 500)
+//   n >  U  A64_SPIN_US_OVER (50 us; 8 usable cores: 12 threads 212 vs 188
+//                             tok/s with 500, 16 threads 174 vs 113)
+// for both the worker wait (next job) and the main-thread join.
+// A64_SPIN_US / A64_JOIN_SPIN_US given explicitly (as --defsym NAME=N, or
+// make ... NAME=N) force a fixed worker / join budget instead.
 //   A64_SPIN_LIMIT    poll-count cap for both                (default 1000000;
 //                     the tiny-spin test builds use 2 to force the futex paths;
 //                     0 = straight to the futex path after one poll)
-// Override at assembly time: as --defsym NAME=N (Makefile: make ... NAME=N).
         .ifndef A64_SPIN_LIMIT
         .equ    A64_SPIN_LIMIT, 1000000
         .endif
-        .ifndef A64_SPIN_US
-        .equ    A64_SPIN_US, 500
+        .ifndef A64_SPIN_US_FIT
+        .equ    A64_SPIN_US_FIT, 500
         .endif
-        .ifndef A64_JOIN_SPIN_US
-        .equ    A64_JOIN_SPIN_US, 500
+        .ifndef A64_SPIN_US_OVER
+        .equ    A64_SPIN_US_OVER, 50
+        .endif
+        .ifdef  A64_SPIN_US
+        .equ    A64_SPIN_FIXED, 1
+        .else
+        .equ    A64_SPIN_FIXED, 0
+        .equ    A64_SPIN_US, 0
+        .endif
+        .ifdef  A64_JOIN_SPIN_US
+        .equ    A64_JOIN_FIXED, 1
+        .else
+        .equ    A64_JOIN_FIXED, 0
+        .equ    A64_JOIN_SPIN_US, 0
         .endif
 
 // Work distribution. Default: dynamic chunk claiming -- every participant
@@ -153,6 +175,7 @@
         .equ    JOIN_WAIT,  4           // u32 main thread is in the join sleep path
         .equ    DONE_SHIFT, 7           // 128-byte done slots
         .equ    CPUSET_BYTES, 1024      // sched_getaffinity buffer: 8192 CPUs
+        .equ    CG_PATH_BYTES, 512      // cgroup quota file path buffer
         // x86 flags (CLONE_THREAD_FLAGS) | CLONE_SYSVSEM. CLONE_SYSVSEM only
         // shares SysV semaphore undo lists (unused here), but qemu-user's
         // do_fork() rejects a CLONE_VM clone with EINVAL unless the full glibc
@@ -166,6 +189,12 @@
         .global tp_matmul_q8_0
         .global tp_gqa_attn
         .global tp_default_threads
+        .global tp_usable_cpus
+        .global tp_set_cpus
+        .global tp_set_cgroup_root
+        .global tp_get_spin_us
+        .global tp_affinity_cpus
+        .global tp_cgroup_cpus
         .global tp_spin_limit
         .global tp_get_nthreads
         .global tp_get_gen
@@ -247,19 +276,40 @@ tp_init:
         b.le    2f
         mov     x0, #MAX_THREADS
 2:
+        mov     x20, x0                         // n
         ADDR    x19, tp_ctl
         str     x0, [x19, #CTL_N]
+        // Spin budgets (us): A64_SPIN_US_FIT when n <= usable CPUs, else
+        // A64_SPIN_US_OVER; explicit build-time values are used as given.
+        .if !(A64_SPIN_FIXED && A64_JOIN_FIXED)
+        bl      tp_usable_cpus
+        mov     x9, #A64_SPIN_US_FIT
+        mov     x10, #A64_SPIN_US_OVER
+        cmp     x20, x0
+        csel    x11, x9, x10, ls
+        .endif
+        .if A64_SPIN_FIXED
+        mov     x21, #A64_SPIN_US
+        .else
+        mov     x21, x11
+        .endif
+        .if A64_JOIN_FIXED
+        mov     x22, #A64_JOIN_SPIN_US
+        .else
+        mov     x22, x11
+        .endif
+        ADDR    x9, tp_spin_us
+        stp     x21, x22, [x9]
         mrs     x9, cntfrq_el0                  // timer frequency (Hz)
         movz    x10, #0x4240
         movk    x10, #0xF, lsl #16              // 1e6
-        mov     x11, #A64_SPIN_US
-        mul     x11, x11, x9
+        mul     x11, x21, x9
         udiv    x11, x11, x10
         str     x11, [x19, #CTL_SPIN_TICKS]
-        mov     x11, #A64_JOIN_SPIN_US
-        mul     x11, x11, x9
+        mul     x11, x22, x9
         udiv    x11, x11, x10
         str     x11, [x19, #CTL_JOIN_TICKS]
+        mov     x0, x20
         ADDR    x9, tp_join
         str     wzr, [x9, #JOIN_WAIT]           // (JOIN_WORD is never reset)
         str     wzr, [x19, #CTL_GEN]
@@ -958,20 +1008,107 @@ tp_gqa_attn:
 
 // ----------------------------------------------------------------------------
 // uint64 tp_default_threads(void)
-// Number of CPUs in this process's affinity mask (raw sched_getaffinity +
-// popcount), clamped to [1, MAX_THREADS]. If the syscall fails: 32, the x86
-// default. Clobbers x0-x5, x8, v0.
+// tp_usable_cpus() clamped to [1, MAX_THREADS]: the -t default of main.s.
 // ----------------------------------------------------------------------------
         .type tp_default_threads, %function
 tp_default_threads:
+        stp     x29, x30, [sp, #-16]!
+        mov     x29, sp
+        bl      tp_usable_cpus
+        cmp     x0, #MAX_THREADS
+        b.ls    1f
+        mov     x0, #MAX_THREADS
+1:
+        ldp     x29, x30, [sp], #16
+        ret
+        .size tp_default_threads, . - tp_default_threads
+
+// ----------------------------------------------------------------------------
+// uint64 tp_usable_cpus(void)    (main thread only; AAPCS64)
+// min(CPUs in the affinity mask, cgroup CPU quota), >= 1, not clamped to
+// MAX_THREADS. Quota: <root>/cpu.max (cgroup v2: "max <period>" = no limit,
+// "<quota> <period>" -> ceil(quota / period)) and <root>/cpu/cpu.cfs_quota_us
+// with cpu.cfs_period_us (cgroup v1: -1 = no limit); the smaller limit of the
+// readable ones, an unreadable or malformed file = no limit. <root> is
+// /sys/fs/cgroup unless tp_set_cgroup_root changed it. Affinity unreadable:
+// the quota, or 32 (the x86 default) without one. tp_set_cpus(n > 0)
+// replaces the whole result. Computed once, then cached.
+// ----------------------------------------------------------------------------
+        .type tp_usable_cpus, %function
+tp_usable_cpus:
+        ADDR    x9, tp_cpus_ovr
+        ldr     x0, [x9]
+        cbnz    x0, 9f
+        ADDR    x9, tp_cpus_cache
+        ldr     x0, [x9]
+        cbnz    x0, 9f
+        stp     x29, x30, [sp, #-32]!
+        mov     x29, sp
+        stp     x19, x20, [sp, #16]
+        bl      tp_affinity_cpus
+        mov     x19, x0                         // 0 = unknown
+        bl      tp_cgroup_cpus                  // 0 = no limit
+        cbz     x0, 1f
+        cbz     x19, 2f
+        cmp     x0, x19
+        csel    x19, x0, x19, lo
+        b       1f
+2:
+        mov     x19, x0
+1:
+        cbnz    x19, 3f
+        mov     x19, #32
+3:
+        ADDR    x9, tp_cpus_cache
+        str     x19, [x9]
+        mov     x0, x19
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #32
+9:
+        ret
+        .size tp_usable_cpus, . - tp_usable_cpus
+
+// void tp_set_cpus(uint64 n)          test hook (--cpus): n > 0 replaces
+// tp_usable_cpus(), 0 = computed. Call before tp_init.
+        .type tp_set_cpus, %function
+tp_set_cpus:
+        ADDR    x9, tp_cpus_ovr
+        str     x0, [x9]
+        ret
+        .size tp_set_cpus, . - tp_set_cpus
+
+// void tp_set_cgroup_root(const char *dir)   test hook (--cgroup-root):
+// read the quota files under dir instead of /sys/fs/cgroup (0 = default).
+        .type tp_set_cgroup_root, %function
+tp_set_cgroup_root:
+        ADDR    x9, tp_cg_root
+        str     x0, [x9]
+        ADDR    x9, tp_cpus_cache
+        str     xzr, [x9]
+        ret
+        .size tp_set_cgroup_root, . - tp_set_cgroup_root
+
+// (x0, x1) tp_get_spin_us(void)       worker / join spin budgets (us) chosen
+// by the last tp_init, for test drivers
+        .type tp_get_spin_us, %function
+tp_get_spin_us:
+        ADDR    x9, tp_spin_us
+        ldp     x0, x1, [x9]
+        ret
+        .size tp_get_spin_us, . - tp_get_spin_us
+
+// uint64 tp_affinity_cpus(void): popcount of sched_getaffinity, 0 on failure.
+// Clobbers x0-x5, x8, v0.
+        .type tp_affinity_cpus, %function
+tp_affinity_cpus:
         mov     x0, #0                          // pid 0 = calling thread
         mov     x1, #CPUSET_BYTES
         ADDR    x2, tp_cpuset
         mov     x8, #SYS_sched_getaffinity
         svc     #0                              // -> bytes written, or -errno
-        cmp     x0, #0
-        b.le    3f
         mov     x3, #0                          // count
+        cmp     x0, #0
+        b.le    2f
         mov     x4, #0                          // byte index
 1:
         cmp     x4, x0
@@ -984,19 +1121,170 @@ tp_default_threads:
         b       1b
 2:
         mov     x0, x3
-        cmp     x0, #1
-        b.ge    4f
-        mov     x0, #1
-4:
-        cmp     x0, #MAX_THREADS
-        b.le    5f
-        mov     x0, #MAX_THREADS
-5:
         ret
+        .size tp_affinity_cpus, . - tp_affinity_cpus
+
+// uint64 tp_cgroup_cpus(void): CPU limit from the cgroup quota files
+// (see tp_usable_cpus), 0 = no limit.
+        .type tp_cgroup_cpus, %function
+tp_cgroup_cpus:
+        stp     x29, x30, [sp, #-48]!
+        mov     x29, sp
+        stp     x19, x20, [sp, #16]
+        str     x21, [sp, #32]
+        mov     x21, #0                         // limit so far (0 = none)
+        // cgroup v2: "<quota|max> <period>"
+        ADDR    x1, s_cg_v2
+        bl      tp_cg_read
+        cmp     x0, #0
+        b.le    .Lcg_v1
+        ADDR    x0, tp_cg_buf
+        ldrb    w1, [x0]
+        cmp     w1, #'m'                        // "max": no limit
+        b.eq    .Lcg_v1
+        bl      tp_cg_num
+        cbz     x2, .Lcg_v1
+        mov     x19, x0                         // quota
+        ldrb    w3, [x1]
+        cmp     w3, #' '
+        b.ne    .Lcg_v1
+        add     x0, x1, #1
+        bl      tp_cg_num
+        cbz     x2, .Lcg_v1
+        mov     x1, x0                          // period
+        mov     x0, x19
+        bl      tp_cg_ceil
+        bl      tp_cg_min
+.Lcg_v1:
+        // cgroup v1: cpu.cfs_quota_us (-1 = no limit), cpu.cfs_period_us
+        ADDR    x1, s_cg_v1q
+        bl      tp_cg_read
+        cmp     x0, #0
+        b.le    .Lcg_done
+        ADDR    x0, tp_cg_buf
+        bl      tp_cg_num                       // "-1": no digits first
+        cbz     x2, .Lcg_done
+        mov     x19, x0
+        ADDR    x1, s_cg_v1p
+        bl      tp_cg_read
+        cmp     x0, #0
+        b.le    .Lcg_done
+        ADDR    x0, tp_cg_buf
+        bl      tp_cg_num
+        cbz     x2, .Lcg_done
+        mov     x1, x0
+        mov     x0, x19
+        bl      tp_cg_ceil
+        bl      tp_cg_min
+.Lcg_done:
+        mov     x0, x21
+        ldr     x21, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
+        ret
+        .size tp_cgroup_cpus, . - tp_cgroup_cpus
+
+// x0 = ceil(x0 / x1), 0 if either is 0. Leaf.
+tp_cg_ceil:
+        cbz     x0, 1f
+        cbz     x1, 2f
+        add     x0, x0, x1
+        sub     x0, x0, #1
+        udiv    x0, x0, x1
+1:
+        ret
+2:
+        mov     x0, #0
+        ret
+
+// x21 = smaller non-zero of x21 and x0 (tp_cgroup_cpus only). Leaf.
+tp_cg_min:
+        cbz     x0, 1f
+        cbz     x21, 2f
+        cmp     x0, x21
+        b.hs    1f
+2:
+        mov     x21, x0
+1:
+        ret
+
+// tp_cg_num(x0 = s) -> x0 = value of the leading decimal digits, x1 = first
+// non-digit, x2 = number of digits (0: not a number). Leaf, x3-x4 scratch.
+tp_cg_num:
+        mov     x1, x0
+        mov     x0, #0
+        mov     x2, #0
+1:
+        ldrb    w3, [x1]
+        sub     w3, w3, #'0'
+        cmp     w3, #9
+        b.hi    2f
+        mov     x4, #10
+        madd    x0, x0, x4, x3
+        add     x1, x1, #1
+        add     x2, x2, #1
+        cmp     x2, #19                         // beyond u64: not a number
+        b.ls    1b
+        mov     x2, #0
+2:
+        ret
+
+// int64 tp_cg_read(x1 = suffix): read <root><suffix> into tp_cg_buf (at most
+// 63 bytes, NUL-terminated) -> bytes read, <= 0 if unreadable / empty.
+tp_cg_read:
+        stp     x29, x30, [sp, #-32]!
+        mov     x29, sp
+        stp     x19, x20, [sp, #16]
+        ADDR    x9, tp_cg_root
+        ldr     x2, [x9]
+        cbnz    x2, 1f
+        ADDR    x2, s_cg_root
+1:
+        ADDR    x3, tp_cg_path
+        mov     x4, #0
+2:
+        ldrb    w5, [x2], #1
+        cbz     w5, 3f
+        cmp     x4, #CG_PATH_BYTES - 64         // room for the suffix + NUL
+        b.hs    8f
+        strb    w5, [x3, x4]
+        add     x4, x4, #1
+        b       2b
 3:
-        mov     x0, #32
+        ldrb    w5, [x1], #1
+        strb    w5, [x3, x4]
+        add     x4, x4, #1
+        cbnz    w5, 3b
+        mov     x0, x3
+        bl      sys_openat_ro
+        tbnz    x0, #63, 8f
+        mov     x19, x0
+        ADDR    x1, tp_cg_buf
+        mov     x2, #63
+        mov     x8, #SYS_read
+        svc     #0
+        mov     x20, x0
+        mov     x0, x19
+        bl      sys_close
+        mov     x0, x20
+        cmp     x0, #0
+        b.le    9f
+        ADDR    x9, tp_cg_buf
+        strb    wzr, [x9, x0]
+        b       9f
+8:
+        mov     x0, #-1
+9:
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #32
         ret
-        .size tp_default_threads, . - tp_default_threads
+
+        .section .rodata
+s_cg_root:  .asciz "/sys/fs/cgroup"
+s_cg_v2:    .asciz "/cpu.max"
+s_cg_v1q:   .asciz "/cpu/cpu.cfs_quota_us"
+s_cg_v1p:   .asciz "/cpu/cpu.cfs_period_us"
+        .text
 
 // ----------------------------------------------------------------------------
 // uint64 tp_get_nthreads(void)        (test drivers; main thread only)
@@ -1323,6 +1611,19 @@ tp_stacks:
         .skip   MAX_THREADS * 8         // mmap'd worker stack bases (0 = none)
 tp_cpuset:
         .skip   CPUSET_BYTES
+        .balign 8
+tp_cpus_ovr:
+        .skip   8                       // tp_set_cpus value (0 = none)
+tp_cpus_cache:
+        .skip   8                       // tp_usable_cpus result (0 = not yet)
+tp_cg_root:
+        .skip   8                       // tp_set_cgroup_root value (0 = default)
+tp_spin_us:
+        .skip   16                      // u64 worker, u64 join spin budget (us)
+tp_cg_path:
+        .skip   CG_PATH_BYTES
+tp_cg_buf:
+        .skip   64
         .if A64_TP_DEBUG
         .balign 128
 tp_dbg:

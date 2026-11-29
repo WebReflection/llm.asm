@@ -323,8 +323,9 @@ $(A64_VDIR)/matmul_t-v%.o: $(A64_VDIR)/matmul-v%.o
 
 # Thread-pool knobs (assemble time, defaults in threads.s; DESIGN.md "Tuning knobs"):
 #   A64_SPIN_LIMIT=N         poll-count cap, workers and join (default 1000000)
-#   A64_SPIN_US=N            worker spin budget, microseconds (default 500)
-#   A64_JOIN_SPIN_US=N       main-thread join spin budget, microseconds (default 500)
+#   A64_SPIN_US=N            fixed worker spin budget, microseconds (default: chosen
+#                            at tp_init, 500 if threads <= usable CPUs, else 50)
+#   A64_JOIN_SPIN_US=N       fixed main-thread join spin budget (default: as above)
 #   A64_STATIC_PARTITION=1   x86 static per-tid partition instead of dynamic claiming
 #   A64_MM_CHUNK_MIN=N       min rows per matmul chunk (default 16)
 #   A64_CHUNKS_PER_THREAD=N  target matmul chunks per thread (default 4)
@@ -471,6 +472,10 @@ check-a64-clang: check-a64-clang-fast | $(A64_BUILD)
 		$(A64_CLANG) --target=aarch64-linux-gnu -march=armv8.2-a+dotprod -I$(A64_DIR) -c $$f \
 			-o $(A64_BUILD)/clang/$$(basename $$f .s).o; \
 	done
+	@echo "clang -c $(A64_DIR)/threads.s (A64_SPIN_US=123 A64_JOIN_SPIN_US=77)"
+	@$(A64_CLANG) --target=aarch64-linux-gnu -march=armv8.2-a+dotprod -I$(A64_DIR) \
+		-Wa,-defsym,A64_SPIN_US=123 -Wa,-defsym,A64_JOIN_SPIN_US=77 -c $(A64_DIR)/threads.s \
+		-o $(A64_BUILD)/clang/threads-fixed.o
 	@echo "check-a64-clang: all A64 sources assemble with clang"
 
 check-a64-clang-fast: | $(A64_BUILD)
@@ -668,6 +673,24 @@ $(A64_TINY)/tp_stress: $(A64_BUILD)/tp_stress.o $(A64_TINY)/threads_dbg.o $(TP_S
 
 test-tp-stress-a64: $(TP_STRESS_BIN)
 	$(A64_RUN) $(TP_STRESS_BIN) $(TP_RUN_ARGS)
+
+# Usable-CPU count, spin budget choice and default -t (tests/cpus_test.py):
+# cpus_probe links the normal pool, cpus_probe-fixed one with explicit
+# A64_SPIN_US / A64_JOIN_SPIN_US (budgets must stay fixed).
+$(A64_BUILD)/threads_fixed.o: $(A64_DIR)/threads.s $(A64_DIR)/constants.inc | $(A64_BUILD)
+	$(A64_AS) $(A64_ASFLAGS) --defsym A64_SPIN_US=123 --defsym A64_JOIN_SPIN_US=77 $< -o $@
+
+$(A64_BUILD)/cpus_probe: $(A64_BUILD)/cpus_probe.o $(A64_BUILD)/threads.o $(TP_STRESS_OBJS)
+	$(A64_LD) $(A64_LDFLAGS) $^ -o $@
+
+$(A64_BUILD)/cpus_probe-fixed: $(A64_BUILD)/cpus_probe.o $(A64_BUILD)/threads_fixed.o $(TP_STRESS_OBJS)
+	$(A64_LD) $(A64_LDFLAGS) $^ -o $@
+
+.PHONY: test-cpus-a64
+test-cpus-a64: $(A64_BUILD)/cpus_probe $(A64_BUILD)/cpus_probe-fixed $(A64_TARGET) $(WORKER_DEP)
+	$(PYTHON) $(A64_DIR)/tests/cpus_test.py --probe $(A64_BUILD)/cpus_probe \
+		--probe-fixed $(A64_BUILD)/cpus_probe-fixed --bin $(A64_TARGET) \
+		--model $(WORKER_MODELS)/synth-s1-v2.asmbin --run "$(A64_RUN)"
 
 # Fixed short preset over both builds (hot spin, pauses, re-init, futex path,
 # oversubscription). TP_ALL_SECONDS is per configuration (default 4).

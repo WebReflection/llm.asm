@@ -7,8 +7,10 @@
 //   - the usage banner names the architecture ("pure AArch64 NEON");
 //   - a startup CPU feature check (AT_HWCAP: ASIMDDP + ATOMICS) that prints
 //     msg_err_cpu and exits 4 on CPUs lacking dotprod or LSE.
-//   - default -t (no -t flag) is the number of CPUs in the affinity mask
-//     (tp_default_threads), not 32; the usage line for -t says so.
+//   - default -t (no -t flag) is the number of usable CPUs: affinity mask
+//     and cgroup CPU quota (tp_default_threads), not 32; the usage line for
+//     -t says so. --cpus <n> (replaces the usable-CPU count) and
+//     --cgroup-root <dir> (quota files under dir) are test hooks.
 //   - fast default build only: --kernel <name> forces a Q8 kernel and the
 //     decode statistics line ends with ", kernel=<name>" (q8sel.inc); other
 //     builds reject --kernel and print no kernel name. --midr <hex> replaces
@@ -148,10 +150,8 @@ _start:
         STQ     x10, opt_prompt
         mov     x10, #128
         STQ     x10, opt_max_tok
-        // A64 default -t: CPUs in the affinity mask, clamped to [1, MAX_THREADS]
-        // (x86 hard-codes 32). Intentional difference, see DESIGN.md.
-        bl      tp_default_threads
-        STQ     x0, opt_threads
+        STQ     xzr, opt_threads                // no -t: set after parsing
+        STQ     wzr, opt_t_given
         mov     x10, #2048
         STQ     x10, opt_ctx_len
         STQ     wzr, opt_think
@@ -166,6 +166,8 @@ _start:
         STQ     xzr, opt_kernel
         STQ     xzr, opt_midr
         STQ     xzr, opt_numa_online
+        STQ     xzr, opt_cpus
+        STQ     xzr, opt_cg_root
         mov     x10, #-1
         STQ     x10, opt_numa                   // -1: by NUMA node count
         STQ     wzr, opt_temp                   // 0.0f = greedy argmax
@@ -204,6 +206,8 @@ _start:
         NEXTARG
         bl      parse_u64
         STQ     x0, opt_threads
+        mov     w10, #1
+        STQ     w10, opt_t_given
         b       .Larg_next
 .Lchk_c:
         FLAG    flg_c, .Lchk_think
@@ -287,9 +291,20 @@ _start:
         STQ     x10, opt_numa
         b       .Larg_next
 .Lchk_numa_online:
-        FLAG    flg_numa_online, .Lchk_help
+        FLAG    flg_numa_online, .Lchk_cpus
         NEXTARG
         STQ     x0, opt_numa_online
+        b       .Larg_next
+.Lchk_cpus:
+        FLAG    flg_cpus, .Lchk_cg_root
+        NEXTARG
+        bl      parse_u64
+        STQ     x0, opt_cpus
+        b       .Larg_next
+.Lchk_cg_root:
+        FLAG    flg_cg_root, .Lchk_help
+        NEXTARG
+        STQ     x0, opt_cg_root
         b       .Larg_next
 .Lchk_help:
         mov     x0, x22
@@ -307,6 +322,20 @@ _start:
 .Largs_done:
         LDQ     x0, opt_model
         cbz     x0, .Lusage
+
+        // Usable CPUs (affinity mask and cgroup CPU quota; --cpus and
+        // --cgroup-root are test hooks). They set the pool's spin budgets and,
+        // without -t, the thread count: A64 default -t = usable CPUs clamped
+        // to [1, MAX_THREADS] (x86 hard-codes 32). See DESIGN.md.
+        LDQ     x0, opt_cpus
+        bl      tp_set_cpus
+        LDQ     x0, opt_cg_root
+        bl      tp_set_cgroup_root
+        LDQ     w0, opt_t_given
+        cbnz    w0, 1f
+        bl      tp_default_threads
+        STQ     x0, opt_threads
+1:
 
         // Q8 kernel: forced (--kernel) or chosen from MIDR_EL1 and the thread
         // count (fast default build; a no-op stub in the others). Before
@@ -1567,6 +1596,8 @@ flg_midr:       .asciz "--midr"
 flg_numa0:      .asciz "--numa-interleave=0"
 flg_numa1:      .asciz "--numa-interleave=1"
 flg_numa_online: .asciz "--numa-online"
+flg_cpus:       .asciz "--cpus"
+flg_cg_root:    .asciz "--cgroup-root"
 flg_h:          .asciz "-h"
 flg_help:       .asciz "--help"
 
@@ -1615,7 +1646,7 @@ msg_usage:
         .ascii "  -m <path>            Path to .asmbin model (required)\n"
         .ascii "  -p <prompt>          Prompt text (default: Hello!)\n"
         .ascii "  -n <max_tokens>      Max generated tokens (default: 128)\n"
-        .ascii "  -t <threads>         Thread count (default: CPUs in affinity mask, max 64)\n"
+        .ascii "  -t <threads>         Thread count (default: usable CPUs, max 64)\n"
         .ascii "  -c <ctx_len>         Max context / KV cache length (default: 2048)\n"
         .ascii "  --chat               Interactive multi-turn chat (preserves KV-cache)\n"
         .ascii "  --think              Enable Qwen3 <think> reasoning mode\n"
@@ -1640,6 +1671,8 @@ opt_kernel:       .skip 8
 opt_midr:         .skip 8
 opt_numa:         .skip 8
 opt_numa_online:  .skip 8
+opt_cpus:         .skip 8
+opt_cg_root:      .skip 8
 g_hwcap2:         .skip 8
 opt_rng:          .skip 8
 g_chat_pos:       .skip 8
@@ -1651,6 +1684,7 @@ opt_chat:         .skip 4
 opt_has_prompt:   .skip 4
 opt_print_toks:   .skip 4
 opt_worker:       .skip 4
+opt_t_given:      .skip 4
         .balign 8
 tm_prefill_start: .skip 8
 tm_prefill_end:   .skip 8
