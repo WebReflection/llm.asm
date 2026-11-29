@@ -128,6 +128,18 @@ def run(runner, binary, args, cwd=None, timeout=600):
     return p.returncode, p.stdout, p.stderr
 
 
+def host_has_i8mm(runner):
+    """qemu -cpu max has i8mm; natively, the CPU's own feature list."""
+    r = shlex.split(runner)
+    if r:
+        return "qemu" in os.path.basename(r[0]) and "neoverse-n1" not in runner
+    try:
+        with open("/proc/cpuinfo") as f:
+            return any(l.startswith("Features") and " i8mm" in l for l in f)
+    except OSError:
+        return False
+
+
 def chosen(runner, binary, model, extra):
     rc, _, err = run(runner, binary, ["-m", model, "-p", "a", "-n", "2"] + extra)
     m = KSUFFIX_RE.search(err)
@@ -164,12 +176,20 @@ def cmd_sel(a):
             if detail:
                 print("    " + detail.decode(errors="replace").strip().replace("\n", "\n    "))
 
+    i8mm = host_has_i8mm(a.run)
+    if not i8mm:
+        print("INFO  CPU without i8mm: il8mmla rows expect the il16sdot fallback")
     for midr, t, exp in SEL_CASES:
+        if exp == "il8mmla" and not i8mm:
+            exp = "il16sdot"
         rc, k, err = chosen(a.run, a.rt, model, ["--midr", midr, "-t", str(t)])
         check(f"MIDR {midr} -t {t} -> {exp} (got {k}, rc {rc})", rc == 0 and k == exp, err if rc else b"")
     # forced kernel wins over the table
     for k in KERNELS:
         rc, got, err = chosen(a.run, a.rt, model, ["--midr", "0x413fd0c1", "--kernel", k])
+        if k == "il8mmla" and not i8mm:
+            check(f"--kernel {k} without i8mm: exit 4 (rc {rc})", rc == 4 and b"needs the i8mm extension" in err, err)
+            continue
         check(f"--kernel {k} with an N1 MIDR -> {k} (got {got})", rc == 0 and got == k, err if rc else b"")
     # no --midr: sysfs (absent on non-ARM hosts under qemu-user)
     rc, k, err = chosen(a.run, a.rt, model, [])
@@ -182,7 +202,9 @@ def cmd_sel(a):
     rc, out, err = run(a.run, a.rt, ["-m", model, "-n", "1", "--kernel", "nope"])
     check("unknown --kernel name: exit 1, names listed, no stdout",
           rc == 1 and not out and b"error: unknown --kernel name; one of: r1legacy r1none r2pf512 il16sdot il8mmla\n" == err, err)
-    if a.run_noi8mm is not None:
+    if a.run_noi8mm is None:
+        print("SKIP  no-i8mm runner checks (need e.g. 'qemu-aarch64 -cpu neoverse-n1'; RT_RUN_NOI8MM)")
+    else:
         rc, out, err = run(a.run_noi8mm, a.rt, ["-m", model, "-n", "1", "--kernel", "il8mmla"])
         check("--kernel il8mmla without i8mm: exit 4, message, no stdout",
               rc == 4 and not out and b"needs the i8mm extension" in err, err)
@@ -269,7 +291,7 @@ def cmd_numa(a):
             check(f"strace {' '.join(extra)}: set_mempolicy modes {[x.decode() for x in pol]} == "
                   f"{[x.decode() for x in exp]}, rc {p.returncode}", p.returncode == 0 and pol == exp)
     else:
-        print("INFO  not under qemu: set_mempolicy calls not traced")
+        print("SKIP  set_mempolicy trace (needs qemu-user -strace)")
     if a.exact:
         for opt in ("--numa-interleave=1", "--numa-interleave=0"):
             rc, out, err = run(a.run, a.exact, ["-m", model, "-n", "1", opt])

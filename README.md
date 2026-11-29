@@ -166,6 +166,15 @@ The default fast build picks its matmul kernel at startup from the CPU (MIDR_EL1
 
 Tests (`make <target>`; on x86-64 they run the A64 binaries under `qemu-aarch64` and record the x86 references first): `test-kernels-a64` and `test-e2e-a64` (byte comparison with x86), `test-fast-a64` (fast kernel against the exact one), `test-rt-a64` (every selectable kernel against V19), `test-tp-stress-a64-all` (thread pool), `test-worker-a64` (worker protocol), `test-server` (HTTP front end), `check-a64-clang`. The worker and front-end tests also run against the x86 engine on an x86-64 host: `test-worker-x86`, `test-server-x86`.
 
+Native runs on an aarch64 host (the references can only be recorded on x86-64):
+
+```bash
+make golden-pack                                          # x86-64: -> build/golden-a64.tar.gz
+make test-a64-native GOLDEN=/path/to/golden-a64.tar.gz    # aarch64: every a64 suite, one PASS/FAIL/SKIP line each
+```
+
+`test-a64-native` unpacks the tarball into `build/golden-native/`, runs `test-kernels-a64`, `test-cpus-a64`, `test-e2e-a64`, `test-fast-a64`, `test-rt-a64`, `test-numa-a64`, `test-tune-a64`, `test-repack-e2e-a64`, `test-tp-stress-a64-all`, `test-worker-a64`, `test-rss-a64` and `test-server` (if Go is installed) natively, records nothing and exits non-zero if any suite fails (logs in `build/native-logs/`; `NATIVE_SUITES="e2e rt"` runs a subset). Checks that need qemu (the `-strace` trace of `set_mempolicy`, a `-cpu neoverse-n1` runner without i8mm) print `SKIP`; on a CPU without i8mm the `il8mmla` kernel and the smmla tunables are left out.
+
 Benchmark: `make bench-a64 MODEL=models/qwen3-0.6b-q8_0.asmbin` sweeps thread counts with the methodology above (34-token chat prompt, 64 generated tokens, greedy; the header shows the prompt token count the engine reports) and prints median and range per thread count; `LLAMA_BENCH=... GGUF=...` interleaves `llama-bench` runs, `VARIANTS="15 16 19 2 exact"` compares kernel builds. See `scripts/bench_compare.sh`.
 
 Containers and deployment, for both engines (linux/amd64 ships the x86 engine, linux/arm64 the A64 one, also as one multi-arch tag): [docker/README.md](docker/README.md) (an `eval` image with the REPL, a `server` image with the OpenAI-compatible front end in [server/](server/README.md)), [deploy/aws/](deploy/aws/README.md) (ECS on Graviton or x86).

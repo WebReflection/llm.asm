@@ -502,13 +502,14 @@ check-a64-clang-fast: | $(A64_BUILD)
 # Step 1 (x86 host: nasm, AVX2/FMA/F16C, or X86_RUN): run the x86 kernels and
 # write portable golden vectors to $(GOLDEN). Step 2 (any host, python3 stdlib):
 # compare the A64 kernels byte for byte. On x86 step 1 runs automatically;
-# elsewhere $(GOLDEN) must already exist (make golden-pack on x86, then unpack).
+# elsewhere $(GOLDEN) must already exist (make golden-pack on x86; on aarch64
+# make test-a64-native GOLDEN=<tarball> runs every suite from it).
 # KERNEL=name[,name] selects groups.
 GOLDEN      ?= $(BUILD)/golden
 KERNEL      ?=
 KT_X86      := $(BUILD)/kt/x86
 
-.PHONY: golden-x86 golden-pack test-kernels-a64 test-kernels-a64-list test-math-a64
+.PHONY: golden-x86 golden-kernels-pack test-kernels-a64 test-kernels-a64-list test-math-a64
 
 $(KT_X86):
 	mkdir -p $(KT_X86)
@@ -538,13 +539,22 @@ $(GOLDEN)/MANIFEST.json: $(KT_X86)/kt_x86 $(KT_X86)/test_math $(A64_DIR)/tests/g
 
 golden-x86: $(GOLDEN)/MANIFEST.json
 
-golden-pack: $(GOLDEN)/MANIFEST.json
+golden-kernels-pack: $(GOLDEN)/MANIFEST.json
 	tar czf $(BUILD)/golden.tar.gz -C $(dir $(GOLDEN)) $(notdir $(GOLDEN))
 	@ls -la $(BUILD)/golden.tar.gz
 
 ifeq ($(HOST_ARCH),x86_64)
 GOLDEN_DEP := $(GOLDEN)/MANIFEST.json
+else
+GOLDEN_DEP := golden-check
 endif
+
+# Other hosts never record: say what is missing instead of failing later.
+.PHONY: golden-check golden-e2e-check
+golden-check:
+	@test -f $(GOLDEN)/MANIFEST.json || { echo "missing $(GOLDEN)/MANIFEST.json: kernel goldens are recorded on x86 (make golden-pack there, then make test-a64-native GOLDEN=<tarball> here)"; exit 1; }
+golden-e2e-check:
+	@test -f $(GOLDEN_E2E)/MANIFEST.json || { echo "missing $(GOLDEN_E2E)/MANIFEST.json: e2e recordings and synthetic models are made on x86 (make golden-pack there, then make test-a64-native GOLDEN=<tarball> here)"; exit 1; }
 
 test-kernels-a64: $(A64_KT) $(A64_TESTMATH) $(GOLDEN_DEP)
 	$(PYTHON) $(A64_DIR)/tests/cmp_golden.py --a64 $(A64_KT) --test-math $(A64_TESTMATH) \
@@ -594,6 +604,8 @@ golden-e2e-pack: $(GOLDEN_E2E)/MANIFEST.json
 
 ifeq ($(HOST_ARCH),x86_64)
 GOLDEN_E2E_DEP := $(GOLDEN_E2E)/MANIFEST.json
+else
+GOLDEN_E2E_DEP := golden-e2e-check
 endif
 
 test-e2e-a64: $(A64_EXACT_TARGET) $(GOLDEN_E2E_DEP)
@@ -965,6 +977,34 @@ test-fast-bugs-a64: $(A64_KT) $(A64_EXACT_TARGET) $(A64_BUILD)/kt_a64.o $(A64_CO
 
 # Everything: exact golden tests + fast-mode tests.
 test-a64-modes: test-kernels-a64 test-e2e-a64 test-fast-a64
+
+# --- 7b. Native runs on an aarch64 host from x86-made goldens ---------------
+# x86:      make golden-pack   -> build/golden-a64.tar.gz: kernel goldens
+#           (golden/), e2e recordings + synthetic models (golden-e2e/), the
+#           RSS-test model (golden-rss/): everything the a64 suites read.
+# aarch64:  make test-a64-native GOLDEN=build/golden-a64.tar.gz [NATIVE_SUITES="e2e rt"]
+#           unpacks it to build/golden-native/ and runs every a64 suite
+#           (scripts/test_a64_native.sh: one PASS / FAIL / SKIP line each,
+#           logs in build/native-logs/, exit 1 on any failure). Nothing is
+#           recorded; qemu-only checks print SKIP.
+GOLDEN_PACK   := $(BUILD)/golden-a64.tar.gz
+NATIVE_SUITES ?=
+.PHONY: golden-pack test-a64-native
+golden-pack: $(GOLDEN)/MANIFEST.json $(GOLDEN_E2E)/MANIFEST.json $(GOLDEN_RSS)/models.json
+	@test "$(HOST_ARCH)" = x86_64 || { echo "golden-pack records with the x86 binary: x86_64 host only"; exit 1; }
+	rm -rf $(BUILD)/golden-pack && mkdir -p $(BUILD)/golden-pack
+	ln -s $(abspath $(GOLDEN)) $(BUILD)/golden-pack/golden
+	ln -s $(abspath $(GOLDEN_E2E)) $(BUILD)/golden-pack/golden-e2e
+	ln -s $(abspath $(GOLDEN_RSS)) $(BUILD)/golden-pack/golden-rss
+	tar czhf $(GOLDEN_PACK) -C $(BUILD)/golden-pack golden golden-e2e golden-rss
+	@ls -la $(GOLDEN_PACK)
+
+test-a64-native:
+	@case "$(GOLDEN)" in *.tar.gz|*.tgz) ;; *) echo "usage: make test-a64-native GOLDEN=<golden-a64.tar.gz from make golden-pack on x86>"; exit 2;; esac
+	MAKE="$(MAKE)" GO="$(GO)" sh scripts/test_a64_native.sh $(GOLDEN) $(NATIVE_SUITES)
+
+print-%:
+	@echo '$($*)'
 
 # --- 8. Worker mode, benchmark, HTTP front end, container images --------------
 # Synthetic models for the worker and server tests: the e2e recordings' copy

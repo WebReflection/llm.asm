@@ -112,6 +112,20 @@ counts. 64-byte cache-line-isolated done slots. Worker stacks via mmap.
 Real Qwen3 weights are not reachable from the build workspace; real-hardware
 soak and benchmarks happen later on Graviton.
 
+Native test runs: references are recorded on x86 only. `make golden-pack`
+(x86) writes `build/golden-a64.tar.gz` with `golden/` (kernel vectors),
+`golden-e2e/` (recordings and synthetic models) and `golden-rss/` (the
+`test-rss-a64` model); `make test-a64-native GOLDEN=<tarball>` on aarch64
+unpacks it to `build/golden-native/` and runs every a64 suite through
+`scripts/test_a64_native.sh` with `A64_PREFIX= A64_RUN=` and the unpacked
+directories (one PASS / FAIL / SKIP line per suite, logs in
+`build/native-logs/`, exit 1 on any failure). On non-x86 hosts the suites
+depend on `golden-check` / `golden-e2e-check`, which name the missing
+directory instead of trying to record. qemu-only checks (`rt_sel.py numa`'s
+`-strace` of set_mempolicy, `rt_sel.py sel`'s no-i8mm runner) print SKIP;
+without i8mm the `il8mmla` rows of the selection test expect the il16sdot
+fallback and the script leaves il8mmla and the smmla tunables out.
+
 ## Phase 1-2 findings (kernels; verified by `make test-kernels-a64`)
 
 Corrections / additions to the mapping rules above, found while making the
