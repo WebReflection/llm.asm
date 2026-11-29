@@ -293,5 +293,66 @@ test-math-a64: $(A64_TESTMATH)
 	chmod +x $(A64_BUILD)/test_math.run
 	$(PYTHON) scripts/test_math.py $(A64_BUILD)/test_math.run
 
+# --- AArch64 port, phase 3: full single-threaded inference binary ---
+A64_TARGET     := $(A64_BUILD)/asm-llm
+A64_P1_OBJS    := $(A64_BUILD)/syscalls.o $(A64_BUILD)/math.o $(A64_BUILD)/matmul.o \
+                  $(A64_BUILD)/threads.o $(A64_BUILD)/tokenizer.o $(A64_BUILD)/transformer.o \
+                  $(A64_BUILD)/main.o
+A64_P1_LDFLAGS := -static $(LDFLAGS)
+
+.PHONY: inference-a64 check-a64
+
+inference-a64: $(A64_TARGET)
+
+$(A64_TARGET): $(A64_P1_OBJS)
+	$(A64_LD) $(A64_P1_LDFLAGS) $(A64_P1_OBJS) -o $@
+
+check-a64: $(A64_TARGET)
+	ls -la $(A64_TARGET)
+	file $(A64_TARGET)
+	readelf -d $(A64_TARGET) || true
+	wc -l $(A64_DIR)/*.s $(A64_DIR)/*.inc
+
+# --- AArch64 phase 3: end-to-end x86 vs A64 comparison (aarch64/tests/e2e.py) ---
+# Step 1 (x86 host): synthetic models + x86 recordings -> $(GOLDEN_E2E)
+# Step 2 (any host, python3 stdlib): A64 binary over the same matrix, byte compare.
+# E2E=<regex> selects a subset of cases, E2E_JOBS=N parallel runs.
+GOLDEN_E2E  ?= $(BUILD)/golden-e2e
+E2E         ?=
+E2E_JOBS    ?=
+ifeq ($(strip $(A64_RUN)),)
+E2E_TIMEOUT ?= 40
+else
+E2E_TIMEOUT ?= 600
+endif
+E2E_PY      := $(A64_DIR)/tests/e2e.py
+SYNTH_PY    := $(A64_DIR)/tests/gen_synth_model.py
+
+.PHONY: golden-e2e-x86 golden-e2e-pack test-e2e-a64 test-e2e-a64-list
+
+$(GOLDEN_E2E)/MANIFEST.json: $(TARGET) $(SYNTH_PY) $(E2E_PY)
+	@test "$(FAST_Q8)" = 1 || { echo "golden-e2e-x86 needs FAST_Q8=1"; exit 1; }
+	rm -rf $(GOLDEN_E2E)
+	$(PYTHON) $(SYNTH_PY) --out $(GOLDEN_E2E)/models
+	$(PYTHON) $(E2E_PY) record --bin $(TARGET) --run "$(X86_RUN)" --golden $(GOLDEN_E2E) \
+		$(if $(E2E_JOBS),-j $(E2E_JOBS))
+
+golden-e2e-x86: $(GOLDEN_E2E)/MANIFEST.json
+
+golden-e2e-pack: $(GOLDEN_E2E)/MANIFEST.json
+	tar czf $(BUILD)/golden-e2e.tar.gz -C $(dir $(GOLDEN_E2E)) $(notdir $(GOLDEN_E2E))
+	@ls -la $(BUILD)/golden-e2e.tar.gz
+
+ifeq ($(HOST_ARCH),x86_64)
+GOLDEN_E2E_DEP := $(GOLDEN_E2E)/MANIFEST.json
+endif
+
+test-e2e-a64: $(A64_TARGET) $(GOLDEN_E2E_DEP)
+	$(PYTHON) $(E2E_PY) compare --bin $(A64_TARGET) --run "$(A64_RUN)" --golden $(GOLDEN_E2E) \
+		--filter "$(E2E)" --timeout $(E2E_TIMEOUT) $(if $(E2E_JOBS),-j $(E2E_JOBS))
+
+test-e2e-a64-list:
+	$(PYTHON) $(E2E_PY) list --golden $(GOLDEN_E2E)
+
 clean:
 	rm -rf $(BUILD)
