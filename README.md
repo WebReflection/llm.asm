@@ -281,6 +281,14 @@ make server
 build/server/server -engine build/asm-llm -model models/qwen3-0.6b-q8_0.asmbin
 ```
 
+Prebuilt images (linux/amd64 and linux/arm64 under one tag, Qwen3-0.6B Q8_0 weights included):
+
+```bash
+docker run --rm -it ghcr.io/jpr5/llm.asm:eval-qwen3-0.6b                       # chat REPL
+docker run --rm ghcr.io/jpr5/llm.asm:eval-qwen3-0.6b -p "Hello" -n 64           # one-shot
+docker run --rm -p 8080:8080 ghcr.io/jpr5/llm.asm:server-qwen3-0.6b             # OpenAI-compatible server
+```
+
 Container images: one `Dockerfile` builds an `eval` image (REPL or one-shot) and a `server` image; linux/amd64 carries the x86 engine and linux/arm64 the A64 engine, also as one multi-arch tag (`make image-server-multi`). See [docker/README.md](docker/README.md). ECS task and service templates for Graviton or x86, not yet applied to an AWS account: [deploy/aws/README.md](deploy/aws/README.md).
 
 ### Verification (this fork)
@@ -303,7 +311,7 @@ Not tested:
 
 - The ECS deployment in `deploy/aws/`: never applied to an AWS account.
 - Real pre-AVX2 x86 hardware: the CPU check was only exercised under qemu.
-- Pushing a multi-arch image to a registry (`make image-server-multi` / `image-eval-multi` without `OCI_OUT`).
+- The images as pulled from the registry: they were pushed with `make image-eval-multi` / `image-server-multi` and the registry index lists both platforms, but the tested images were the same build loaded locally, not pulled.
 - The amd64 image under x86 emulation on Apple silicon: with Docker Desktop the engine dies with SIGSEGV there. It runs on real x86.
 - cgroup v1 hosts and machines with more than two NUMA nodes: covered by tests with fake directory trees only.
 - Assemblers other than those used here: GNU binutils 2.41 and 2.42 and clang 18 for A64, nasm 2.16 for x86, and the Debian bookworm packages the Dockerfile installs.

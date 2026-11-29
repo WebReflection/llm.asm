@@ -92,6 +92,8 @@ RUN case "$TARGETARCH" in \
 
 # ---- (d) eval: engine + model; REPL by default, `-p "question"` answers once ----
 FROM scratch AS eval
+LABEL org.opencontainers.image.source="https://github.com/jpr5/llm.asm" \
+      org.opencontainers.image.licenses="MIT"
 COPY --from=engine /out/asm-llm /asm-llm
 COPY --from=weights /out/model.asmbin /model/model.asmbin
 USER 65532:65532
@@ -100,6 +102,8 @@ CMD ["--chat"]
 
 # ---- (e) server: engine + model + HTTP front end (PID 1), non-root ----
 FROM scratch AS server
+LABEL org.opencontainers.image.source="https://github.com/jpr5/llm.asm" \
+      org.opencontainers.image.licenses="MIT"
 COPY --from=engine /out/asm-llm /asm-llm
 COPY --from=weights /out/model.asmbin /model/model.asmbin
 COPY --from=frontend /out/server /server

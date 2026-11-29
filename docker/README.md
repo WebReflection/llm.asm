@@ -28,9 +28,21 @@ filesystem, a chat completion returns, and the engine inside the image gives
 the same output bytes as the native x86 binary. The arm64 eval and server
 images ran on an Apple M5 (Linux VM under Docker Desktop). One multi-arch OCI
 archive per target was built with `OCI_OUT`; its index lists linux/amd64 and
-linux/arm64. Not done: pushing a multi-arch tag to a registry. Known not to
+linux/arm64. The same build is published as
+`ghcr.io/jpr5/llm.asm:eval-qwen3-0.6b` and `:server-qwen3-0.6b` (one tag per
+target, both platforms); the pulled images themselves were not re-tested. Known not to
 work: the amd64 image under Docker Desktop's x86 emulation on Apple silicon
 (the engine dies with SIGSEGV); it runs on real x86.
+
+Prebuilt, with the Qwen3-0.6B Q8_0 weights inside (about 615 MB per platform):
+
+```bash
+docker run --rm -it ghcr.io/jpr5/llm.asm:eval-qwen3-0.6b
+docker run --rm ghcr.io/jpr5/llm.asm:eval-qwen3-0.6b -p "Hello" -n 64
+docker run --rm -p 8080:8080 --read-only ghcr.io/jpr5/llm.asm:server-qwen3-0.6b
+curl -s localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"What is 2+2?"}],"max_tokens":32}'
+```
 
 The amd64 image needs a CPU with AVX2, FMA and F16C. On a CPU without them
 the engine prints one error line and exits with status 4 (checked only under
