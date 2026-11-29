@@ -817,7 +817,7 @@ soak-a64: $(SOAK_BIN) $(GOLDEN_E2E_DEP)
 # row independence, family equivalence) and end to end; planted matmul bugs.
 FAST_PY       := $(A64_DIR)/tests/fast_kernels.py
 FAST_E2E_PY   := $(A64_DIR)/tests/fast_e2e.py
-BUGS_PY       := $(A64_DIR)/tests/plant_bugs.py
+BUGS_PY       := $(A64_DIR)/tests/plant_matmul_bugs.py
 FAST_VARIANTS ?= $(Q8_VARIANTS)
 
 .PHONY: test-fast-a64 test-fast-kernels-a64 test-fast-e2e-a64 test-fast-bugs-a64 test-a64-modes
