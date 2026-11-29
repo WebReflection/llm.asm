@@ -652,6 +652,40 @@ the V15/V16/V19 parameter sets assemble to the identical `.text`.
 all hints, next-pass and scale prefetch); `check-a64-clang` assembles them
 with clang.
 
+### Interleaved repack (`Q8T_REPACK=1`, tunable build only, default off)
+
+`aarch64/q8il.inc`. At the end of `model_init`, `q8_prepare_model` gives every
+matrix that the transformer passes to `tp_matmul_q8_0` (fused QKV, o_proj,
+fused gate/up, down_proj per layer, then the tied embedding as the LM head)
+to `q8_register`. That makes an interleaved copy in its own anonymous mmap
+(`madvise(MADV_HUGEPAGE=14)` when `Q8T_THP=1`; 14 and `__NR_madvise` 233 come
+from the asm-generic uapi headers), single-threaded, and adds `{W, copy}` to a
+table. `matmul_q8_0_range` looks W up in that table. The table is written
+before `tp_init` and is read-only afterwards. A miss (test drivers, the stress
+driver) takes the plain A5 path. `dequant_row_q8_0` (embedding lookup) keeps
+reading the file mapping. Every other build links no-op stubs, so the shared
+objects (transformer.o, q8_bench.o) call them unconditionally.
+
+Layout: each group of 4 rows holds K*4 bytes of weights, with block b at
+b*128 and chunk c (Q8T_IL = 8/16/32 bytes) of row r at (c*4+r)*IL. The
+scales follow at 4K, in the file format, with block b of row r at
+(b*4+r)*ss. The group stride is 4 * row_stride. When M is not a multiple of
+4, the last group is padded with zero rows; their outputs are computed and
+discarded. A range may start or end inside a group: the kernel computes the
+whole group and stores only the rows inside [r0, r1), so any [r0, r1) works.
+The extra memory equals the Q8 weights once more (tied embedding included).
+
+Kernels (A5 arithmetic, rows across the 4 lanes): per block, an exact int32
+total per row (IL 8: activation chunks are dup'd, then sdot, or smmla with
+`Q8T_MMLA=1` via `.arch_extension i8mm`; IL 16/32: one sdot accumulator per
+row, then an addp tree), one scvtf, and a lane-wise fmla into F[b%4] (tail
+blocks go into t). The result is ((F0+F1)+(F2+F3))+t. Per lane this is V19's
+per-row operation sequence, so the output bytes are identical to V19. Checked
+by `test-tune-a64` (configs il8-mmla, il8-sdot, il16-sdot, il32-sdot with
+`Q8T_REPACK_TEST=1`: an unregistered W is repacked per call into a scratch
+buffer, single-threaded drivers only) and by `test-repack-e2e-a64`
+(`same_bytes.py`: the whole e2e matrix, byte-identical to the V19 engine).
+
 ### Row independence (hard rule for every fast variant)
 
 The float result of a row depends only on that row's bytes and on

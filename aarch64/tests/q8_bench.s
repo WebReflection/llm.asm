@@ -185,6 +185,10 @@ _start:
         mov     x0, x28
         mov     x1, x21
         bl      quantize_x_q8_0
+        mov     x0, x27                         // repack builds: interleaved copy
+        LDV     x1, v_M                         // (no-op stub otherwise)
+        LDV     x2, v_K
+        bl      q8_register
         bl      L_call                          // warm-up (untimed)
 
         bl      sys_clock_ns

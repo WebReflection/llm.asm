@@ -246,6 +246,7 @@ quantize_x_q8_0:
         .ifndef A64_EXACT
         .set    A64_EXACT, 1
         .endif
+        .set    Q8_REPACK, 0                    // fast tunable only: row-interleaved copy
 
         .if     A64_EXACT
 
@@ -518,11 +519,45 @@ matmul_q8_0_range:
 // and that with ARITH=5 is V19 (identical .text; checked by test-tune-a64).
 // The hint applies to every software prefetch (weights, scales, next pass),
 // not to the legacy one.
+        .ifndef Q8T_REPACK
+        .set    Q8T_REPACK, 0
+        .endif
+        .ifndef Q8T_IL
+        .set    Q8T_IL, 8
+        .endif
+        .ifndef Q8T_MMLA
+        .set    Q8T_MMLA, 0
+        .endif
+        .ifndef Q8T_THP
+        .set    Q8T_THP, 0
+        .endif
+        .ifndef Q8T_REPACK_TEST
+        .set    Q8T_REPACK_TEST, 0
+        .endif
+        .if     Q8T_REPACK
+        .ifndef Q8T_ARITH
+        .set    Q8T_ARITH, 5                    // the interleaved kernels are A5
+        .endif
+        .if     Q8T_IL != 8 && Q8T_IL != 16 && Q8T_IL != 32
+        .error  "Q8T_IL must be 8, 16 or 32"
+        .endif
+        .if     Q8T_MMLA && Q8T_IL != 8
+        .error  "Q8T_MMLA=1 needs Q8T_IL=8"
+        .endif
+        .endif
+        .set    Q8_REPACK, (Q8T_REPACK != 0)
+        .set    Q8_IL, Q8T_IL
+        .set    Q8_MMLA, (Q8T_MMLA != 0)
+        .set    Q8_THP, (Q8T_THP != 0)
+        .set    Q8_REPACK_TEST, (Q8T_REPACK_TEST != 0)
         .ifndef Q8T_R
         .set    Q8T_R, 1
         .endif
         .ifndef Q8T_ARITH
         .set    Q8T_ARITH, 2
+        .endif
+        .if     Q8T_REPACK && Q8T_ARITH != 5
+        .error  "Q8T_REPACK=1 needs Q8T_ARITH=5 (the interleaved kernels are A5)"
         .endif
         .ifndef Q8T_PFD
         .set    Q8T_PFD, 0
@@ -1188,6 +1223,34 @@ matmul_q8_0_range:
 // ----------------------------------------------------------------------------
         .type matmul_q8_0_range, %function
 matmul_q8_0_range:
+        .if     Q8_REPACK
+        // W registered by q8_register (model weights, q8_bench)? -> the
+        // interleaved copy. Table written before any thread starts, then
+        // read-only. Otherwise the plain A5 path below (same bytes).
+        subs    x6, x5, x4
+        b.le    9f
+        adrp    x16, q8_tab_n
+        ldr     x17, [x16, :lo12:q8_tab_n]
+        adrp    x16, q8_tab
+        add     x16, x16, :lo12:q8_tab
+        cbz     x17, 91f
+90:
+        ldp     x6, x7, [x16], #16
+        cmp     x6, x0
+        b.eq    92f
+        subs    x17, x17, #1
+        b.ne    90b
+91:
+        .if     Q8_REPACK_TEST
+        b       q8i_scratch                     // test builds: repack on the fly
+        .else
+        b       93f
+        .endif
+92:
+        mov     x0, x7
+        b       q8i_range
+93:
+        .endif
         subs    x6, x5, x4                      // rows_left
         b.le    9f
         .if     Q8_R > 1
@@ -1276,7 +1339,27 @@ matmul_q8_0_range:
         ret
         .size matmul_q8_0_range, . - matmul_q8_0_range
 
+        .if     Q8_REPACK
+        .include "q8il.inc"
+        .endif
+
         .endif  // A64_EXACT
+
+        .if     !Q8_REPACK
+// Stubs (every build except the repack build): callers in shared objects
+// (model_init, q8_bench) always call these.
+        .global q8_prepare_model
+        .global q8_register
+        .type q8_prepare_model, %function
+q8_prepare_model:
+        ret
+        .size q8_prepare_model, . - q8_prepare_model
+        .type q8_register, %function
+q8_register:
+        mov     x0, #0
+        ret
+        .size q8_register, . - q8_register
+        .endif
 
 // ----------------------------------------------------------------------------
 // float dot_f32_avx2(const float *a, const float *b, uint64 n) -> s0

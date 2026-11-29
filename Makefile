@@ -283,7 +283,7 @@ A64_MODE    := $(if $(filter 1,$(A64_EXACT)),exact,fast)
 A64_XDIR    := $(A64_BUILD)/exact
 A64_FDIR    := $(A64_BUILD)/fast
 A64_VDIR    := $(A64_BUILD)/var
-A64_MM_DEPS := $(A64_DIR)/matmul.s $(A64_DIR)/constants.inc
+A64_MM_DEPS := $(A64_DIR)/matmul.s $(A64_DIR)/q8il.inc $(A64_DIR)/constants.inc
 # objcopy makes matmul's file-local shared state visible to the test drivers only
 KT_GLOBALS  := --globalize-symbol=q8_xq --globalize-symbol=q8_xs --globalize-symbol=g_fp16_scales
 
@@ -749,9 +749,23 @@ TUNE_TESTS ?= r1-none/Q8T_LEGACYPF=0 \
               r4-u8/Q8T_R=4,Q8T_PFD=1024,Q8T_PFHINT=3,Q8T_PFSCALE=1,Q8T_PFNEXT=1,Q8T_PFNEXT_BYTES=512,Q8T_UNROLL=8,Q8T_R1_PFSCALE=1,Q8T_R1_PFNEXT=1 \
               a5-r1/Q8T_ARITH=5,Q8T_LEGACYPF=0,Q8T_PFD=512,Q8T_PFSCALE=1,Q8T_UNROLL=8 \
               a5-r2-u8/Q8T_ARITH=5,Q8T_R=2,Q8T_PFD=512,Q8T_PFNEXT=1,Q8T_UNROLL=8 \
-              a5-r4/Q8T_ARITH=5,Q8T_R=4,Q8T_PFD=128,Q8T_PFHINT=2,Q8T_PFSCALE=1,Q8T_R1_PFD=256
+              a5-r4/Q8T_ARITH=5,Q8T_R=4,Q8T_PFD=128,Q8T_PFHINT=2,Q8T_PFSCALE=1,Q8T_R1_PFD=256 \
+              il8-mmla/Q8T_REPACK=1,Q8T_REPACK_TEST=1,Q8T_IL=8,Q8T_MMLA=1 \
+              il8-sdot/Q8T_REPACK=1,Q8T_REPACK_TEST=1,Q8T_IL=8 \
+              il16-sdot/Q8T_REPACK=1,Q8T_REPACK_TEST=1,Q8T_IL=16 \
+              il32-sdot/Q8T_REPACK=1,Q8T_REPACK_TEST=1,Q8T_IL=32,Q8T_R=4
 TUNE_SAME  := 2/ 15/Q8T_R=2,Q8T_PFD=512,Q8T_PFSCALE=1 16/Q8T_R=4,Q8T_PFD=256,Q8T_PFSCALE=1 \
               19/Q8T_ARITH=5,Q8T_R=4,Q8T_PFD=256,Q8T_PFSCALE=1
+
+# Repacked (interleaved) engine builds must give the same bytes as the V19
+# build on the whole e2e matrix (all thread counts, chat, logit dumps).
+REPACK_E2E ?= il8-mmla/Q8T_REPACK=1,Q8T_MMLA=1 il16-sdot/Q8T_REPACK=1,Q8T_IL=16
+.PHONY: test-repack-e2e-a64
+test-repack-e2e-a64: $(A64_VDIR)/asm-llm-v19 $(GOLDEN_E2E_DEP)
+	@set -e; for c in $(REPACK_E2E); do n=e2e-$${c%%/*}; o=$$(echo $${c#*/} | tr , ' '); \
+		$(MAKE) --no-print-directory tune-a64 TUNE_NAME=$$n TUNE="$$o"; \
+		$(PYTHON) $(A64_DIR)/tests/same_bytes.py --a $(A64_VDIR)/asm-llm-v19 --b $(A64_BUILD)/tune/$$n/asm-llm \
+			--run "$(A64_RUN)" --golden $(GOLDEN_E2E) --timeout $(E2E_TIMEOUT) $(if $(E2E_JOBS),-j $(E2E_JOBS)); done
 
 .PHONY: test-tune-a64
 test-tune-a64: $(A64_KT) $(A64_VDIR)/kt_a64-v2 $(A64_VDIR)/kt_a64-v19 \
@@ -764,7 +778,7 @@ test-tune-a64: $(A64_KT) $(A64_VDIR)/kt_a64-v2 $(A64_VDIR)/kt_a64-v19 \
 		echo "PASS  tunable [$${c#*/}] assembles to V$$v's .text"; done
 	@set -e; ex=""; for c in $(TUNE_TESTS); do n=test-$${c%%/*}; o=$$(echo $${c#*/} | tr , ' '); \
 		$(MAKE) --no-print-directory tune-kt-a64 TUNE_NAME=$$n TUNE="$$o"; \
-		f=2; case "$$o" in *Q8T_ARITH=5*) f=5;; esac; \
+		f=2; case "$$o" in *Q8T_ARITH=5*|*Q8T_REPACK=1*) f=5;; esac; \
 		ex="$$ex $$n:$$f:$(A64_BUILD)/tune/$$n/kt_a64"; done; \
 	$(PYTHON) $(FAST_PY) --exact-kt $(A64_KT) --var-dir $(A64_VDIR) --variants "2 19" --tuned "$$ex" \
 		--a64-run "$(A64_RUN)" --golden $(GOLDEN)

@@ -282,6 +282,11 @@ model_init:
         ldr     s0, [x19, #CTX_ROPE_THETA]
         bl      init_rope_freqs
 
+        // fast tunable repack build: interleaved copies of the matmul weights
+        // (a no-op stub in every other build; see matmul.s / q8il.inc)
+        mov     x0, x19
+        bl      q8_prepare_model
+
         mov     x0, #0                          // success
         b       .Lmi_ret
 
