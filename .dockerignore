@@ -3,6 +3,8 @@
 *
 !Makefile
 !aarch64/
+!shared/
+!01-qwen3-inference/
 !server/
 !scripts/export_weights.py
 !docker/export_weights.sh

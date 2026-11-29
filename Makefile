@@ -1006,17 +1006,34 @@ test-server-x86: $(TARGET) $(WORKER_DEP)
 	cd server && ASMLLM_ENGINE=$(abspath $(TARGET)) ASMLLM_MODEL=$(abspath $(WORKER_MODELS))/synth-s1-v2.asmbin \
 		ENGINE_RUN="$(X86_RUN)" $(GO) test -count=1 ./...
 
-# Container images (Dockerfile; linux/arm64). WEIGHTS: directory with the
-# Qwen3-0.6B Hugging Face files or one pre-exported .asmbin. HF_DOWNLOAD=1
-# downloads from huggingface.co instead (then WEIGHTS may be absent).
+# Container images (Dockerfile): linux/amd64 ships the x86 engine, linux/arm64
+# the A64 engine; every build step runs on the build platform (no emulation).
+# WEIGHTS: directory with the Qwen3-0.6B Hugging Face files or one
+# pre-exported .asmbin. HF_DOWNLOAD=1 downloads from huggingface.co instead
+# (then WEIGHTS may be absent).
+#   make image-eval / image-server     one platform, PLATFORM (default: the host's),
+#                                      loaded into the local image store as IMAGE:TAG-eval|-server
+#   make image-eval-multi / image-server-multi IMAGE=registry/name:tag
+#                                      one multi-arch tag (PLATFORMS) pushed with buildx;
+#                                      OCI_OUT=file.tar writes an OCI layout archive instead
+#   make image-test                    worker + server tests inside a PLATFORM build
 IMAGE        ?= asm-llm
 TAG          ?= latest
 WEIGHTS      ?= models/qwen3-0.6b-bf16
 HF_DOWNLOAD  ?= 0
 DOCKER_FLAGS ?=
-IMAGE_ARGS    = --platform linux/arm64 --build-arg A64_EXACT=$(A64_EXACT) --build-arg Q8_VARIANT=$(Q8_VARIANT) \
-                --build-arg HF_DOWNLOAD=$(HF_DOWNLOAD) \
+PLATFORM     ?= linux/$(if $(filter aarch64,$(HOST_ARCH)),arm64,amd64)
+PLATFORMS    ?= linux/amd64,linux/arm64
+OCI_OUT      ?=
+comma        := ,
+IMAGE_BUILD_ARGS = --build-arg FAST_Q8=$(FAST_Q8) --build-arg A64_EXACT=$(A64_EXACT) \
+                --build-arg Q8_VARIANT=$(Q8_VARIANT) --build-arg HF_DOWNLOAD=$(HF_DOWNLOAD) \
                 $(if $(wildcard $(WEIGHTS)),--build-context hf-weights=$(WEIGHTS)) $(DOCKER_FLAGS)
+IMAGE_ARGS    = --platform $(PLATFORM) $(IMAGE_BUILD_ARGS)
+MULTI_ARGS    = --platform $(PLATFORMS) $(IMAGE_BUILD_ARGS) \
+                $(if $(OCI_OUT),--output type=oci$(comma)dest=$(OCI_OUT),--push)
+
+.PHONY: image-eval-multi image-server-multi image-multi-check
 
 image-eval:
 	$(DOCKER) build $(IMAGE_ARGS) --target eval -t $(IMAGE):$(TAG)-eval .
@@ -1024,9 +1041,20 @@ image-eval:
 image-server:
 	$(DOCKER) build $(IMAGE_ARGS) --target server -t $(IMAGE):$(TAG)-server .
 
-# Runs make test-worker-a64 and test-server natively inside a linux/arm64 build.
+image-multi-check:
+	@test -n "$(OCI_OUT)" || case "$(IMAGE)" in */*:*) ;; *) \
+		echo "pushing a multi-arch image needs IMAGE=registry/name:tag (or OCI_OUT=file.tar)"; exit 1;; esac
+
+image-eval-multi: image-multi-check
+	$(DOCKER) buildx build $(MULTI_ARGS) --target eval -t $(IMAGE) .
+
+image-server-multi: image-multi-check
+	$(DOCKER) buildx build $(MULTI_ARGS) --target server -t $(IMAGE) .
+
+# Runs the worker and server tests (make test-worker-x86 test-server-x86 or
+# test-worker-a64 test-server) inside a PLATFORM build, on that platform.
 image-test:
-	$(DOCKER) build --platform linux/arm64 --progress=plain --target test $(DOCKER_FLAGS) .
+	$(DOCKER) build --platform $(PLATFORM) --progress=plain --target test $(DOCKER_FLAGS) .
 
 clean:
 	rm -rf $(BUILD)

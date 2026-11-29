@@ -1,12 +1,15 @@
 # syntax=docker/dockerfile:1
 #
-# AArch64 asm-llm images (linux/arm64 only; the engine is A64 assembly).
-# Commands and options: docker/README.md. Short form:
+# asm-llm images for linux/amd64 (x86-64 engine, AVX2/FMA/F16C) and
+# linux/arm64 (AArch64 engine, dotprod + LSE) from one file. Every build step
+# runs on the build platform (cross binutils, nasm, Go cross-compilation), so
+# neither platform needs emulation to build. Commands and options:
+# docker/README.md. Short form:
 #
-#   docker build --platform linux/arm64 --target eval \
-#       --build-context hf-weights=models/qwen3-0.6b-bf16 -t asm-llm:eval .
-#   docker build --platform linux/arm64 --target server \
+#   docker build --platform linux/amd64 --target server \
 #       --build-context hf-weights=models/qwen3-0.6b-bf16 -t asm-llm:server .
+#   docker buildx build --platform linux/amd64,linux/arm64 --target server \
+#       --build-context hf-weights=models/qwen3-0.6b-bf16 -t REGISTRY/asm-llm:server --push .
 #
 # hf-weights: a directory with the Qwen3-0.6B Hugging Face files (config.json,
 # tokenizer.json, model.safetensors) or with exactly one pre-exported .asmbin.
@@ -18,14 +21,15 @@ ARG DEBIAN_IMAGE=debian:bookworm-slim
 # Replaced by --build-context hf-weights=DIR. Empty by default.
 FROM scratch AS hf-weights
 
-# ---- tools: binutils + make for the engine, python3 + numpy for the export ----
-FROM ${DEBIAN_IMAGE} AS tools
+# ---- tools (build platform): nasm + binutils for both engines, python3 + numpy for the export ----
+FROM --platform=$BUILDPLATFORM ${DEBIAN_IMAGE} AS tools
 RUN apt-get update \
- && apt-get install -y --no-install-recommends binutils make python3 python3-numpy ca-certificates \
+ && apt-get install -y --no-install-recommends make nasm binutils-x86-64-linux-gnu binutils-aarch64-linux-gnu \
+      python3 python3-numpy ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 
-# ---- (a) weights: Hugging Face files -> .asmbin ----
+# ---- (a) weights: Hugging Face files -> .asmbin (the same file for every platform) ----
 FROM tools AS weights
 ARG SCALE_DTYPE=fp16
 ARG HF_DOWNLOAD=0
@@ -38,16 +42,23 @@ RUN SCALE_DTYPE="$SCALE_DTYPE" HF_DOWNLOAD="$HF_DOWNLOAD" HF_REPO="$HF_REPO" HF_
     WEIGHTS_IN=/weights OUT=/out/model.asmbin EXPORT_PY=/src/scripts/export_weights.py \
     sh /src/docker/export_weights.sh
 
-# ---- (b) engine: native A64 build with the top-level Makefile ----
+# ---- (b) engine for TARGETARCH, built with the top-level Makefile ----
 FROM tools AS engine
+ARG TARGETARCH
+ARG FAST_Q8=1
 ARG A64_EXACT=0
 ARG Q8_VARIANT=rt
 COPY Makefile /src/Makefile
+COPY shared/ /src/shared/
+COPY 01-qwen3-inference/ /src/01-qwen3-inference/
 COPY aarch64/ /src/aarch64/
-# On an aarch64 host `make inference` builds the A64 engine to build/asm-llm.
-RUN test "$(uname -m)" = aarch64 \
- && make inference A64_EXACT="$A64_EXACT" Q8_VARIANT="$Q8_VARIANT" \
- && mkdir -p /out && cp build/asm-llm /out/asm-llm
+RUN mkdir -p /out && case "$TARGETARCH" in \
+      amd64) make inference HOST_ARCH=x86_64 LD=x86_64-linux-gnu-ld FAST_Q8="$FAST_Q8" \
+             && cp build/asm-llm /out/asm-llm ;; \
+      arm64) make inference-a64 A64_PREFIX=aarch64-linux-gnu- A64_EXACT="$A64_EXACT" Q8_VARIANT="$Q8_VARIANT" \
+             && cp build/a64/asm-llm /out/asm-llm ;; \
+      *) echo "unsupported TARGETARCH '$TARGETARCH' (amd64 or arm64)" >&2; exit 1 ;; \
+    esac
 
 # ---- (c) front end: static Go binary, cross-compiled on the build platform ----
 FROM --platform=$BUILDPLATFORM golang:${GO_VERSION}-bookworm AS frontend
@@ -58,15 +69,26 @@ WORKDIR /src/server
 COPY server/ /src/server/
 RUN GOOS="$TARGETOS" GOARCH="$TARGETARCH" go build -trimpath -ldflags="-s -w" -o /out/server .
 
-# ---- test: worker and front-end tests natively on linux/arm64 (make image-test) ----
+# ---- test: worker and front-end tests on the target platform (make image-test) ----
 FROM golang:${GO_VERSION}-bookworm AS gotoolchain
-FROM tools AS test
+FROM ${DEBIAN_IMAGE} AS test
+ARG TARGETARCH
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends binutils make nasm python3 python3-numpy ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
 COPY --from=gotoolchain /usr/local/go /usr/local/go
 ENV PATH=/usr/local/go/bin:$PATH GOTOOLCHAIN=local CGO_ENABLED=0
 COPY Makefile /src/Makefile
+COPY shared/ /src/shared/
+COPY 01-qwen3-inference/ /src/01-qwen3-inference/
 COPY aarch64/ /src/aarch64/
 COPY server/ /src/server/
-RUN make inference-a64 test-worker-a64 test-server
+RUN case "$TARGETARCH" in \
+      amd64) make inference test-worker-x86 test-server-x86 ;; \
+      arm64) make inference-a64 test-worker-a64 test-server ;; \
+      *) echo "unsupported TARGETARCH '$TARGETARCH'" >&2; exit 1 ;; \
+    esac
 
 # ---- (d) eval: engine + model; REPL by default, `-p "question"` answers once ----
 FROM scratch AS eval
