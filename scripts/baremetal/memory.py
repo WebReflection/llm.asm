@@ -30,8 +30,14 @@ else:
 if len(sys.argv) > 2 and os.path.exists(sys.argv[2]) and os.path.getsize(sys.argv[2]):
     j = json.load(open(sys.argv[2]))
     m = j["memory_bytes"]
-    print("bare metal: payload %d MiB + %d MiB in use besides it (engine %d MiB, page tables %d MiB); %d MiB free; threads %d"
-          % (m["payload"] // MIB, m["in_use_besides_payload"] // MIB, m["engine"] // MIB,
-             m["page_tables"] // MIB, m["free"] // MIB, j["threads"]))
+    loaded = m.get("loaded", 0)         # the engine's load step (absent in older images)
+    print("bare metal: %d MiB in all: payload %d MiB + loaded %d MiB + %d MiB besides them "
+          "(engine %d MiB, page tables %d MiB); %d MiB free; threads %d"
+          % ((m["payload"] + loaded + m["in_use_besides_payload"]) // MIB, m["payload"] // MIB, loaded // MIB,
+             m["in_use_besides_payload"] // MIB, m["engine"] // MIB, m["page_tables"] // MIB, m["free"] // MIB,
+             j["threads"]))
+    if "model_read_ms" in j:
+        print("            model file %d MiB, read in %d ms inside the firmware, load step %d ms"
+              % (j["model_file_bytes"] // MIB, j["model_read_ms"], j["model_load_ms"]))
 else:
     print("bare metal: no /v1/internal/boot snapshot (run 7-coldstart.sh on the same type)")

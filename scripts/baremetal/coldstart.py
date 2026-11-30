@@ -197,7 +197,10 @@ def row(args, kind, i, t_run, t_health, t_chat, usage, fig):
             "prompt_tokens": usage["prompt_tokens"], "completion_tokens": usage["completion_tokens"],
             "image_model_loaded_ms": b.get("model_loaded", ""), "image_listening_ms": b.get("listening", ""),
             "image_first_done_ms": b.get("first_done", ""),
-            "image_in_use_besides_payload": fig.get("memory_bytes", {}).get("in_use_besides_payload", "")}
+            "image_in_use_besides_payload": fig.get("memory_bytes", {}).get("in_use_besides_payload", ""),
+            "image_payload": fig.get("memory_bytes", {}).get("payload", ""),
+            "image_loaded": fig.get("memory_bytes", {}).get("loaded", ""),
+            "image_model_read_ms": fig.get("model_read_ms", ""), "image_model_load_ms": fig.get("model_load_ms", "")}
 
 
 def run_instance(args):
@@ -362,7 +365,8 @@ def cmd_bench(args, w):
 FIELDS = ["label", "type", "kind", "run", "to_running_s", "to_healthz_s", "to_first_completion_s",
           "healthz_after_running_s", "prompt_tokens", "completion_tokens", "tokens_per_s_end_to_end", "threads",
           "image_model_loaded_ms", "image_listening_ms", "image_first_done_ms", "image_in_use_besides_payload",
-          "stop_s", "stop_kind", "power_source", "event", "console_power_lines", "down_after_s", "result"]
+          "stop_s", "stop_kind", "power_source", "event", "console_power_lines", "down_after_s", "result",
+          "image_payload", "image_loaded", "image_model_read_ms", "image_model_load_ms"]
 
 
 def main():
