@@ -1,16 +1,25 @@
 #!/bin/sh
-# 1-prebuilt.sh DISK.img -- a disk image built elsewhere (make
-# baremetal-image-a64, docs/BAREMETAL.md) becomes the run's image: packed as
-# Compute Engine imports one (pack.py), uploaded, and made an arm64 UEFI
-# image with the gVNIC feature. No helper instance. Needs python3.
-#   TOKEN=...          the token= of the image's LLM.CFG, for 5-http-test.sh
-#   EXPECTED=file      what the Linux binary prints for PROMPT / MAX_TOKENS
-#                      with the same model; without it 5-http-test.sh only
-#                      asks for an answer (the echo engine has no model)
+# 1-prebuilt.sh [DISK.img] -- the run's image without a helper instance: a
+# disk image is packed as Compute Engine imports one (pack.py), uploaded,
+# and made an arm64 UEFI image with the gVNIC feature. Needs python3.
+#
+# Without an argument the disk image is built from the checked-out tree:
+#   ENGINE=echo ./1-prebuilt.sh                    no model: platform and network only
+#   MODEL=/path/x.asmbin ./1-prebuilt.sh           the inference engine with that model
+# BUILD=make uses the local toolchain (docs/BAREMETAL.md, "Build and boot under
+# QEMU"), BUILD=docker a linux/arm64 container with that toolchain; the default
+# is docker on macOS and make elsewhere. With a model, the Linux binary's
+# answer to PROMPT / MAX_TOKENS is recorded as out/expected.txt for
+# 5-http-test.sh (in the container it runs natively on an Arm host).
+#   GVNIC=dqo-rda      gvnic= in the image's LLM.CFG (a queue format)
+#
+# With an argument that image is used as it is:
+#   TOKEN=...          the token= of its LLM.CFG, for 5-http-test.sh
+#   EXPECTED=file      the Linux binary's answer; without it 5-http-test.sh
+#                      only asks for an answer
 #   MODEL_NAME=id      the model id /v1/models should report (not checked if empty)
 . "$(dirname "$0")/config.sh"
-IMG=${1:?usage: 1-prebuilt.sh DISK.img}
-[ -f "$IMG" ] || { echo "no such image: $IMG" >&2; exit 1; }
+IMG=${1:-}
 if [ -n "$(get image)" ]; then
 	echo "run $RUN already has an image: ./6-cleanup.sh --keep-bucket, then this script, for a new one" >&2; exit 1
 fi
@@ -21,14 +30,61 @@ if [ -z "$RUN" ]; then
 	NAME="llm-asm-bm-$RUN"
 	LABELS="rig=llm-asm-baremetal,run=$RUN"
 fi
-put token "${TOKEN:-}"
-put model-name "${MODEL_NAME:-}"
 rm -f "$OUT/expected.txt"
-if [ -n "${EXPECTED:-}" ]; then cp "$EXPECTED" "$OUT/expected.txt"; fi
+
+if [ -n "$IMG" ]; then
+	[ -f "$IMG" ] || { echo "no such image: $IMG" >&2; exit 1; }
+	put token "${TOKEN:-}"
+	put model-name "${MODEL_NAME:-}"
+	if [ -n "${EXPECTED:-}" ]; then cp "$EXPECTED" "$OUT/expected.txt"; fi
+else
+	TOKEN=$(LC_ALL=C tr -dc 'a-z0-9' < /dev/urandom | head -c 24)
+	put token "$TOKEN"
+	if [ "$ENGINE" = echo ]; then
+		put model-name "${MODEL_NAME:-echo}"
+		TAGDIR="echo"
+	else
+		[ -f "$MODEL" ] || { echo "MODEL=file.asmbin is needed (or ENGINE=echo)" >&2; exit 1; }
+		put model-name "${MODEL_NAME:-qwen3-0.6b}"
+		TAGDIR=asmllm-fast
+	fi
+	# LLM.CFG of the image: server mode, every bring-up step on the console
+	{
+		echo "mode=server"
+		echo "model=MODEL.BIN"
+		echo "port=$HTTP_PORT"
+		echo "token=$TOKEN"
+		echo "name=$(get model-name)"
+		echo "trace=1"
+		[ -n "$GVNIC" ] && echo "gvnic=$GVNIC"
+		true
+	} > "$OUT/llm.cfg"
+	printf '%s' "$PROMPT" > "$OUT/prompt.txt"
+	CFG_REL=${OUT#"$REPO"/}/llm.cfg
+	OUT_REL=${OUT#"$REPO"/}
+	PKGS="make binutils mtools dosfstools gdisk"
+	: "${BUILD:=$([ "$(uname -s)" = Darwin ] && echo docker || echo make)}"
+	if [ "$ENGINE" = echo ]; then
+		STEPS="make baremetal-image-a64 BM_ENGINE=echo BM_CFG=$CFG_REL"
+		MDIR=$OUT
+	else
+		MDIR=$(cd "$(dirname "$MODEL")" && pwd)
+		M=@MODEL@/$(basename "$MODEL")
+		STEPS="make baremetal-image-a64 BM_CFG=$CFG_REL MODEL=$M && make inference-a64-fast &&
+		       build/a64/fast/asm-llm -m $M -p \"\$(cat $OUT_REL/prompt.txt)\" -n $MAX_TOKENS > $OUT_REL/expected.txt"
+	fi
+	if [ "$BUILD" = docker ]; then
+		docker run --rm --platform linux/arm64 -v "$REPO:/src" -v "$MDIR:/model:ro" -w /src "$DOCKER_IMAGE" sh -c \
+		  "apt-get -qq update && apt-get -qq install -y $PKGS >/dev/null && $(printf '%s' "$STEPS" | sed 's|@MODEL@|/model|g')"
+	else
+		( cd "$REPO" && sh -c "$(printf '%s' "$STEPS" | sed "s|@MODEL@|$MDIR|g")" )
+	fi
+	IMG="$REPO/build/a64/bm/$TAGDIR/disk.img"
+fi
 
 python3 "$HERE/pack.py" "$IMG" "$OUT/image.tar.gz"
 ensure_bucket
 gcloud storage cp "$OUT/image.tar.gz" "$GS/image.tar.gz"
 rm -f "$OUT/image.tar.gz"
 make_image "$GS/image.tar.gz"
-echo "image $NAME from $IMG (run $RUN)"
+echo "image $NAME from $IMG (run $RUN, commit $(git -C "$REPO" rev-parse --short HEAD))"

@@ -16,9 +16,11 @@ set -eu
 : "${CLOUDSDK_CONFIG:=$HOME/.config/gcloud}"    # gcloud's own default
 : "${PROJECT:?set PROJECT: the Google Cloud project id (environment or config.local.sh)}"
 : "${ZONE:=us-central1-a}"
-: "${BUCKET:=llm-asm-bm-$PROJECT}"            # created by 1-upload-source.sh if it does not exist
+: "${BUCKET:=llm-asm-bm-$PROJECT}"            # created by the rig if it does not exist
 : "${PREFIX:=baremetal}"                        # what a run writes goes under gs://$BUCKET/$PREFIX/<run>/
-: "${MODEL:=}"                                  # the .asmbin on this machine; kept in the bucket as in/<file name>
+: "${ENGINE:=asmllm}"                           # 1-prebuilt.sh building itself: asmllm (needs MODEL=file.asmbin) or echo
+: "${MODEL:=}"                                  # the .asmbin on this machine
+: "${DOCKER_IMAGE:=debian:bookworm-slim}"       # for BUILD=docker in 1-prebuilt.sh
 : "${NETWORK:=default}"
 : "${HELPER_TYPE:=c4a-standard-2}"
 : "${HELPER_IMAGE_FAMILY:=debian-12-arm64}"
