@@ -50,7 +50,8 @@ The disk image is GPT with one FAT32 EFI system partition:
 
 Models: any file the ARM64 engine reads: `.asmbin`, or a Qwen3 GGUF file with
 Q8_0 or Q4_K_M weights ([MODELS.md](MODELS.md#gguf); on the image under QEMU
-with generated files only). Qwen3 with Q8_0, Q4_0 and Q4_K
+with generated files, on EC2 with the stock Qwen3-0.6B Q8_0 and a Qwen3-1.7B
+Q4_K_M file, [Load step](#load-step)). Qwen3 with Q8_0, Q4_0 and Q4_K
 weights and Qwen3.5 (`.asmbin` v3) run in the same image; the chat template
 ids of a v3 model come from the engine.
 
@@ -1118,6 +1119,41 @@ The commands, for another round:
 
 `python3 memory.py - out/boot-c7g.xlarge.json` prints the memory line.
 
+A second round, 2026-11-30, commit ae525e5 (GGUF loader, Q4_K_M files,
+pre-tokenizer on, format version 4), c7g.xlarge, 3 engine threads, medians
+of 3, three models, each as the image's only model file:
+
+| | Qwen3-0.6B Q8_0 `.asmbin` | stock `Qwen3-0.6B-Q8_0.gguf` | stock `Qwen3-1.7B-Q4_K_M.gguf` |
+|---|---|---|---|
+| `5-http-test.sh`: completion equal to the Linux binary's answer on the same file | pass | pass | pass |
+| model file | 613 MiB | 609 MiB | 1056 MiB |
+| loaded | 613 MiB (643538944 bytes) | 614 MiB (643870720) | 1197 MiB (1255772160) |
+| memory in use | 1075 MiB (engine 450 MiB) | 1076 MiB | 1659 MiB |
+| file read / whole load step, the boot of `4-console.sh` or `memory.py` | 4876 / 4977 ms | 28763 / 28930 ms | 13594 / 15918 ms |
+| image listening after its entry, that boot of `4-console.sh` | 6511 ms | 7459 ms | 51759 ms |
+| launch to the first completion (listening) | 22.50 s (17164 ms) | 26.95 s (20979 ms) | 34.17 s (27665 ms) |
+| stop, start to the first completion (listening) | 9.91 s (4081 ms) | 10.07 s (4507 ms) | 16.81 s (10294 ms) |
+| reboot to `/healthz` | 8.84 s | 9.47 s | 15.17 s |
+| 25 prompt + 63 completion tokens, end to end | 0.87 s (100.8 tokens/s) | 0.90 s (103.8 tokens/s) | 2.12 s (40.6 tokens/s) |
+| plain stops / reboots | 3 of 3 / 3 of 3 | 3 of 3 / 3 of 3 | 3 of 3 / 3 of 3 |
+
+- The read time of a freshly launched instance varied widely in this round:
+  4.9 to 28.8 s for the 0.6B files, 13.6 to 51.6 s for the 1.7B file. After
+  a stop and start it was steady (listening after 4.1 to 4.5 s, and 10.3 s
+  for the 1.7B file). A fresh launch reads a volume just made from a
+  snapshot. Whether the loader's many positioned reads make a first read
+  slower than one read of the whole file is not known: the first round gave
+  6.7 s to listening on a fresh launch, this round 17 to 21 s for the same
+  size, with no comparison of the two ways of reading on the same day.
+  Reading in fewer, larger sequential pieces without keeping the file is
+  possible in the loader and was not tried.
+- The Q4_K_M file takes 141 MiB more in memory than on disk (1197 against
+  1056 MiB): its Q6_K tensors become 8-bit at load
+  ([MODELS.md](MODELS.md#q4_k_m-files)). The conversion took about 2.3 s of
+  the load step, on one core.
+- The API reported the GGUF models under the file name with `.gguf`; the
+  rig now strips that suffix as it strips `.asmbin`.
+
 ## Verified under QEMU
 
 `qemu-system-aarch64` 8.2 (TCG) with AAVMF 2024.02, synthetic models
@@ -1181,10 +1217,11 @@ below; the rows above were run again with it):
   met. DHCP renewal has not been observed (it comes at half the lease).
 - A model file must be under 4 GiB (FAT32): Qwen3-4B Q8_0 does not fit as
   one file.
-- The load step on hardware: one round on c7g.xlarge with Qwen3-0.6B Q8_0
-  (commit a6fd4fb). Not run there: any later commit (the loader has changed
-  since: small tensors are read one by one, GGUF files), other instance
-  types, Q4 and Qwen3.5 files, a GGUF file.
+- The load step on hardware: two rounds on c7g.xlarge (commits a6fd4fb and
+  ae525e5; an `.asmbin`, a Q8_0 GGUF and a Q4_K_M GGUF). Not run there:
+  other instance types, `.asmbin` files with Q4 tensors or Qwen3.5 since
+  the loader, later commits. First-read time on a fresh launch is not
+  understood (above).
 - The weights are one allocation, so a model needs that much contiguous
   free memory in the firmware's map (the whole-file read needed the same).
 - Real weights on the image: Qwen3-0.6B, Q8_0 and Q4_K. Q4_0 and Qwen3.5

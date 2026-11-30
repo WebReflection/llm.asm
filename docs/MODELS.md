@@ -147,7 +147,9 @@ Checked with that file under emulation (2026-11-30, fast build, `r2pf512` and `q
 - `scripts/gguf_ref.py`, 12 token positions: the engine's logits differ from the numpy reference on the loader's weights by at most 1.3% of the spread of a position's logits, the most likely token is the same at all 12, KL 0.0009.
 - The same reference on the file's own Q6_K values against the requantized ones: at most 1.9% of the spread, same most likely token at all 12, KL 0.0004. That is what the Q6_K to Q8_0 step costs on this sample; no perplexity was measured, and no comparison with llama.cpp on the same file was made.
 
-Not done: F16 and F32 matrices and the other K formats (Q3_K, Q5_K, Q2_K), a 6-bit kernel, perplexity of a Q4_K_M file, Qwen3.5, a Q4_K_M file on hardware or on the bare-metal image with a real file, GGUF versions 1 and 2, big-endian files. `tokenizer.ggml.pre` is not read: the pre-tokenizer is the build's default or `--pretok` / `--no-pretok`, for any model file.
+On hardware (2026-11-30, c7g.xlarge, bare-metal image at commit ae525e5, [BAREMETAL.md](BAREMETAL.md#load-step)): the stock `Qwen3-0.6B-Q8_0.gguf` and `Qwen3-1.7B-Q4_K_M.gguf` each boot as the image's model file, and the served completion equals the Linux binary's answer on the same file; 103.8 and 40.6 tokens/s; the Q4_K_M file is 1197 MiB in memory against 1056 MiB on disk, because its Q6_K tensors become 8-bit.
+
+Not done: F16 and F32 matrices and the other K formats (Q3_K, Q5_K, Q2_K), a 6-bit kernel, perplexity of a Q4_K_M file, a comparison with llama.cpp on the same file, Qwen3.5, GGUF on other instance types or under the Linux binary's native suites, GGUF versions 1 and 2, big-endian files. `tokenizer.ggml.pre` is not read: the pre-tokenizer is the build's default or `--pretok` / `--no-pretok`, for any model file.
 
 ## Format versions
 
