@@ -42,6 +42,7 @@ Needs `qemu-system-aarch64`, AArch64 UEFI firmware (`qemu-efi-aarch64`), `mtools
 | `test-power-scan-a64` | the scan of the ACPI tables for the stop signal source, as a Linux program, on tables built by the test (QEMU's layouts, an AWS Graviton's two-button layout and variations); `power_test.py --table FILE` scans a real DSDT |
 | `test-baremetal-big-q4k-a64` | the Qwen3-0.6B shape with Q4_K projections (424 MB) on the image |
 | `test-baremetal-big-a64` | a synthetic model of Qwen3-0.6B's shape and size (644 MB) on the image |
+| `test-hyperv-a64` | the Hyper-V code (VMBus, netvsc, shutdown channel, the Hyper-V source of `power.s`) linked against a hypercall entry that forwards to a model of the host (`aarch64/baremetal/tests/hv_mock.s`, `hv_test.py`): synthetic registers, channel messages, GPADLs, both ring buffers over several wraps, NVSP and RNDIS, back pressure, malformed input, stop and restart requests, in 6 host variants; runs under `qemu-aarch64` or natively, needs no Hyper-V |
 | `test-ena-a64` | the ENA driver linked against a device model (`aarch64/baremetal/tests/ena_mock.s`): admin commands, descriptors and rings checked against the reference layouts; runs under `qemu-aarch64` or natively |
 | `test-baremetal-a64` | all of the above except the two models of Qwen3-0.6B's size |
 

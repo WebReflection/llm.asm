@@ -6,15 +6,17 @@ is no operating system under it: no Linux, no libc, A64 assembly only (GNU as
 or clang). It serves the same chat-completions API as `server/`, with the
 same engine objects as the Linux binary and the same output.
 
-It runs on AWS Graviton (c7g: 4 and 64 vCPU) and under QEMU. What was checked
-where: [Verified on hardware](#verified-on-hardware),
+It runs on AWS Graviton (c7g: 4 and 64 vCPU), on an Azure ARM64 VM (Hyper-V;
+Standard_D2pls_v5, model-free engine so far: [Azure](#azure)) and under
+QEMU. What was checked where: [Verified on hardware](#verified-on-hardware),
 [Verified under QEMU](#verified-under-qemu),
 [Not tested and limits](#not-tested-and-limits).
 
     platform/   model-agnostic: UEFI entry and file loading, page tables,
                 memory, serial console, ACPI, cores (PSCI) and a parallel-for
                 pool, clock, network card interface and drivers (ENA,
-                virtio-net), ARP/IPv4/ICMP/DHCP, TCP, HTTP server,
+                virtio-net, Hyper-V netvsc on VMBus), ARP/IPv4/ICMP/DHCP,
+                TCP, HTTP server,
                 chat-completions API, console prompt loop
     engine/     what answers a request; one engine is linked in
                   asmllm.s + linux_abi.s   the engine of aarch64/*.s, unchanged
@@ -79,7 +81,7 @@ exists even if the platform's own console does not come up.
 | `power` | from the ACPI tables | stop signal source: `off`, `ged:ADDR` or `pl061:ADDR,PIN[,SLEEPPIN]` (see [Stop and reboot requests](#stop-and-reboot-requests)) |
 | `sleep_button` | `off` | what the sleep button does: `off` (power off), `reboot` or `ignore` |
 | `stop_ms` | 2000 | how long a request in flight may keep running after a stop request |
-| `trace` | 0 | 1: list the PCI devices and print every step of network bring-up (registers, admin commands in full, DHCP messages) |
+| `trace` | 0 | 1: list the PCI devices and print every step of network bring-up (registers, admin commands in full, DHCP messages; on Hyper-V every VMBus message and offered channel) |
 | `uart` | from the SPCR | console override: `pl011:ADDR`, `8250:ADDR` (byte registers), `8250w:ADDR` (32-bit registers), `pciserial:IOBASE` (16550 PCI card; QEMU test) |
 
 HTTP routes: `GET /healthz`, `GET /readyz`, `GET /v1/models`,
@@ -122,6 +124,7 @@ what it found:
 |---|---|---|
 | Generic Event Device (`ACPI0013`) as QEMU `virt` builds it | the first SystemMemory OperationRegion after the `_HID` | 32-bit event register; a read returns and clears the pending events, bit 1 is power-down |
 | PL061 GPIO block (`ARMH0061`) with `_AEI` event pins (AWS Graviton; QEMU `virt-4.1` and older) | `Memory32Fixed` base and `GpioInt` pins after the `_HID` | each pin latches either edge in the raw interrupt status; the interrupts stay masked |
+| Hyper-V shutdown channel (Azure) | not in the ACPI tables: the FADT names the hypervisor `MsHyperV` and the VMBus offers a channel of the shutdown type | the channel's ring is read and the request answered; a shutdown request asks for a power-off, a restart request for a reset ([Azure](#azure)) |
 
 What a PL061 pin is follows from its `_Exx` / `_Lxx` method: the device it
 notifies with 0x80 is the power button if its `_HID` is `PNP0C0C` and the
@@ -131,7 +134,8 @@ both: pin 3 the power button, pin 4 the sleep button, and a Generic Event
 Device without an event register, which the scan passes over.
 
 `power=ged:ADDR` or `power=pl061:ADDR,PIN[,SLEEPPIN]` names the source
-instead of the scan; `power=off` ignores the signal. The address is probed
+instead of the scan (and instead of the shutdown channel on Hyper-V);
+`power=off` ignores the signal. The address is probed
 first: where nothing answers, or something that is not a PL061, the image
 says so and runs on without a stop signal.
 
@@ -163,7 +167,7 @@ Routes (all need the bearer token):
 | | |
 |---|---|
 | `GET /v1/internal/power` | the source and what has been requested: `{"source":"pl061","address":151191552,"power_button_pin":3,"sleep_button_pin":4,"stop_ms":2000,"request":"none","action":"none"}`; also the `power` member of `/v1/internal/boot` |
-| `GET /v1/internal/power/event` | held open (2 connections at most) and answered with the same object when a request arrives: `request` is `power button`, `sleep button` or `HTTP`, `action` is `poweroff` or `reset` |
+| `GET /v1/internal/power/event` | held open (2 connections at most) and answered with the same object when a request arrives: `request` is `power button`, `sleep button`, `HTTP`, `Hyper-V shutdown` or `Hyper-V restart`, `action` is `poweroff` or `reset` |
 | `POST /v1/internal/poweroff`, `POST /v1/internal/reboot` | the same as a button from the network; 403 unless `token=` is configured |
 
 The console shows `power: ...` (the source and pins) at boot, then
@@ -273,7 +277,13 @@ DHCP, TCP and HTTP are unchanged.
 | AWS | ENA | `platform/ena.s`; runs on c7g |
 | QEMU, KVM hosts | virtio-net (modern PCI) | `platform/virtio_net.s` |
 | Google Cloud (Arm machine types take gVNIC; virtio-net is not offered there) | gVNIC | not written |
-| Azure | netvsc on VMBus (MANA is the accelerated path beside it) | not written; also needs VMBus device discovery |
+| Azure | netvsc on VMBus (the SR-IOV function beside it, Mellanox or MANA, is not used) | `platform/vmbus.s`, `netvsc.s`; runs on Standard_D2pls_v5 |
+
+A VMBus device is not on a PCI bus: `vmbus.s` connects to the host, lists
+the offered channels and opens one (two ring buffers in guest memory);
+`netvsc.s` is the driver on top. Another VMBus device needs only the channel
+functions (`vmbus_find`, `vmbus_open`, `vmbus_write`, `vmbus_peek`,
+`vmbus_next`), as `hv_ic.s` shows in 200 lines.
 
 ## AWS
 
@@ -403,6 +413,245 @@ What the console shows, in order, and what a stop at each point means:
 | `ena: up ...`, `dhcp: ...`, `net: address ...` | the card sends and receives |
 | `http: listening on A.B.C.D:8080`, `boot ms since entry: ...` | ready |
 
+## Azure
+
+Azure's ARM64 VMs (Cobalt 100: Dpsv6, Dplsv6, Epsv6; Ampere: Dpsv5, Dplsv5)
+are generation 2 Hyper-V guests. The code was written from the sources named
+below and against a model of the host written from the same sources
+(`make test-hyperv-a64`). It has since booted and served HTTP on one Azure
+size, Standard_D2pls_v5 (Ampere, SCSI disk), with the model-free engine:
+[Verified on hardware](#azure-standard_d2pls_v5). What that run did not
+cover is listed at the end of this section.
+
+What differs from AWS, and what the image does about it:
+
+| | EC2 c7g | Azure ARM64 (from the sources; *seen*: observed on Standard_D2pls_v5) |
+|---|---|---|
+| hypervisor interface | none needed | Hyper-V: found by the FADT's hypervisor vendor identity `MsHyperV`; hypercalls are SMCCC calls through HVC (function id 0x46000001, control word in x1) [1]; *seen* |
+| devices | PCI (ECAM from the MCFG) | VMBus channels (*seen*: 12 offered); no PCI bus unless a virtual function is attached (*seen*: no MCFG table) |
+| network | ENA | netvsc: NVSP + RNDIS on a VMBus channel [4]; `platform/netvsc.s`; *seen* |
+| interrupts | none taken | none taken: VMBus messages are read from the SynIC message page with SINT2 in polling mode, ring buffers are read directly (below); *seen*: the polling bit was accepted and messages arrived |
+| console | 16550 at the SPCR's address | PL011 at 0xEFFEC000, named by the SPCR (a Linux boot log of an Azure ARM64 VM shows `ACPI: SPCR: console: pl011,mmio32,0xeffec000,115200` [6]); without an SPCR the image takes that address on Hyper-V. *Seen*: SPCR interface type 3 at 0xeffec000 |
+| cores | PSCI, HVC, MADT | the same; *seen*: 2 of 2 cores started |
+| clock | generic timer | generic timer; Hyper-V virtualizes it (Linux uses it there since 5.15 [7]); *seen* |
+| RAM | from the UEFI memory map | from the UEFI memory map; RAM starts at address 0 there [6] (the allocator never hands out address 0) |
+| disk | NVMe, read through the firmware | SCSI or NVMe (v6 sizes are NVMe-only [8]), read through the firmware: the firmware that loaded `BOOTAA64.EFI` from the volume has the file protocol on it. *Seen* with SCSI; NVMe not tried |
+| stop request | ACPI power button (PL061 pin) | no ACPI button: a message on the VMBus shutdown channel [5]; `platform/hv_ic.s`, polled like the other sources. *Seen*: the channel opens; a request arriving on it has not been confirmed |
+| restart request | the power button, as for a stop | the same channel with other flags: the image resets (PSCI `SYSTEM_RESET`) |
+| Secure Boot | off | must be off (security type Standard): the image is not signed |
+
+### How it works without interrupts
+
+- **Hypercalls** (`hv_call.s`, `vmbus.s`). The guest OS id register is
+  written first; synthetic registers are read and written with the fast
+  forms of `HvGetVpRegisters` / `HvSetVpRegisters` [1].
+- **Messages.** The image gives the hypervisor a message page (SIMP), enables
+  the SynIC, and sets SINT2, the source VMBus uses, to *polling*: the TLFS
+  describes that bit as unmasking the source without generating an interrupt
+  [2]. A VMBus control message then appears in slot 2 of the page; the image
+  copies it, clears the slot's type and writes the EOM register, which lets
+  the next message in. If the hypervisor refuses the polling bit, or no
+  answer arrives in polling mode, SINT2 is unmasked the ordinary way: the
+  hypervisor then raises an interrupt nobody takes (the CPU's interrupts stay
+  masked and the GIC is not programmed), and the message is in the page all
+  the same. So no interrupt handler exists in either case. The vector field
+  of SINT2 is the interrupt number of the `VMBUS` device in the DSDT, or 18.
+- **VMBus** [3]. `INITIATE_CONTACT` with protocol 5.3, 5.2, 5.1, 5.0, 4.0,
+  3.0 in turn; `REQUESTOFFERS`; one `OFFERCHANNEL` per device. A channel's
+  two ring buffers are described to the host by a GPADL (page frame numbers
+  in a `GPADL_HEADER` and `GPADL_BODY` messages) and opened with
+  `OPENCHANNEL`. The host is told about new data with `HvSignalEvent` when
+  the ring was empty, and when it waits for room (`pending_send_sz`). In the
+  other direction nothing is needed: the host's write index is read.
+- **netvsc** [4]. NVSP version 6.1 down to 1; a 2 MiB receive buffer and a
+  512 KiB send buffer, each named by a GPADL; RNDIS `INITIALIZE`, the MAC
+  address by `QUERY`, the packet filter by `SET`. A frame is copied into a
+  section of the send buffer; received frames are copied out of the receive
+  buffer and each transfer is acknowledged.
+- **Stop.** `power.s` opens the shutdown channel at boot when it finds
+  Hyper-V and reads it every 5 ms. The request is answered (the host waits
+  for the answer), then the image stops as on the other platforms:
+  `/v1/internal/power` reports the source as `hyperv`, the event route
+  answers with request `Hyper-V shutdown` (action `poweroff`) or
+  `Hyper-V restart` (action `reset`).
+- **DHCP.** On the Azure run the address arrived 6 s after the card was up:
+  the server answered the fourth DISCOVER, and the image then repeated an
+  unanswered DISCOVER only every 2 s. Nothing in the image explains the
+  first three: the packet filter is set before the first DISCOVER, the
+  receive ring is read continuously while waiting, and against the host
+  model frames pass in both directions right after the probe. Whether the
+  three frames were dropped on the way out or the virtual network was not
+  ready for a VM that asks 0.1 s after its entry point is not known. The
+  image now repeats after 0.25, 0.5 and 1 s, then every 2 s, prints which
+  DISCOVER was answered, and `netvsc.s` prints the media state RNDIS reports
+  at the probe and every status indication (media connect / disconnect), so
+  the next run shows which it is. Not run on Azure since.
+
+### The accelerated path is not used
+
+With accelerated networking a second device appears beside the synthetic
+one: an SR-IOV virtual function (Mellanox, or MANA on newer hosts). The image
+has no driver for either and does not need one:
+
+- Microsoft's description of accelerated networking [9]: the synthetic
+  interface always exists; a VM whose image lacks the driver for the virtual
+  function keeps working through the synthetic interface (at its lower
+  speed on Mellanox hosts); and while the function is absent traffic flows
+  through the synthetic interface without disruption.
+- In the protocol the guest moves the data path: Linux sends NVSP
+  `SWITCH_DATA_PATH` only once its VF driver is up (`netvsc_vf_changed` ->
+  `netvsc_switch_datapath` [4]). The image never sends it, leaves the SR-IOV
+  capability bit of `SEND_NDIS_CONFIG` clear, and only reports a VF
+  association the host announces.
+- `3-launch.sh` creates the network interface with accelerated networking
+  off, so no function is attached at all. What the host does with
+  accelerated networking on and this image is not known.
+
+### Azure scripts (`scripts/baremetal/azure/`)
+
+Run from a workstation with the Azure CLI signed in (`AZURE_CONFIG_DIR`,
+`SUBSCRIPTION`, `LOCATION`, `RG`, `VM_SIZE` in `config.sh`). Every `az` call
+names the subscription; the profile's default is not changed. Everything is
+created in one resource group, tagged as this rig's, and `6-cleanup.sh`
+deletes that group. Names of what exists are kept in `.state/`, results in
+`out/`.
+
+    cd scripts/baremetal/azure
+    ./0-check.sh                               # read-only: account, resource providers, sizes offered in the region, vCPU quota
+    ENGINE=echo ./1-make-vhd.sh                # build the image (no model), LLM.CFG with trace=1 and a random token, fixed VHD
+    ./2-upload.sh                              # resource group, storage account, VHD as a page blob
+    ./3-launch.sh                              # ARM64 generation 2 disk from the VHD; VM of the first offered size; port 8080 open to this address only
+    ./4-console.sh                             # serial log into out/console-<vm>.txt, screenshot into out/screen-<vm>.bmp
+    ENGINE=echo ./5-http-test.sh               # /healthz, /v1/models, chat (plain and streamed)
+    ./7-stop-test.sh                           # az vm stop / start / restart, with a waiter on the image's power event route
+    ./6-cleanup.sh                             # delete the resource group; waits until it is gone
+
+- `1-make-vhd.sh` builds with the local toolchain (`BUILD=make`) or in a
+  linux/arm64 container (`BUILD=docker`, the default on macOS), or takes a
+  ready `disk.img` as its argument. With the inference engine:
+  `MODEL=/path/x.asmbin ./1-make-vhd.sh`, and `5-http-test.sh` without
+  `ENGINE=echo`; `EXPECTED=file` makes it compare the answer with the Linux
+  binary's (`../out/expected.txt` of the EC2 rig is that file for the same
+  model, prompt and length). `vhd.py` writes the fixed-size VHD: the image
+  padded to whole MiB and the 512-byte footer, as
+  `qemu-img convert -O vpc -o subformat=fixed,force_size` does.
+- `3-launch.sh [SIZE]` does not make an image resource: it makes a managed
+  disk from the VHD (`--hyper-v-generation V2 --architecture Arm64`) and
+  attaches it as the OS disk. A disk attached that way is "specialized":
+  Azure does not wait for a guest agent, which the image does not have. For
+  a v6 size the disk is marked as supporting NVMe and the VM gets the NVMe
+  controller [8]. Accelerated networking is off, the security type is
+  Standard, boot diagnostics go to the rig's storage account. Another
+  launch: `6-cleanup.sh --keep-image`, then `3-launch.sh` again.
+- `0-check.sh` shows whether the resource providers `Microsoft.Compute`,
+  `Microsoft.Storage` and `Microsoft.Network` are registered (on a new
+  subscription they were not, and creating the storage account failed with
+  `SubscriptionNotFound`; the script prints the command that registers one)
+  and which sizes the region offers to the subscription. A trial
+  subscription was refused every v6 (Cobalt) size in westus2 and offered v5
+  and v7. `3-launch.sh` without an argument takes the first offered size of
+  `VM_SIZES` (Standard_D2pls_v6, then Standard_D2pls_v5: 2 vCPU and 4 GiB
+  each); the v7 sizes have not been tried.
+- `7-stop-test.sh` (`stoptest.py`) decides whether Azure's stop and restart
+  reach the image, without the serial log: around `az vm stop` and
+  `az vm restart` a connection waits on `GET /v1/internal/power/event`. An
+  answer is the image saying what it was asked and what it will do; no
+  answer before the VM is gone means the VM was stopped without the image
+  being told. It also records when `/healthz` stops answering, when `az`
+  returns, when `/healthz` is back, and the serial log before, during
+  (polled: Azure starts the log again at each boot) and after, in
+  `out/stop-test-<vm>.json` and `out/stop-console-<vm>-*.txt`.
+- `6-cleanup.sh` also deletes the resource group `NetworkWatcherRG`, which
+  Azure creates by itself with the first virtual network of a region, if
+  `2-upload.sh` found it absent and it holds nothing but that region's
+  watcher.
+- Each script can be run twice: what exists is kept or reported, and
+  `6-cleanup.sh` deletes nothing in a resource group that does not carry the
+  rig's tag.
+
+Cost, at pay-as-you-go prices of about $0.07/h for a 2 vCPU size, from
+memory, not looked up: one round of scripts 0 to 7 keeps the VM for 10 to 20
+minutes, about $0.03 with the disk, the public address and the storage
+account. A trial subscription pays it from its credit. Nothing is billed
+after `6-cleanup.sh` has reported the group deleted.
+
+What the serial log shows, in order, and what a stop at each point means:
+
+| last line seen | meaning |
+|---|---|
+| nothing in the serial log | the firmware did not start the image (boot mode, Secure Boot, disk controller, GPT or ESP), or it runs and the console is not where the SPCR says. `out/screen-<vm>.bmp` tells them apart: the lines the image prints through the firmware (`acpi: SPCR ...`, `leaving boot services`) are on the display if the image started. Then `uart=pl011:EFFEC000` in `LLM.CFG` |
+| `platform: EL1, N cpus, ...` | console, page tables and core discovery work on Hyper-V |
+| `hyperv: hypercall refused, status N` | the first hypercall (guest OS id) failed: the calling convention is not what `hv_call.s` does |
+| `hyperv: host 10.0.26100, vp 0, sint2 vector 18` | hypercalls work; the SynIC registers were accepted (`, no polling mode` in that line: the polling bit was refused) |
+| `vmbus: no message in polling mode, SINT2 unmasked` | no answer came in polling mode; the image went on with the source unmasked |
+| `vmbus: no answer to INITIATE_CONTACT` | the message page stays empty either way: SIMP / SINT2 handling is wrong for this host |
+| `vmbus: the host accepts none of the protocol versions` | every version was refused |
+| `vmbus: version 5.3, 12 channels` | the bus is connected (with `trace=1`: one line per message and per channel, with its type GUID) |
+| `power: Hyper-V shutdown channel` | GPADL and channel open work (the shutdown channel is the first one opened); `power: no Hyper-V shutdown channel`: they do not, or the host offers none |
+| `engine: ..., threads N` | cores started (PSCI) and the model loaded |
+| `netvsc: the channel did not open`, `... page list`, `... NVSP ...`, `... refused the receive or send buffer`, `RNDIS initialization failed` | the step of `netvsc.s` that failed; the image then says `no network: serial console` |
+| `netvsc: up, nvsp 6.1, receive 1170 x 1792, send 85 x 6144, media connected` | NVSP and RNDIS are up, the MAC address is read (the media state is new since the Azure run) |
+| `net: netvsc, mac ...`, then no `net: address` | frames do not get out or in: the ring or send-buffer path, or the packet filter |
+| `net: address 10.0.0.4 ... (the DHCP server answered DISCOVER number N)` | the address is configured; N above 1 means earlier DISCOVERs went unanswered |
+| `http: listening on A.B.C.D:8080`, `boot ms since entry: ...` | ready |
+| `power: Hyper-V shutdown: stop requested`, `power: off` (after `az vm stop`) | the shutdown channel delivers the request; `power: Hyper-V restart: reboot requested`, `power: reset` after `az vm restart`. Azure's serial log starts again at each boot, so these lines are easily lost: `7-stop-test.sh` asks the image instead |
+
+### Not tested on Azure, and limits
+
+- Whether Azure's stop and restart requests arrive on the shutdown channel.
+  On the run, `az vm stop` returned after 32 s with the VM stopped and
+  `az vm restart` after 42 s, and the serial log kept afterwards held only
+  the lines of the last boot, so it shows neither that the image was asked
+  nor that it was not. `7-stop-test.sh` as it is now settles it.
+- The Cobalt sizes (v6: NVMe disk controller, marking the disk for NVMe
+  with `az rest`, `--disk-controller-type NVMe`) and the v7 sizes: the
+  subscription used was not offered v6. Only Standard_D2pls_v5 ran.
+- The inference engine and a real model on Azure: the run used the echo
+  engine.
+- The changes made after the run: the Hyper-V source in the rewritten
+  `power.s` and its routes, the DHCP repeat schedule, the media state
+  lines, and the scripts' provider check, size choice, stop test and
+  NetworkWatcherRG removal. All run against the host model or a stand-in
+  only.
+- The fallbacks the run did not need: SINT2 without the polling bit, VMBus
+  versions below 5.3, NVSP below 6.1, the console default without an SPCR.
+- Accelerated networking left on.
+- The host taking the channel away and offering it again (`RESCIND`), as
+  host servicing or a live migration may do: the image does not follow it
+  and would lose the network until restarted. Sub-channels are not used.
+- The other integration channels (heartbeat, time synchronization, key-value
+  exchange) are not opened: Azure will not show a guest agent or heartbeat.
+- A confidential VM (SEV-SNP, TDX: shared-memory conversions, paravisor) is
+  not supported.
+- Sustained traffic on netvsc: the run was one round of `5-http-test.sh`.
+
+Sources:
+
+1. Linux `arch/arm64/hyperv/mshyperv.c`, `hv_core.c`,
+   `arch/arm64/include/asm/mshyperv.h`, `hyperv-tlfs.h` (v6.6): detection,
+   `HV_FUNC_ID`, register numbers, hypercall forms.
+2. Hypervisor Top-Level Functional Specification, "Inter-partition
+   communication" (message page, EOM); the polling bit as quoted from TLFS
+   5.0c in Linux commit 538f127cd3bc ("x86/hyper-v: Add polling bit to
+   hv_synic_sint").
+3. Linux `drivers/hv/hv.c`, `connection.c`, `channel.c`, `channel_mgmt.c`,
+   `ring_buffer.c`, `include/linux/hyperv.h`.
+4. Linux `drivers/net/hyperv/hyperv_net.h`, `netvsc.c`, `rndis_filter.c`,
+   `netvsc_drv.c`, `include/linux/rndis.h`.
+5. Linux `drivers/hv/hv_util.c` (`shutdown_onchannelcallback`).
+6. A published kernel log of an Azure ARM64 VM (Ubuntu 6.5.0-1025-azure,
+   openbenchmarking.org system log 2411290-NE-VIRTUALMA50): SPCR line and
+   SRAT memory ranges.
+7. linux-kernel, Michael Kelley, 2021-12-08, "RE: HYPVER-V/arm64 guest on
+   win11/8cx based laptop dead hang": the 5.15 code relies on Hyper-V's
+   virtualization of the generic timer.
+8. Microsoft Learn, "FAQ for remote NVMe disks" and the Dpsv6 / Dplsv6
+   size pages: generation 2 only, `Interfaces: NetVSC, ConnectX, MANA`,
+   accelerated networking "Supported", NVMe marking of an OS disk
+   (`supportedCapabilities.diskControllerTypes`).
+9. Microsoft Learn, "How Accelerated Networking works in Linux and FreeBSD
+   VMs".
+
 ## Verified on hardware
 
 AWS, us-west-2, 2026-11-30, real Qwen3-0.6B Q8_0 weights (643 MB), AMI built
@@ -417,6 +666,27 @@ end: rough figures, not benchmarks.
 | ENA | low-latency TX queue of 32 entries on the first try; RX queue; DHCP | same |
 | `5-http-test.sh`: `/healthz`; `/v1/models` 401 without the token, 200 with it; chat completion equal to the Linux binary's answer byte for byte (25 prompt + 48 completion tokens); streamed completion ending in `[DONE]` | pass | pass |
 | One request, end to end | 25 prompt + 63 completion tokens in 0.86 s (2 requests) | 22 prompt + 256 completion tokens in 1.10 s (3 requests) |
+
+### Azure: Standard_D2pls_v5
+
+Azure, westus2, 2026-11-30, Standard_D2pls_v5 (Ampere Altra, 2 vCPU, 4 GiB,
+SCSI disk controller, generation 2, security type Standard, accelerated
+networking off), model-free engine (`BM_ENGINE=echo`). The image was built
+from the Hyper-V code as it is in commit 2a075ee, before this branch took
+over the reworked `power.s`, and passed to `1-make-vhd.sh` as a ready
+`disk.img`. It booted and served on the first try.
+
+| | Standard_D2pls_v5 |
+|---|---|
+| Console | PL011 at 0xeffec000 (SPCR interface type 3) |
+| Hyper-V | host 10.0.26100; hypercalls; SINT2 in polling mode (vector 18); no interrupt taken |
+| VMBus | version 5.3, 12 channels offered; shutdown channel and network channel opened |
+| Boot to the engine | EL1, 2 cores, 4064 MiB free, 2 engine threads; no PCI (no MCFG table) |
+| netvsc | NVSP 6.1; receive buffer 1170 sections of 1792 bytes; 85 send sections of 6144 bytes; MAC read |
+| DHCP | address 10.0.0.4 from 168.63.129.16 after four DISCOVERs: card up 102 ms after entry, address bound at 6115 ms ([Azure](#azure), DHCP) |
+| `azure/5-http-test.sh`: `/healthz`; `/v1/models` 401 without the token, 200 with it; chat completion equal to the prompt in upper case; streamed completion ending in `[DONE]` | pass |
+| `az vm stop`, `start`, `restart` (the earlier `7-stop-test.sh`) | stop returned after 32 s with the VM stopped; start after 11 s and restart after 42 s, `/healthz` answering at once after each. Whether the image was asked over the shutdown channel is **not known**: the serial log kept held one boot only, with no `power:` request line |
+| Scripts | `0-check.sh` to `7-stop-test.sh` and `6-cleanup.sh` ran; the storage and network resource providers had to be registered by hand first, and `NetworkWatcherRG` deleted by hand afterwards (both now handled) |
 
 ### Cold start, against Linux
 
@@ -519,6 +789,7 @@ measures speed.
 | `GET /v1/internal/power`, the `power` member of `/v1/internal/boot`, and a client waiting on `/v1/internal/power/event` through each of the above; a third waiter; no token | source and pins as configured; the waiter gets the request and the action before the machine goes; 503; 401 |
 | `scripts/baremetal/coldstart.py restart --reboots` against a stand-in `aws` command that drives a QEMU guest: plain stop, forced stop, a reboot that powers the guest off, a hard reset, a reboot that is not seen | each recorded as what it was, with the image's event where there was one |
 | Synthetic model of Qwen3-0.6B's shape with Q4_K projections (424 MB, `make test-baremetal-big-q4k-a64`) | identical to the Linux binary |
+| Hyper-V code against a model of the host (`make test-hyperv-a64`): hypercalls, SynIC registers and message slot, VMBus versions 5.3 / 5.1 / 4.0, offers, GPADLs of 8 to 512 pages, channel open, both rings wrapped twice in each direction (8200 frames out, 15000 and more in), NVSP 6.1 / 5 / 1, RNDIS, send-section and ring back pressure, 12 kinds of malformed input, VF announcement, shutdown and restart requests through `power.s` down to the PSCI call and the object `/v1/internal/power` returns | pass in 6 host variants; five planted bugs (ring trailer, GPADL message size, RNDIS data offset, receive-buffer bound, missing signal to a waiting host) each failed it |
 | Linux build: engine sources untouched; `build/a64/exact` and `fast` binaries identical to a build of the parent commit; `test-e2e-a64` (381 cases), `test-fast-e2e-a64` (380 cases) | pass |
 | Sources assemble with clang | yes |
 
@@ -541,7 +812,10 @@ measures speed.
   run under QEMU on synthetic models.
 - Cold-start and Linux-baseline measurements: two instance types
   (c7g.xlarge, c7g.16xlarge), one day, 3 runs each.
-- Other clouds: no gVNIC (Google) and no VMBus / netvsc (Azure) driver.
+- Azure: one size (Standard_D2pls_v5), the model-free engine, one round of
+  requests; whether its stop request reaches the image is not confirmed.
+  The list is in [Azure](#not-tested-on-azure-and-limits).
+- Other clouds: no gVNIC (Google) driver.
 - More than 64 cores are not used (`MAX_CPUS`, and the engine's 64-thread
   pool).
 - Page tables are one identity map, read/write/execute for RAM: no W^X, no
