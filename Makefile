@@ -588,8 +588,11 @@ KT_X86      := $(BUILD)/kt/x86
 $(KT_X86):
 	mkdir -p $(KT_X86)
 
-$(KT_X86)/%.o: $(SHARED_DIR)/%.asm $(SHARED_DIR)/constants.inc | $(KT_X86)
-	$(NASM) -f elf64 -DFAST_Q8=1 -I$(SHARED_DIR)/ $< -o $@
+# -DQWEN35=1: math.asm then also holds the Qwen3.5 kernels (the Qwen3 ones
+# assemble to the same code either way). Rebuilt when the driver changes, so
+# objects from before the driver used those kernels are not reused.
+$(KT_X86)/%.o: $(SHARED_DIR)/%.asm $(SHARED_DIR)/constants.inc $(A64_DIR)/tests/kt_x86.asm | $(KT_X86)
+	$(NASM) -f elf64 -DFAST_Q8=1 -DQWEN35=1 -I$(SHARED_DIR)/ $< -o $@
 
 $(KT_X86)/matmul_t.o: $(KT_X86)/matmul.o
 	$(OBJCOPY) $(KT_GLOBALS) $< $@

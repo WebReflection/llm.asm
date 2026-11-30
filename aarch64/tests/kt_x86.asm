@@ -37,6 +37,7 @@ extern fast_expf_avx2, fast_expf_scalar, fast_sincos_f64, fast_sincosf
 extern log_f64, exp_f64, init_rope_freqs, compute_rope_cs, rope_apply_avx2
 extern rmsnorm_avx2, softmax_avx2, silu_mul_avx2, vec_add_avx2, argmax_f32
 extern sample_top_p
+extern sigmoid_mul_avx2, scale_f32_avx2, conv4_step_avx2, deltanet_head_avx2   ; math.asm, -DQWEN35
 extern matmul_set_fp16, quantize_x_q8_0, dequant_row_q8_0, matmul_q8_0_range
 extern dot_f32_avx2, saxpy_f32_avx2
 ; file-local in matmul.asm; made visible only in the test copy via objcopy
@@ -192,6 +193,36 @@ h_vecadd:
     P       rsi, A0
     mov     rdx, [r12 + A1]
     call    vec_add_avx2
+    jmp     L_after
+h_sigmul:
+    OUTP    rdi
+    P       rsi, A0
+    mov     rdx, [r12 + A1]
+    call    sigmoid_mul_avx2
+    jmp     L_after
+h_scalef:
+    OUTP    rdi
+    mov     rsi, [r12 + A0]
+    vmovss  xmm0, [r12 + A1]
+    call    scale_f32_avx2
+    jmp     L_after
+h_conv4:                                ; output: x [n], then the 3 history rows
+    OUTP    rdi
+    P       rsi, A0
+    P       rdx, A1
+    mov     rcx, [r12 + A2]
+    call    conv4_step_avx2
+    jmp     L_after
+h_dnhead:                               ; output: S [128][128], o [128], delta scratch [128]
+    OUTP    rdi
+    P       rsi, A0
+    P       rdx, A1
+    P       rcx, A2
+    lea     r8, [rdi + 65536]
+    lea     r9, [rdi + 65536 + 512]
+    vmovss  xmm0, [r12 + A3]
+    vmovss  xmm1, [r12 + A4]
+    call    deltanet_head_avx2
     jmp     L_after
 h_argmax:
     P       rdi, A0
@@ -393,7 +424,8 @@ jt:
     dq h_initrope, h_ropecs, h_ropeapply, h_rms, h_softmax, h_silu          ; 7-12
     dq h_vecadd, h_argmax, h_sample, h_setfp16, h_quant, h_dequant          ; 13-18
     dq h_matmul, h_dot, h_saxpy                                             ; 19-21
-    dq bad_ent, bad_ent, bad_ent, bad_ent, bad_ent, bad_ent, bad_ent, bad_ent ; 22-29
+    dq h_sigmul, h_scalef, h_conv4, h_dnhead                                ; 22-25
+    dq bad_ent, bad_ent, bad_ent, bad_ent                                   ; 26-29
     dq h_strlen, h_streq, h_parseu64, h_parsef32, h_writeu64, h_writef64    ; 30-35
     dq h_writecstr, h_file                                                  ; 36-37
 NOPS equ ($ - jt) / 8

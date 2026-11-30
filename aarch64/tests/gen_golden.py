@@ -33,7 +33,7 @@ MAX_CHUNK_IN = 6 * 1024 * 1024        # bytes of input per chunk file (keeps run
 OP = dict(expf8=1, expf1=2, sincos64=3, sincosf=4, log64=5, exp64=6,
           initrope=7, ropecs=8, ropeapply=9, rms=10, softmax=11, silu=12,
           vecadd=13, argmax=14, sample=15, setfp16=16, quant=17, dequant=18,
-          matmul=19, dot=20, saxpy=21,
+          matmul=19, dot=20, saxpy=21, sigmul=22, scalef=23, conv4=24, dnhead=25,
           strlen=30, streq=31, parseu64=32, parsef32=33, writeu64=34,
           writef64=35, writecstr=36, file=37, contract=50)
 
@@ -384,6 +384,83 @@ def k_silu_mul_avx2(rng):
         r.args[1] = n
         off = r.add(g.tobytes())
         r.out_at(off, n * 4)
+        recs.append(r)
+    return recs
+
+
+# --- Qwen3.5 kernels (x86: math.asm under QWEN35). Inputs are finite and,
+# for the conv and the DeltaNet head, without the 1e30-class values: products
+# that overflow to inf lead to inf - inf, whose default NaN has another sign
+# on A64 (DESIGN.md "Exactness notes").
+def k_sigmoid_mul_avx2(rng):
+    recs = []
+    for i in range(300):
+        n = int(rng.choice([8, 16, 24, 512, 2048, 8 * int(rng.integers(1, 300))]))
+        d = vec32(rng, n, i, (0.1, 1.0, 50.0))
+        g = vec32(rng, n, i // 2, (0.1, 1.0, 5.0, 50.0, 200.0))
+        r = Rec(OP["sigmul"], f"sigmoid_mul n={n} case={i}")
+        r.args[0] = r.add(g.tobytes())
+        r.args[1] = n
+        off = r.add(d.tobytes())
+        r.out_at(off, n * 4)
+        recs.append(r)
+    return recs
+
+
+def k_scale_f32_avx2(rng):
+    recs = []
+    alphas = [0.0, -0.0, 1.0, -1.0, float(np.float32(1.0 / np.sqrt(128.0))), 1e-30, 1.401298464324817e-45, 3.5, -7e20]
+    for i in range(300):
+        n = int(rng.choice([8, 16, 128, 8 * int(rng.integers(1, 200))]))
+        x = vec32(rng, n, i)
+        alpha = alphas[i % len(alphas)] if i % 3 else float(rng.standard_normal())
+        r = Rec(OP["scalef"], f"scale_f32 n={n} alpha={alpha!r} case={i}")
+        r.args[0] = n
+        r.args[1] = int(np.float32(alpha).view(np.uint32))
+        off = r.add(x.tobytes())
+        r.out_at(off, n * 4)
+        recs.append(r)
+    return recs
+
+
+def k_conv4_step_avx2(rng):
+    recs = []
+    for i in range(300):
+        n = int(rng.choice([8, 16, 768, 6144, 8 * int(rng.integers(1, 300))]))
+        x = vec32(rng, n, i % 3, (0.1, 1.0, 30.0))
+        st = vec32(rng, 3 * n, (i // 3) % 3, (0.1, 1.0, 30.0))
+        w = vec32(rng, 4 * n, (i // 9) % 3, (0.05, 0.5, 2.0))
+        r = Rec(OP["conv4"], f"conv4_step n={n} case={i}")
+        r.args[1] = r.add(w.tobytes())
+        r.args[2] = n
+        off = r.add(x.tobytes() + st.tobytes())         # x, then the history: one output region
+        r.args[0] = off + 4 * n
+        r.out_at(off, 16 * n)
+        recs.append(r)
+    return recs
+
+
+def k_deltanet_head_avx2(rng):
+    recs = []
+    decs = [1.0, 0.0, 0.5, 0.999, 1e-30, 1.401298464324817e-45]
+    betas = [0.0, 1.0, 0.5, 0.01, 0.99]
+    for i in range(120):
+        S = vec32(rng, 128 * 128, i % 3, (1e-3, 0.1, 1.0, 30.0))
+        if i % 7 == 0:
+            S[:] = 0.0                                   # first token: empty state
+        q = vec32(rng, 128, (i // 3) % 3, (0.01, 0.1, 1.0))
+        k = vec32(rng, 128, (i // 2) % 3, (0.05, 0.1, 1.0))
+        v = vec32(rng, 128, i % 3, (0.1, 1.0, 10.0))
+        dec = decs[i % len(decs)] if i % 2 else float(rng.uniform(0, 1))
+        beta = betas[i % len(betas)] if i % 3 else float(rng.uniform(0, 1))
+        r = Rec(OP["dnhead"], f"deltanet_head dec={dec!r} beta={beta!r} case={i}")
+        r.args[0] = r.add(q.tobytes())
+        r.args[1] = r.add(k.tobytes())
+        r.args[2] = r.add(v.tobytes())
+        r.args[3] = int(np.float32(dec).view(np.uint32))
+        r.args[4] = int(np.float32(beta).view(np.uint32))
+        off = r.add(S.tobytes() + b"\xA5" * 1024)        # S, then o and the delta scratch
+        r.out_at(off, 65536 + 1024)
         recs.append(r)
     return recs
 
@@ -758,6 +835,11 @@ KERNELS = [
     ("syscalls_str", k_syscalls_str, "records"),
     ("syscalls_write", k_syscalls_write, "stream"),
     ("contract_a64", k_contract, "a64only"),
+    # appended (a kernel's random stream is seeded with its index here)
+    ("sigmoid_mul_avx2", k_sigmoid_mul_avx2, "records"),
+    ("scale_f32_avx2", k_scale_f32_avx2, "records"),
+    ("conv4_step_avx2", k_conv4_step_avx2, "records"),
+    ("deltanet_head_avx2", k_deltanet_head_avx2, "records"),
 ]
 
 

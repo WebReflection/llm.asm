@@ -191,6 +191,36 @@ h_vecadd:
         ldr     x2, [x19, #A1]
         CALLK   vec_add_avx2
         b       L_after
+h_sigmul:
+        OUTP    x0
+        P       x1, A0
+        ldr     x2, [x19, #A1]
+        CALLK   sigmoid_mul_avx2
+        b       L_after
+h_scalef:
+        OUTP    x0
+        ldr     x1, [x19, #A0]
+        ldr     s0, [x19, #A1]
+        CALLK   scale_f32_avx2
+        b       L_after
+h_conv4:                                        // output: x [n], then the 3 history rows
+        OUTP    x0
+        P       x1, A0
+        P       x2, A1
+        ldr     x3, [x19, #A2]
+        CALLK   conv4_step_avx2
+        b       L_after
+h_dnhead:                                       // output: S [128][128], o [128], delta scratch [128]
+        OUTP    x0
+        P       x1, A0
+        P       x2, A1
+        P       x3, A2
+        add     x4, x0, #65536
+        add     x5, x4, #512
+        ldr     s0, [x19, #A3]
+        ldr     s1, [x19, #A4]
+        CALLK   deltanet_head_avx2
+        b       L_after
 h_argmax:
         P       x0, A0
         ldr     x1, [x19, #A1]
@@ -635,7 +665,8 @@ jt:
         .quad   h_initrope, h_ropecs, h_ropeapply, h_rms, h_softmax, h_silu        // 7-12
         .quad   h_vecadd, h_argmax, h_sample, h_setfp16, h_quant, h_dequant        // 13-18
         .quad   h_matmul, h_dot, h_saxpy                                           // 19-21
-        .quad   L_bad, L_bad, L_bad, L_bad, L_bad, L_bad, L_bad, L_bad             // 22-29
+        .quad   h_sigmul, h_scalef, h_conv4, h_dnhead                              // 22-25
+        .quad   L_bad, L_bad, L_bad, L_bad                                         // 26-29
         .quad   h_strlen, h_streq, h_parseu64, h_parsef32, h_writeu64, h_writef64  // 30-35
         .quad   h_writecstr, h_file                                                // 36-37
         .quad   L_bad, L_bad, L_bad, L_bad, L_bad, L_bad, L_bad, L_bad, L_bad, L_bad, L_bad, L_bad // 38-49
