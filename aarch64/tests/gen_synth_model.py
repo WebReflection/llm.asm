@@ -25,7 +25,13 @@ Several shapes (dim / heads / GQA ratio / hidden / layers) exercise the matmul
 
 Also writes a few deliberately broken files for loader error paths.
 
-Usage: gen_synth_model.py --out DIR [--seed N]
+--arch qwen35 writes Qwen3.5-shaped fixtures instead: .asmbin v3 as
+scripts/export_weights.py lays it out (scripts/ASMBIN_V3.md: 256-byte header,
+per-layer descriptor table, Gated DeltaNet layers and gated attention layers
+with partial RoPE), fp16 and fp32 block scales, for build/asm-llm-qwen35 (x86)
+and build/a64/asm-llm; shapes in Q35_SHAPES, broken files in Q35_ERRORS.
+
+Usage: gen_synth_model.py --out DIR [--seed N] [--arch qwen3|qwen35]
 Requires numpy. Output is byte-for-byte deterministic for a given seed.
 """
 
@@ -182,7 +188,10 @@ def train_merges(n_merges):
     return merges
 
 
-def build_tokenizer(rng):
+def build_tokenizer(rng, VOCAB_SIZE=VOCAB_SIZE, TOK_ENDOFTEXT=TOK_ENDOFTEXT, FIXED_IDS=FIXED_IDS,
+                    SPECIALS=SPECIALS):
+    """Tokenizer blob. The defaults are Qwen3's vocabulary size and ids; the
+    Qwen3.5 fixtures pass their own (the engines take them from the v3 header)."""
     bs = bytes_to_unicode()
     tok_raw = [None] * VOCAB_SIZE
     str2id = {}
@@ -366,7 +375,7 @@ def write_bad_files(d):
     with open(os.path.join(d, "bad_magic.asmbin"), "wb") as f:
         f.write(b"GGUF" + b"\x00" * 4092)
     with open(os.path.join(d, "bad_version.asmbin"), "wb") as f:
-        f.write(MAGIC + struct.pack("<I", 3) + b"\x00" * 4088)
+        f.write(MAGIC + struct.pack("<I", 9) + b"\x00" * 4088)
     os.makedirs(os.path.join(d, "a_directory.asmbin"), exist_ok=True)
 
 
@@ -414,13 +423,241 @@ def write_shape_error_files(d):
             f.write(b)
 
 
+# ----------------------------------------------------------------------------
+# Qwen3.5 (.asmbin v3)
+# ----------------------------------------------------------------------------
+HEADER_SIZE_V3 = 256
+DESC_STRIDE = 136
+FLAG2_ATTN_OUT_GATE, FLAG2_NORMS_1PW_BAKED = 1, 2
+LIN_DIM = 128                     # DeltaNet key / value head dim (the engines' kernel)
+CONV_K = 4
+SPECIALS35 = SPECIALS + ["<|audio_start|>", "<|audio_end|>", "<tts_pad>", "<tts_text_bos>",
+                         "<tts_text_eod>", "<tts_text_bos_single>", "<|audio_pad|>"]
+
+# Vocabularies: "real" has the size and special-token ids of Qwen3.5-2B;
+# "small" is 8192 tokens with other ids (the engines must take every id from
+# the header). Ids from argmax_limit up to the vocabulary size are rows the
+# engines must never pick; their embedding rows get a large scale here, so an
+# argmax over the whole vocabulary would choose them.
+Q35_VOCABS = {
+    "real": dict(vocab=248320, endoftext=248044, fixed={"\n\n": 271, "user": 846, "assistant": 74455}),
+    "small": dict(vocab=8192, endoftext=8000, fixed={"\n\n": 271, "user": 846, "assistant": 5455}),
+}
+
+# pattern: one letter per layer, L = Gated DeltaNet (type 1), F = full attention (type 0)
+Q35_SHAPES = {
+    "q1": dict(dim=64, hidden=96, pattern="LLLF", heads=4, kv_heads=2, head_dim=32, rot_dim=16, lin_heads=2,
+               gate=True, max_seq=512, vocab="real", eos_boost=1.0),
+    "q2": dict(dim=96, hidden=160, pattern="LLLFLLLF", heads=3, kv_heads=1, head_dim=64, rot_dim=32, lin_heads=3,
+               gate=True, max_seq=384, vocab="small", eos_boost=3.0, big_dt_bias=True),
+    # attention first, full rotary, no output gate, one DeltaNet head
+    "q3": dict(dim=32, hidden=64, pattern="FL", heads=2, kv_heads=2, head_dim=32, rot_dim=32, lin_heads=1,
+               gate=False, max_seq=4096, vocab="small", eos_boost=1.0),
+    # Qwen3.5-2B structure at a quarter of its width: 6 x (3 DeltaNet + 1
+    # attention), q_dim == dim, hidden = 3 * dim, DeltaNet value width == dim,
+    # rotary dims = head_dim / 4, 8 query / 2 KV heads
+    "q4": dict(dim=512, hidden=1536, pattern="LLLF" * 6, heads=8, kv_heads=2, head_dim=64, rot_dim=16, lin_heads=4,
+               gate=True, max_seq=512, vocab="small", eos_boost=1.0),
+}
+
+
+def q35_ids(vname):
+    v = Q35_VOCABS[vname]
+    e = v["endoftext"]
+    return dict(endoftext=e, im_start=e + 1, im_end=e + 2, think_start=e + 24, think_end=e + 25,
+                user=v["fixed"]["user"], assistant=v["fixed"]["assistant"], nl=198, nl2=v["fixed"]["\n\n"],
+                argmax_limit=e + len(SPECIALS35))
+
+
+def write_model_v3(path, shape, fp16, tok_blob, seed):
+    sh = Q35_SHAPES[shape]
+    dim, hid, pattern = sh["dim"], sh["hidden"], sh["pattern"]
+    L = len(pattern)
+    H, KV, hd = sh["heads"], sh["kv_heads"], sh["head_dim"]
+    qd, kvd = H * hd, KV * hd
+    LH = sh["lin_heads"]
+    vd = LH * LIN_DIM                 # DeltaNet value width
+    C = 3 * vd                        # conv channels (q | k | v)
+    vocab = Q35_VOCABS[sh["vocab"]]["vocab"]
+    ids = q35_ids(sh["vocab"])
+    rng = np.random.default_rng([seed, 35, sum(map(ord, shape))])
+    emb_scale = 4.0 / (np.sqrt(dim) * 73.0)
+    lay_scale = 1.5 / (np.sqrt(dim) * 73.0)
+
+    out = bytearray(HEADER_SIZE_V3)
+
+    def pad():
+        out.extend(b"\x00" * (align64(len(out)) - len(out)))
+        return len(out)
+
+    def f32(arr):
+        off = pad()
+        out.extend(np.asarray(arr, dtype="<f4").tobytes())
+        return off
+
+    def q8(M, K):
+        off = pad()
+        out.extend(q8_matrix(rng, M, K, lay_scale * np.sqrt(dim / K), fp16))
+        return off
+
+    def norm(n):
+        return f32(rng.uniform(0.7, 1.3, size=n))
+
+    off_table = pad()
+    out.extend(b"\x00" * (DESC_STRIDE * L))
+    off_tok = pad()
+    out += tok_blob
+    off_emb = pad()
+    emb = bytearray(q8_matrix(rng, vocab, dim, emb_scale, fp16, boost_rows=[ids["endoftext"], ids["im_end"]],
+                              boost=sh["eos_boost"]))
+    # rows from argmax_limit on: scales x 50 (never to be picked, see Q35_VOCABS)
+    rs = dim + (dim // 32) * (2 if fp16 else 4)
+    for r in range(ids["argmax_limit"], vocab):
+        sc = np.frombuffer(emb, dtype="<f2" if fp16 else "<f4", count=dim // 32, offset=r * rs + dim)
+        emb[r * rs + dim:(r + 1) * rs] = (sc.astype(np.float32) * np.float32(50.0)).astype(sc.dtype).tobytes()
+    out += emb
+    off_layers = pad()
+    descs = []
+    mask = 0
+    for l, t in enumerate(pattern):
+        s = [0] * 16
+        s[0] = norm(dim)
+        if t == "F":
+            s[6] = norm(hd)
+            s[7] = norm(hd)
+        else:
+            mask |= 1 << l
+            s[6] = f32(rng.standard_normal((CONV_K, C)) * 0.5)
+            s[7] = f32(-np.exp(rng.uniform(-2.0, 1.0, size=LH)))
+            dt = rng.standard_normal(LH)
+            if sh.get("big_dt_bias") and l == 0:
+                dt[0] = 22.5              # softplus argument above 20 (its own branch)
+            s[8] = f32(dt)
+            s[9] = norm(LIN_DIM)
+            s[10] = f32(rng.standard_normal((LH, dim)) * (2.0 / np.sqrt(dim)))
+            s[11] = f32(rng.standard_normal((LH, dim)) * (2.0 / np.sqrt(dim)))
+        s[1] = norm(dim)
+        if t == "F":
+            s[2] = q8(qd + 2 * kvd + (qd if sh["gate"] else 0), dim)
+            s[3] = q8(dim, qd)
+        else:
+            s[2] = q8(C + vd, dim)
+            s[3] = q8(dim, vd)
+        s[4] = q8(2 * hid, dim)
+        s[5] = q8(dim, hid)
+        pad()
+        descs.append(struct.pack("<II16Q", 0 if t == "F" else 1, 0, *s))
+    off_fn = norm(dim)
+    fsize = pad()
+    out[off_table:off_table + DESC_STRIDE * L] = b"".join(descs)
+
+    flags = FLAG_TIED_EMB | FLAG_QK_NORM | (FLAG_FP16_SCALES if fp16 else 0)
+    hdr = struct.pack("<4sIIIIIIIIIffIIIIQQQQQQ16s", MAGIC, 3, dim, hid, L, H, KV, hd,
+                      vocab, sh["max_seq"], 1e-6, 1e7, ids["im_end"], ids["endoftext"],
+                      HT_MASK, flags, off_tok, off_emb, off_layers, 0, off_fn, fsize, b"\x00" * 16)
+    hdr += struct.pack("<QQIIIIIIII", off_table, mask, LH, LH, LIN_DIM, LIN_DIM, CONV_K, sh["rot_dim"],
+                       (FLAG2_ATTN_OUT_GATE if sh["gate"] else 0) | FLAG2_NORMS_1PW_BAKED, 0)
+    hdr += struct.pack("<10I", *(ids[k] for k in ("endoftext", "im_start", "im_end", "think_start", "think_end",
+                                                  "user", "assistant", "nl", "nl2", "argmax_limit")))
+    hdr += b"\x00" * (HEADER_SIZE_V3 - len(hdr))
+    out[0:HEADER_SIZE_V3] = hdr
+    with open(path, "wb") as f:
+        f.write(out)
+    return dict(file=os.path.basename(path), shape=shape, version=3, fp16=fp16, bytes=len(out),
+                sha256=hashlib.sha256(out).hexdigest(), ids=ids, **sh)
+
+
+# Edits of synth-q3-v3.asmbin that the v3 part of model_check must reject
+# (one "error: ..." line, exit 2; e2e cases err-shape-*). (offset, format,
+# value) header edits; "desc" edits layer 0's descriptor (offset inside it).
+Q35_ERRORS = {
+    "truncated": None,
+    "untied": [(60, "<I", FLAG_QK_NORM | FLAG_FP16_SCALES)],
+    "no_qknorm": [(60, "<I", FLAG_TIED_EMB | FLAG_FP16_SCALES)],
+    "ht_mask": [(56, "<I", 0xFFFF)],
+    "zero_layers": [(16, "<I", 0)],
+    "layers_256": [(16, "<I", 256)],
+    "dim_not_32": [(8, "<I", 80)],
+    "head_dim_48": [(28, "<I", 48)],
+    "gqa_3_2": [(20, "<I", 3), (24, "<I", 2)],
+    "row_16416": [(8, "<I", 16416)],
+    "q_dim_16448": [(20, "<I", 514), (24, "<I", 257)],
+    "rot_24": [(164, "<I", 24)],
+    "rot_over_head_dim": [(164, "<I", 64)],
+    "eos_past_vocab": [(48, "<I", 8192)],
+    "limit_past_vocab": [(212, "<I", 8193)],
+    "tok_past_vocab": [(196, "<I", 8192)],
+    "table_outside": [(128, "<Q", 1 << 62)],
+    "layer_type_2": [("desc", 0, "<I", 2)],
+    "lin_heads_differ": [(144, "<I", 2)],
+    "lin_heads_33": [(144, "<I", 33), (148, "<I", 33)],
+    "lin_dim_64": [(152, "<I", 64), (156, "<I", 64)],
+    "conv_k_3": [(160, "<I", 3)],
+    "slot_missing": [("desc", 8 + 8 * 3, "<Q", 0)],
+    "slot_outside": [("desc", 8 + 8 * 5, "<Q", "size-64")],
+    "embed_outside": [(72, "<Q", "size-64")],
+    "norm_outside": [(96, "<Q", "size-64")],
+    "version_9": [(4, "<I", 9)],
+}
+
+
+def write_q35_error_files(d):
+    src = os.path.join(d, "synth-q3-v3.asmbin")
+    with open(src, "rb") as f:
+        base = f.read()
+    table = struct.unpack_from("<Q", base, 128)[0]
+    for name, edits in Q35_ERRORS.items():
+        b = bytearray(base)
+        if edits is None:
+            b = b[:len(b) // 2]
+        else:
+            for e in edits:
+                if e[0] == "desc":
+                    off, fmt, val = table + e[1], e[2], e[3]
+                else:
+                    off, fmt, val = e
+                if val == "size-64":
+                    val = len(b) - 64
+                struct.pack_into(fmt, b, off, val)
+        with open(os.path.join(d, f"bad35_{name}.asmbin"), "wb") as f:
+            f.write(b)
+
+
+def main_q35(args):
+    os.makedirs(args.out, exist_ok=True)
+    shapes = args.shapes.split(",") if args.shapes != ",".join(SHAPES) else list(Q35_SHAPES)
+    toks = {}
+    models = []
+    for shape in shapes:
+        vname = Q35_SHAPES[shape]["vocab"]
+        if vname not in toks:
+            v = Q35_VOCABS[vname]
+            rng = np.random.default_rng([args.seed, 35, v["vocab"]])
+            toks[vname] = build_tokenizer(rng, v["vocab"], v["endoftext"], v["fixed"], SPECIALS35)
+        for fp16 in ((True,) if args.fp16_only else (False, True)):
+            p = os.path.join(args.out, f"synth-{shape}-v3{'' if fp16 else '-fp32'}.asmbin")
+            models.append(write_model_v3(p, shape, fp16, toks[vname][0], args.seed))
+            print(f"wrote {p} ({models[-1]['bytes']:,} B)", file=sys.stderr)
+    if "q3" in shapes:
+        write_q35_error_files(args.out)
+    write_bad_files(args.out)
+    with open(os.path.join(args.out, "models.json"), "w") as f:
+        json.dump(dict(seed=args.seed, arch="qwen35", tokenizer={k: v[1] for k, v in toks.items()},
+                       models=models), f, indent=1, sort_keys=True)
+        f.write("\n")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[1])
     ap.add_argument("--out", required=True, help="output directory")
     ap.add_argument("--seed", type=int, default=20261128)
     ap.add_argument("--shapes", default=",".join(SHAPES), help="comma list; also: " + ",".join(EXTRA_SHAPES))
     ap.add_argument("--fp16-only", action="store_true", help="write only the v2 (fp16 scales) files")
+    ap.add_argument("--arch", choices=["qwen3", "qwen35"], default="qwen3",
+                    help="qwen35: the .asmbin v3 fixtures (shapes " + ",".join(Q35_SHAPES) + ")")
     args = ap.parse_args()
+    if args.arch == "qwen35":
+        return main_q35(args)
     os.makedirs(args.out, exist_ok=True)
     rng = np.random.default_rng(args.seed)
     tok_blob, tinfo = build_tokenizer(rng)
