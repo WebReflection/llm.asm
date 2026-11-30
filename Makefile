@@ -1608,3 +1608,62 @@ baremetal-run-a64: baremetal-image-a64
 		-device nvme,drive=d0,serial=bm0,bootindex=0 \
 		-netdev user,id=n0,hostfwd=tcp:127.0.0.1:$(BM_PORT)-:8080 -device virtio-net-pci,netdev=n0 \
 		-nographic
+
+# Console: every model x core count x machine (EL1 GICv2, GICv3, EL2), generated
+# bytes equal to the Linux binary's, in the exact and in the fast build.
+test-baremetal-console-a64: $(BM_BUILD)/asmllm-exact/BOOTAA64.EFI $(BM_BUILD)/asmllm-fast/BOOTAA64.EFI \
+                            $(A64_EXACT_TARGET) $(A64_FAST_TARGET) $(WORKER_DEP)
+	$(PYTHON) $(BM_TEST_PY) console --efi $(BM_BUILD)/asmllm-exact/BOOTAA64.EFI --linux $(A64_EXACT_TARGET) \
+		--run "$(A64_RUN)" $(foreach m,$(BM_TEST_MODELS),--model $(m)) --smp $(BM_TEST_SMP) \
+		--machine "virt;virt,gic-version=3;virt,virtualization=on"
+	$(PYTHON) $(BM_TEST_PY) console --efi $(BM_BUILD)/asmllm-fast/BOOTAA64.EFI --linux $(A64_FAST_TARGET) \
+		--run "$(A64_RUN)" $(foreach m,$(BM_TEST_MODELS),--model $(m)) --smp $(BM_TEST_SMP) \
+		--machine "virt;virt,gic-version=3;virt,virtualization=on"
+
+# Server: the same requests to the bare-metal machine and to the Go front end
+# driving the Linux binary; answers must agree.
+test-baremetal-server-a64: $(BM_BUILD)/asmllm-fast/BOOTAA64.EFI $(A64_FAST_TARGET) $(BUILD)/server/server $(WORKER_DEP)
+	$(PYTHON) $(BM_TEST_PY) server --efi $(BM_BUILD)/asmllm-fast/BOOTAA64.EFI --linux $(A64_FAST_TARGET) \
+		--run "$(A64_RUN)" --model $(firstword $(BM_TEST_MODELS)) --smp $(BM_TEST_SMP) \
+		--go-server $(BUILD)/server/server
+
+# The other model formats the engine reads, fast build: Q4_K and Q4_0 weights
+# (.asmbin v3 with a layer table) and Qwen3.5 (.asmbin v3), console output
+# against the Linux binary; then the HTTP comparison on the Qwen3.5 model,
+# whose chat template ids come from the engine.
+BM_MORE_MODELS ?= $(WORKER_MODELS)/synth-q1-q4k.asmbin $(WORKER_MODELS)/synth-q2-q40.asmbin \
+                  $(GOLDEN_Q35)/models/synth-q1-v3.asmbin
+test-baremetal-models-a64: $(BM_BUILD)/asmllm-fast/BOOTAA64.EFI $(A64_FAST_TARGET) $(BUILD)/server/server
+	$(PYTHON) $(BM_TEST_PY) console --efi $(BM_BUILD)/asmllm-fast/BOOTAA64.EFI --linux $(A64_FAST_TARGET) \
+		--run "$(A64_RUN)" $(foreach m,$(BM_MORE_MODELS),--model $(m)) --smp $(BM_TEST_SMP)
+	$(PYTHON) $(BM_TEST_PY) server --efi $(BM_BUILD)/asmllm-fast/BOOTAA64.EFI --linux $(A64_FAST_TARGET) \
+		--run "$(A64_RUN)" --model $(GOLDEN_Q35)/models/synth-q1-v3.asmbin --smp $(BM_TEST_SMP) \
+		--go-server $(BUILD)/server/server
+
+test-baremetal-echo-a64: $(BM_BUILD)/echo/BOOTAA64.EFI
+	$(PYTHON) $(BM_TEST_PY) echo --efi $(BM_BUILD)/echo/BOOTAA64.EFI --smp $(BM_TEST_SMP)
+
+# ENA driver against a device model (tests/ena_mock.s), no hardware: admin
+# commands, descriptors and ring arithmetic checked against the reference layouts.
+$(BM_BUILD)/ena_mock.o: $(BM_DIR)/tests/ena_mock.s $(BM_DIR)/platform/bm.inc
+	@mkdir -p $(dir $@)
+	$(A64_AS) $(BM_ASFLAGS) $< -o $@
+
+$(BM_BUILD)/ena_mock: $(BM_BUILD)/ena_mock.o $(BM_BUILD)/platform/ena.o $(BM_BUILD)/platform/util.o
+	$(A64_LD) -static $^ -o $@
+
+test-ena-a64: $(BM_BUILD)/ena_mock
+	$(PYTHON) $(BM_DIR)/tests/ena_test.py --bin $(BM_BUILD)/ena_mock --run "$(A64_RUN)"
+
+# A synthetic model with the shape and size of Qwen3-0.6B (644 MB): FAT32 image,
+# UEFI load and memory at the real scale, output equal to the Linux binary's.
+$(BUILD)/bm-big/q06.asmbin: $(BM_DIR)/tests/big_model.py $(SYNTH_PY)
+	@mkdir -p $(dir $@)
+	$(PYTHON) $(BM_DIR)/tests/big_model.py $@
+
+test-baremetal-big-a64: $(BM_BUILD)/asmllm-fast/BOOTAA64.EFI $(A64_FAST_TARGET) $(BUILD)/bm-big/q06.asmbin
+	$(PYTHON) $(BM_TEST_PY) console --efi $(BM_BUILD)/asmllm-fast/BOOTAA64.EFI --linux $(A64_FAST_TARGET) \
+		--run "$(A64_RUN)" --model $(BUILD)/bm-big/q06.asmbin --smp 2 --mem 3G --timeout 600 --prompts 1
+
+test-baremetal-a64: test-ena-a64 test-baremetal-console-a64 test-baremetal-server-a64 test-baremetal-models-a64 \
+                    test-baremetal-echo-a64
