@@ -1162,7 +1162,14 @@ test-q4-e2e-a64: $(A64_RDIR)/asm-llm $(A64_VDIR)/asm-llm-v19 $(GOLDEN_E2E_DEP)
 	$(PYTHON) $(A64_DIR)/tests/worker_test.py --bin $(A64_RDIR)/asm-llm --models $(GOLDEN_E2E)/models \
 		--run "$(A64_RUN)" --group q4 --engine-args "--q4-kernel q4il --kernel il16sdot"
 
-test-q4-a64: test-q4-kernels-a64 test-q4-e2e-a64 test-q4-rss-a64
+# Version 4 header (upstream's Q4 layout) against the version 3 Q4 fixtures,
+# and the refusal of a non-zero output head offset (tests/q4_v4.py)
+.PHONY: test-q4-v4-a64
+test-q4-v4-a64: $(A64_EXACT_TARGET) $(A64_FAST_TARGET)
+	$(PYTHON) $(A64_DIR)/tests/q4_v4.py --models $(GOLDEN_E2E)/models --run "$(A64_RUN)" \
+		--bin exact=$(A64_EXACT_TARGET) --bin fast=$(A64_FAST_TARGET)
+
+test-q4-a64: test-q4-kernels-a64 test-q4-e2e-a64 test-q4-rss-a64 test-q4-v4-a64
 
 # Planted bugs, each in a copy of the sources (build/a64/q4plant/<name>):
 #   exact-q4k   exact Q4_K kernel subtracts the wrong half of the min term:
@@ -1386,6 +1393,32 @@ test-export: $(if $(filter x86_64,$(HOST_ARCH)),$(TARGET) $(Q35_TARGET) $(A64_EX
 		$(if $(filter x86_64,$(HOST_ARCH)),--engines $(TARGET) $(A64_EXACT_TARGET) --run "$(A64_RUN)") \
 		$$(test -f $(BUILD)/export-test/export_weights_ref35.py && echo --old35 $(BUILD)/export-test/export_weights_ref35.py) \
 		$(if $(filter x86_64,$(HOST_ARCH)),--engines35 $(Q35_TARGET) $(A64_EXACT_TARGET))
+
+# Model files and engines of this tree against upstream's at one pinned
+# commit, both ways (scripts/test_compat.py): same files from both exporters,
+# each side's files in the other side's engine. The pin is the head of
+# upstream pull request #64 (Q4 files as version 4); when the commit is not
+# in this clone the target prints SKIP and how to fetch it:
+#   git fetch https://github.com/alesha-pro/llm.asm.git pull/64/head
+# x86-64 hosts only (upstream's engine is built and run here).
+COMPAT_REF ?= 8f732c9918d57374e6d8c91be4cc46fa71ea449e
+COMPAT_DIR := $(BUILD)/compat
+.PHONY: test-compat
+ifeq ($(HOST_ARCH),x86_64)
+test-compat: $(TARGET) $(A64_EXACT_TARGET)
+	@if ! git cat-file -e $(COMPAT_REF)^{commit} 2>/dev/null; then \
+		echo "SKIP test-compat: upstream commit $(COMPAT_REF) is not in this clone"; \
+		echo "     (git fetch https://github.com/alesha-pro/llm.asm.git pull/64/head)"; \
+	else \
+		rm -rf $(COMPAT_DIR)/upstream && mkdir -p $(COMPAT_DIR)/upstream && \
+		git archive $(COMPAT_REF) | tar -x -C $(COMPAT_DIR)/upstream && \
+		$(PYTHON) scripts/test_compat.py --work $(COMPAT_DIR)/work --upstream $(COMPAT_DIR)/upstream \
+			--x86 $(TARGET) --a64 $(A64_EXACT_TARGET) --run "$(A64_RUN)"; \
+	fi
+else
+test-compat:
+	@echo "SKIP test-compat: needs an x86-64 host (upstream's engine is built and run)"
+endif
 
 # Decode benchmark (scripts/bench_compare.sh; sh + awk only, see its header).
 #   make bench-a64 MODEL=models/qwen3-0.6b-q8_0.asmbin [BENCH_THREADS="1 2 4 8 16 32 64"]
