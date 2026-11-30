@@ -12,6 +12,10 @@ QEMU. What was checked where: [Verified on hardware](#verified-on-hardware),
 It runs on AWS Graviton (c7g: 4 and 64 vCPU) and under QEMU. For Google
 Cloud's Arm machine types there is a gVNIC driver and a set of scripts
 ([Google Cloud](#google-cloud)); neither has met Google hardware. What was
+It runs on AWS Graviton (c7g: 4 and 64 vCPU) and under QEMU. On Google
+Cloud ([Google Cloud](#google-cloud)) it has booted on a C4A instance with
+the model-free engine, brought the gVNIC card up and served HTTP; the
+inference engine and the stop request are not confirmed there. What was
 checked where: [Verified on hardware](#verified-on-hardware),
 [Verified under QEMU](#verified-under-qemu),
 [Not tested and limits](#not-tested-and-limits).
@@ -663,10 +667,11 @@ Sources:
    VMs".
 ## Google Cloud
 
-Nothing in this section has run on Google hardware. It says what was read
-in which source, what is assumed, and how to find out.
+One boot on Google hardware so far ([Google Cloud C4A](#google-cloud-c4a)).
+This section says what was read in which source, what was then seen, and
+what is still assumed.
 
-### What a Google Cloud Arm instance is expected to be
+### What a Google Cloud Arm instance is
 
 | | source | |
 |---|---|---|
@@ -677,21 +682,22 @@ in which source, what is assumed, and how to find out.
 | stop | Google's "Suspend, stop, or reset" | the guest gets the ACPI G2 soft-off signal and 120 s (Spot: 30 s) before the stop is forced |
 | console | | `gcloud compute instances get-serial-port-output` shows serial port 1 |
 
-Not found in any source, so the image is built to report it:
+Not found in any source; seen on C4A (c4a-standard-4 booting the image,
+c4a-standard-1 running Debian 12 for `8-facts.sh`, us-central1-a,
+2026-11-30):
 
-- **Which UART the SPCR names.** `platform/console.s` takes a PL011 or a
-  memory-mapped 16550 (byte or 32-bit registers) from the SPCR; the line
-  `acpi: SPCR ...` is printed through the firmware before that. `uart=`
-  overrides.
-- **How the soft-off signal arrives** (a Generic Event Device or a GPIO
-  pin). `platform/power.s` looks for both in the DSDT and prints
-  `power: ...` with what it found.
-- **Which gVNIC queue formats an Arm machine type offers.** The driver
-  prints `gvnic: options offered ...`.
-- That the firmware assigns the gVNIC BARs, reads a model file from a
-  Hyperdisk through its file protocol, and boots a GPT disk whose only
-  content is a FAT32 EFI system partition (the import page's partition
-  rules are written for MBR boot loaders).
+| | seen |
+|---|---|
+| console | SPCR interface type 3: a PL011 at 0x09000000. `platform/console.s` uses it as found |
+| stop signal | the DSDT has a Generic Event Device (`ACPI0013`) with a 32-bit event register at 0x09080000, bit 1 notifying a power button (`PNP0C0C`), bit 2 a sleep button (`PNP0C0E`), bit 3 a hardware error device: QEMU `virt`'s device at QEMU's address. No PL061. `platform/power.s` finds it (`power: ACPI event register at 0x0000000009080000`). Whether a stop is then seen is open, see [Google Cloud C4A](#google-cloud-c4a) |
+| PCI | ECAM at 0x3f000000, buses 0 to 15; gVNIC `1ae0:0042` revision 3 at 00:00.0 with both BARs assigned (registers 0x10200000, doorbells 0x10100000, 1 MiB); the boot disk is an NVMe function `1ae0:001f` |
+| interrupt controller | an ITS in the MADT (translation register 0x08090040); 9 MSI-X vectors on the gVNIC function |
+| gVNIC queue formats | option ids 3, 4, 5, 6, 9, 10, 11, 14: GQI-QPL and DQO-RDA, not GQI-RDA or DQO-QPL. 4 TX and 4 RX queues, rings of 1024, 8 event counters, MTU 1460. Linux 6.1 on the same series runs DQO-RDA (`Driver is running with DQO RDA queue format`) |
+| firmware | no network protocols left behind (`SNP no, TCP4 no`); boots the GPT disk with one FAT32 EFI system partition from a Hyperdisk |
+| DHCP | answered at once: 10.128.0.2, mask 255.255.255.255, gateway 10.128.0.1 |
+
+Not seen yet: a model file read from the Hyperdisk, N4A and T2A, more
+than 4 cores.
 
 `8-facts.sh` of the scripts below starts an Arm Linux instance of the same
 cloud and saves its ACPI tables, the gVNIC function's configuration space
@@ -715,6 +721,13 @@ GQI-RDA, DQO-QPL, DQO-RDA that the device offers and that starts is used
 machinery). If that format starts and DHCP then gets no answer, the next
 one is tried. `gvnic=` in `LLM.CFG` names one format instead.
 
+On C4A that order picks GQI-QPL, which works there, while Linux picks
+DQO-RDA from the same two. DQO-RDA is the format every Linux guest uses on
+that host and the only one some newer machine types offer, so it is the
+one more likely to stay; it is also the one that depends on the MSI-X
+arrangement below, which has not run on Arm. The order stays as it is until
+a boot with `gvnic=dqo-rda` has shown that DQO-RDA works here.
+
 | | from | |
 |---|---|---|
 | reset and admin queue through the page register, 64 commands in one page, polled event counter | iPXE; `gve.rst` | read |
@@ -724,15 +737,13 @@ one is tried. `gvnic=` in `LLM.CFG` names one format instead.
 | DQO receive doorbell moved in steps of 8 buffers | Linux (`GVE_RX_BUF_THRESH_DQO`: "HW requires this value to be at least 8"); iPXE moves it by one | read |
 | the device reset under the driver (live migration): checked once a second, queues rebuilt | iPXE's watchdog | read |
 | MTU from the device descriptor; TCP segment size follows it | Linux | read. Google's networks default to an MTU of 1460 (from memory) |
-| which formats C4A, N4A and T2A offer | | **not known**. iPXE reports types that offer DQO-RDA only |
+| which formats a machine type offers | | C4A: GQI-QPL and DQO-RDA (seen). N4A, T2A: **not known**. iPXE reports types that offer DQO-RDA only |
 
 ### Google Cloud scripts (`scripts/baremetal/gcp/`)
 
 Run from a workstation with `gcloud`; defaults in `config.sh`
 (`CLOUDSDK_CONFIG`, `PROJECT`, `ZONE`, `BUCKET`, `NETWORK`, `HELPER_TYPE`).
-Names of what exists are kept in `.state/`, results in `out/`. Apart from
-`0-check.sh` and `1-upload-source.sh`, which have run against the real
-project, they have been run against a stand-in for `gcloud` only.
+Names of what exists are kept in `.state/`, results in `out/`.
 
     cd scripts/baremetal/gcp
     ./0-check.sh c4a-standard-4                        # changes nothing: account, APIs, network, machine type, quota
@@ -761,13 +772,20 @@ project, they have been run against a stand-in for `gcloud` only.
   35.235.240.0/20, the range IAP TCP forwarding connects from, to the HTTP
   port of the instance's network tag. `EXTERNAL_IP=1` gives an external
   address instead and opens the port to the workstation's address only.
-- `5-http-test.sh` and `7-stop.sh` open `gcloud compute start-iap-tunnel`
-  to `localhost:18080` (`TUNNEL_PORT`) and close it again. The account
-  needs `iap.tunnelInstances.accessViaIAP` (in
-  `roles/iap.tunnelResourceAccessor`; believed to be in Owner too), and the
-  IAP API may have to be enabled; `0-check.sh` says whether it is. If the
-  tunnel does not open, gcloud's message is printed and the network lines
-  of the serial console are shown instead.
+- `5-http-test.sh` and `7-stop.sh` reach the instance at its external
+  address if it has one, and otherwise open `gcloud compute
+  start-iap-tunnel` to `localhost:18080` (`TUNNEL_PORT`) and close it
+  again. IAP does not know a new instance for some seconds (error 4047, met
+  on the first run) and refuses while the guest does not listen (4003):
+  both are tried again for 2 minutes (`TUNNEL_WAIT`). The owner account of
+  the project could open the tunnel without further roles. If the tunnel
+  does not open, gcloud's message is printed and the network lines of the
+  serial console are shown instead.
+- `7-stop.sh` keeps a connection waiting on `/v1/internal/power/event`
+  while it stops the instance: the image's answer (`out/stop-event.json`)
+  is the record that it saw the request, the console's `power:` lines the
+  second source. Then it starts the instance and times the way back to
+  `/healthz`; through the tunnel that time includes IAP's delay.
 - `8-facts.sh TYPE` starts a stock Debian 12 arm64 instance with no
   external address and no service account whose startup script
   (`facts-startup.sh`, nothing installed) prints to the serial console: the
@@ -816,6 +834,24 @@ What the console shows, in order, and what a stop at each point means
 | `gvnic: the device was reset by the host; starting it again`, `gvnic: up again` | a live migration (or other reset) was survived |
 
 ## Verified on hardware
+
+### Google Cloud C4A
+
+us-central1-a, 2026-11-30, c4a-standard-4 (Axion, 4 vCPU), image made by
+`scripts/baremetal/gcp/1-prebuilt.sh` from a disk image of the model-free
+engine (`BM_ENGINE=echo`), the gVNIC driver as it is here and `power.s` as it
+was before it told the two buttons apart, no external address. One boot and one stop / start.
+
+| | |
+|---|---|
+| Boot | EL1, 4 cores, 16352 MiB free; PL011 console from the SPCR; listening 481 ms after the image's entry with `trace=1` (450 ms of it in the network card's bring-up and its trace lines) |
+| gVNIC | GQI-QPL on the first try, rings of 1024, MTU 1460; DHCP answered at once |
+| HTTP | after the stop and start, `/healthz` answered through an IAP tunnel 12 s after the start request |
+| `5-http-test.sh` | not passed: the tunnel was refused right after the instance was created (IAP error 4047), before the script tried again as it does now |
+| Stop request | not confirmed. `gcloud compute instances stop` took 17 s and the console afterwards had no `power: stop requested` line; the script had no connection waiting on `/v1/internal/power/event` then. The source the image found is the one the DSDT describes |
+| The inference engine, a model file, DQO-RDA | not run |
+
+### AWS
 
 AWS, us-west-2, 2026-11-30, real Qwen3-0.6B Q8_0 weights (643 MB), AMI built
 by `scripts/baremetal/` from commit c2b747b (the ENA driver as it is here).
@@ -1007,6 +1043,16 @@ measures speed.
   Hyperdisk, the disk layout), which queue formats an Arm machine type
   offers, whether the MSI-X arrangement makes a DQO device write its
   completions out on Arm, DHCP on Google's network, a live migration.
+- Google Cloud: one boot of the model-free engine on c4a-standard-4. Not
+  run there: the inference engine and a model read from a Hyperdisk; the
+  HTTP test as a whole; DQO-RDA (so whether the MSI-X arrangement makes a
+  DQO device write its completions out on Arm is still open); N4A and T2A;
+  a live migration; an instance with an external address. Not confirmed:
+  that the image sees a stop request. The sleep button bit of Google's
+  event register (a suspend request, presumably) is reported on the console
+  and not acted on. The helper path of the scripts (`2-make-image.sh`) has
+  not run; the others have met the real `gcloud` in the form before the
+  tunnel retry and the event waiter were added, and a stand-in since.
   Frames whose TCP checksum the sender left to its card (possible between
   two instances on one host) would be dropped; not looked into.
 - Azure: no VMBus / netvsc driver.
