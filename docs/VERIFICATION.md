@@ -197,7 +197,23 @@ The first boot on c7g.xlarge, of an earlier commit, stopped at the network card:
 | Stock `Qwen3-0.6B-Q8_0.gguf`, exact build and fast build with `il16sdot` | same stdout and logits as the `.asmbin` made from it by `scripts/gguf_to_asmbin.py`; tokenizer tables byte-identical with the project's export of the model; the weights differ from that export's ([MODELS.md](MODELS.md#gguf)) |
 | `--pretok` with the Qwen3 vocabulary, 47 chunks | the reference tokenizer's ids |
 
-On hardware: the bare-metal load step at commit a6fd4fb, c7g.xlarge ([BAREMETAL.md](BAREMETAL.md#load-step)). Not on hardware: the Linux binary with the loader (start-up time, resident size, NUMA placement on Graviton5), any GGUF file, `--pretok`, the native suites (`test-a64-native`; an existing golden tarball still fits, the RSS and NUMA tests changed but not their models).
+At that commit, on hardware: the bare-metal load step at commit a6fd4fb, c7g.xlarge ([BAREMETAL.md](BAREMETAL.md#load-step)). Not on hardware: the Linux binary with the loader (start-up time, resident size, NUMA placement on Graviton5), any GGUF file, `--pretok`, the native suites (`test-a64-native`; an existing golden tarball still fits, the RSS and NUMA tests changed but not their models).
+
+## Q4_K_M files, format version 4, pre-tokenizer in both engines
+
+2026-11-30, commit fb6919b (three test scripts as of b13b15d, which only moves their temporary files), x86-64 host, A64 binaries under `qemu-aarch64 -cpu max`, the image under `qemu-system-aarch64`. The x86 recordings are made by this commit's x86 engine, so they carry the pre-tokenizer's token ids.
+
+| | result |
+|---|---|
+| `test-e2e-a64` (381 cases), `test-q35-e2e-a64` | byte-identical with the x86 recordings |
+| `test-fast-e2e-a64`, `test-q35-fast-a64`, `test-kernels-a64`, `test-fast-a64`, `test-rt-a64`, `test-q35-rt-a64`, `test-numa-a64`, `test-rss-a64`, `test-q4-a64` (with `test-q4-v4-a64`), `test-worker-a64`, `test-q35-worker-a64`, `test-v3-cross`, `test-tune-a64`, `test-repack-e2e-a64`, `test-cpus-a64`, `test-bigfile`, `test-server`, `test-q35-server`, `check-a64-clang` | pass |
+| `test-gguf-a64` (Q8_0, Q4_K, Q6_K files against the reference conversion, a mixed file against the numpy forward pass, sixteen refusals), `test-pretok-a64` | pass |
+| x86: `test-q4`, `test-worker-x86`, `test-threads-x86`, `test-pretok-x86` (47 chunks with the Qwen3 vocabulary: the reference tokenizer's ids) | pass |
+| `test-export` (124 checks; Q4 files byte-identical with the exporter of upstream pull request #64, head cecd4bf), `test-compat` (120 checks, same pin) | pass |
+| `test-power-scan-a64`, `test-baremetal-a64` (with `test-gvnic-a64`, `test-hyperv-a64`, `test-baremetal-load-a64`) | pass |
+| `Qwen3-1.7B-Q4_K_M.gguf`, fast build, at commit c63c2f2 | answers the test prompt; logits against the numpy reference in [MODELS.md](MODELS.md#q4_k_m-files) |
+
+On hardware: the bare-metal load step at commits a6fd4fb and ae525e5, c7g.xlarge: an `.asmbin`, the stock Q8_0 GGUF and a Q4_K_M GGUF ([BAREMETAL.md](BAREMETAL.md#load-step)). Not on hardware or not run: the Linux binary with the loader (start-up time, resident size, NUMA placement on Graviton5); GGUF files under the Linux binary natively; the native suites (`test-a64-native`) since the loader, and they need a golden tarball made after the pre-tokenizer became the default (`make golden-pack` on x86; an older one fails `test-e2e-a64` on text prompts); the x86 engine with the pre-tokenizer on real weights; the real Qwen3.5-2B golden prompt (`verify_qwen35_real.sh`) since the pre-tokenizer became the default; version 4 files with real weights; upstream pull request #64 after cecd4bf; perplexity of a Q4_K_M file and any comparison with llama.cpp on one.
 
 ## Not tested
 
