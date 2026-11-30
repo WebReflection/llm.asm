@@ -73,6 +73,7 @@
         .equ    F_BADDB,        512             // a doorbell index outside the BAR
         .equ    F_EXTRAOPTS,    1024            // options the driver does not know
         .equ    F_BIGMSIX,      2048            // an MSI-X table larger than its BAR
+        .equ    F_RETRY,        4096            // the stack reports no answer: every other format in turn
         .equ    QPL_ENTRY,      16 + 64 * 8     // id, pages, copy of the list
         .equ    POSTED_MAX,     256
 
@@ -1286,6 +1287,17 @@ _start: ldr     x19, [sp]                       // argc
         mov     w0, #REC_RESULT
         mov     w1, #13
         bl      rec2
+        LDG     x9, m_flags
+        tst     x9, #F_RETRY
+        b.eq    52f
+51:     bl      gvnic_retry
+        mov     x22, x0
+        mov     w0, #REC_RESULT
+        mov     w1, #30                         // 30: gvnic_retry
+        mov     w2, w22
+        bl      rec2
+        cbz     x22, 51b
+52:
         // DQO with room in the completion ring: the other completion types too
         LDG     x9, m_format
         cmp     x9, #3
@@ -1444,6 +1456,8 @@ modes:  MODE    "gqi-qpl",   0x08, 1024, 1024, 0
         MODE    "small-dqo", 0x10, 32, 64, 0
         MODE    "fallback",  0x18, 512, 512, F_REFUSE_GQI
         MODE    "forced",    0x9C, 512, 512, F_FORCE
+        MODE    "retry",     0x9C, 512, 512, F_RETRY
+        MODE    "retry-one", 0x08, 256, 256, F_RETRY
         MODE    "reset-gqi", 0x08, 256, 256, F_HOSTRESET
         MODE    "reset-dqo", 0x10, 512, 256, F_HOSTRESET
         MODE    "stale",     0x08, 256, 256, F_STALE

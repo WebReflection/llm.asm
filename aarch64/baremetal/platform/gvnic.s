@@ -29,8 +29,9 @@
 // here. Order of preference, as [ipxe]: GQI-QPL, GQI-RDA, DQO-QPL, DQO-RDA.
 // The GQI formats come first because a polled driver gets their completions
 // without any interrupt machinery. A format that fails to start is followed
-// by the next one offered (after a device reset). LLM.CFG gvnic= names one
-// format and skips the choice.
+// by the next one offered (after a device reset), and so is one that starts
+// but brings nothing back from the network (gvnic_retry, called by net.s when
+// DHCP gets no answer). LLM.CFG gvnic= names one format and skips the choice.
 //
 // Buffers are a fixed set in every format (TX_FILL and RX_FILL of BUF_SIZE
 // bytes, frames copied in and out), so the four formats differ only in the
@@ -151,10 +152,11 @@
         .equ    G_RX_QBASE,     360
         .equ    G_TX_TAGS,      368             // free buffer numbers, 64 bytes each
         .equ    G_RX_TAGS,      432
-        .equ    G_SIZE,         496
+        .equ    G_RUNG,         496             // place of the running format in gv_order
+        .equ    G_SIZE,         504
 
         .text
-        .global gvnic_probe, gvnic_start, gvnic_tx, gvnic_rx, gvnic_mac, g_gv
+        .global gvnic_probe, gvnic_start, gvnic_tx, gvnic_rx, gvnic_retry, gvnic_mac, g_gv
 
 // TRACE "text", reg: when trace=1, print "gvnic: text <hex>"
 .macro  TRACE text, reg
@@ -1344,6 +1346,107 @@ gv_watch:
         .ltorg
 
 // ----------------------------------------------------------------------------
+// gv_ladder(x0 = first rung of gv_order to try) -> 0 with queues running, 1
+// if no format from that rung on is offered (the device is then left as it
+// was) or none of them started. An attempt after the first resets the device.
+// ----------------------------------------------------------------------------
+        .type gv_ladder, %function
+gv_ladder:
+        ENTER
+        mov     x25, x0                         // rung
+        ADRL    x24, gv_order
+        ldr     x26, [x19, #G_APROD]            // commands since the hand-over: a reset is due before more
+5:      cmp     x25, #4
+        b.lo    51f
+        mov     x0, #1
+        b       9f
+51:     add     x9, x24, x25, lsl #1
+        ldrb    w27, [x9]                       // option id
+        ldrb    w28, [x9, #1]                   // mode
+        ldr     x9, [x19, #G_FORCE]
+        cbz     x9, 52f
+        sub     x9, x9, #1
+        cmp     x9, x28
+        b.ne    7f
+        b       6f
+52:     ldr     x9, [x19, #G_OPTS]
+        mov     x10, #OPT_FORMATS
+        tst     x9, x10
+        b.ne    53f
+        cbnz    x25, 7f                         // nothing offered: the original format only
+        b       6f
+53:     lsr     x9, x9, x27
+        tbz     x9, #0, 7f
+6:      cmp     x26, #1                         // only DESCRIBE so far: nothing to undo
+        b.ls    61f
+        str     xzr, [x19, #G_UP]
+        bl      gv_reset
+        cbnz    x0, 62f
+        bl      gv_admin_enable
+61:     mov     x26, #2
+        str     x28, [x19, #G_MODE]
+        str     x25, [x19, #G_RUNG]
+        TRACE   "queue format tried (0 GQI-RDA, 1 GQI-QPL, 2 DQO-RDA, 3 DQO-QPL)", x28
+        bl      gv_up
+        cbz     x0, 8f
+        SAY     "queue format did not start (0 GQI-RDA, 1 GQI-QPL, 2 DQO-RDA, 3 DQO-QPL):", x28
+        b       7f
+62:     SAY     "FAILED: the device did not come out of reset", xzr
+        mov     x0, #1
+        b       9f
+7:      add     x25, x25, #1
+        b       5b
+8:      KPUTS   "gvnic: up, queue format "
+        ADRL    x9, gv_names
+        ldr     x0, [x9, x28, lsl #3]
+        bl      kputs
+        KPUTS   ", MTU "
+        LDG     x0, g_nic_mtu
+        bl      kputu
+        KPUTS   ", ring entries TX "
+        ldr     x0, [x19, #G_TX_N]
+        bl      kputu
+        KPUTS   " RX "
+        ldr     x0, [x19, #G_RX_N]
+        bl      kputu
+        KPUTS   "\n"
+        mov     x0, #0
+9:      LEAVE
+        .size gv_ladder, . - gv_ladder
+
+// ----------------------------------------------------------------------------
+// gvnic_retry(): NIC interface entry, called when the card started and then
+// nothing came back from the network. -> 0 if the next queue format the
+// device offers is running instead, 1 if there is none (or gvnic= named one).
+// ----------------------------------------------------------------------------
+        .type gvnic_retry, %function
+gvnic_retry:
+        stp     x29, x30, [sp, #-32]!
+        mov     x29, sp
+        str     x19, [sp, #16]
+        ADRL    x19, g_gv
+        mov     x0, #1
+        ldr     x9, [x19, #G_FORCE]
+        cbnz    x9, 9f
+        ldr     x9, [x19, #G_UP]
+        cbz     x9, 9f
+        KPUTS   "gvnic: nothing received in this queue format; trying the next one offered\n"
+        ldr     x0, [x19, #G_RUNG]
+        add     x0, x0, #1
+        bl      gv_ladder
+        cbz     x0, 9f
+        ldr     x9, [x19, #G_UP]
+        cbz     x9, 1f
+        KPUTS   "gvnic: no other queue format is offered\n"
+        b       2f                              // the one that was running stays
+1:      KPUTS   "gvnic: FAILED: no other queue format started; the network is down\n"
+2:      mov     x0, #1
+9:      ldr     x19, [sp, #16]
+        ldp     x29, x30, [sp], #32
+        ret
+        .size gvnic_retry, . - gvnic_retry
+
+// ----------------------------------------------------------------------------
 // gvnic_start(x0 = register BAR, x1 = doorbell BAR, x2 = its size or 0)
 //   -> 0 when the card can send and receive, 1 otherwise (reason printed)
 // ----------------------------------------------------------------------------
@@ -1420,64 +1523,12 @@ gvnic_start:
         SAY     "options offered (bit 2 GQI-RDA, 3 GQI-QPL, 4 DQO-RDA, 7 DQO-QPL)", x1
         bl      gv_alloc
         cbnz    x0, .Lfail
-
-        // ---- the first format that starts ----
-        ADRL    x24, gv_order
-        mov     x25, #0                         // rung
-        mov     x26, #0                         // attempts made
-5:      cmp     x25, #4
-        b.lo    51f
+        mov     x0, #0                          // the first format that starts
+        bl      gv_ladder
+        cbz     x0, 9f
+        ldr     x1, [x19, #G_OPTS]
         SAY     "FAILED: no queue format started; options offered", x1
         b       .Lfail
-51:     add     x9, x24, x25, lsl #1
-        ldrb    w27, [x9]                       // option id
-        ldrb    w28, [x9, #1]                   // mode
-        ldr     x9, [x19, #G_FORCE]
-        cbz     x9, 52f
-        sub     x9, x9, #1
-        cmp     x9, x28
-        b.ne    7f
-        b       6f
-52:     ldr     x9, [x19, #G_OPTS]
-        mov     x10, #OPT_FORMATS
-        tst     x9, x10
-        b.ne    53f
-        cbnz    x25, 7f                         // nothing offered: the original format only
-        b       6f
-53:     lsr     x9, x9, x27
-        tbz     x9, #0, 7f
-6:      cbz     x26, 61f
-        bl      gv_reset                        // undo the half-made attempt
-        cbnz    x0, 62f
-        bl      gv_admin_enable
-61:     add     x26, x26, #1
-        str     x28, [x19, #G_MODE]
-        TRACE   "queue format tried (0 GQI-RDA, 1 GQI-QPL, 2 DQO-RDA, 3 DQO-QPL)", x28
-        bl      gv_up
-        cbz     x0, 8f
-        SAY     "queue format did not start (0 GQI-RDA, 1 GQI-QPL, 2 DQO-RDA, 3 DQO-QPL):", x28
-        b       7f
-62:     SAY     "FAILED: the device did not come out of reset", xzr
-        b       .Lfail
-7:      add     x25, x25, #1
-        ldr     x1, [x19, #G_OPTS]
-        b       5b
-8:      KPUTS   "gvnic: up, queue format "
-        ADRL    x9, gv_names
-        ldr     x0, [x9, x28, lsl #3]
-        bl      kputs
-        KPUTS   ", MTU "
-        LDG     x0, g_nic_mtu
-        bl      kputu
-        KPUTS   ", ring entries TX "
-        ldr     x0, [x19, #G_TX_N]
-        bl      kputu
-        KPUTS   " RX "
-        ldr     x0, [x19, #G_RX_N]
-        bl      kputu
-        KPUTS   "\n"
-        mov     x0, #0
-        b       9f
 .Lnomem:
         SAY     "FAILED: out of memory", xzr
 .Lfail: str     xzr, [x19, #G_UP]

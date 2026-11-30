@@ -101,13 +101,14 @@ NAMES = {1: "GQI-RDA", 2: "GQI-QPL", 3: "DQO-RDA", 4: "DQO-QPL"}      # CONFIGUR
 OPTION = {1: 2, 2: 3, 3: 4, 4: 7}                                      # format -> option id
 PREFERENCE = [2, 1, 4, 3]
 (F_NOITS, F_NOMSIX, F_REFUSE_GQI, F_HOSTRESET, F_STALE, F_FORCE, F_NODEV, F_BADOPTS, F_REFUSE_ALL, F_BADDB,
- F_EXTRAOPTS, F_BIGMSIX) = (1 << i for i in range(12))
+ F_EXTRAOPTS, F_BIGMSIX, F_RETRY) = (1 << i for i in range(13))
 # name: options offered, TX ring, RX ring, flags -- the table `modes` of gvnic_mock.s
 MODES = {
     "gqi-qpl": (0x08, 1024, 1024, 0), "none": (0x00, 256, 512, 0), "gqi-rda": (0x04, 1024, 1024, F_EXTRAOPTS),
     "dqo-rda": (0x10, 512, 1024, F_EXTRAOPTS), "dqo-qpl": (0x80, 512, 512, 0), "all": (0x9C, 1024, 1024, 0),
     "small-gqi": (0x08, 64, 64, 0), "small-dqo": (0x10, 32, 64, 0), "fallback": (0x18, 512, 512, F_REFUSE_GQI),
-    "forced": (0x9C, 512, 512, F_FORCE), "reset-gqi": (0x08, 256, 256, F_HOSTRESET),
+    "forced": (0x9C, 512, 512, F_FORCE), "retry": (0x9C, 512, 512, F_RETRY), "retry-one": (0x08, 256, 256, F_RETRY),
+    "reset-gqi": (0x08, 256, 256, F_HOSTRESET),
     "reset-dqo": (0x10, 512, 256, F_HOSTRESET), "stale": (0x08, 256, 256, F_STALE),
     "noits": (0x10, 512, 512, F_NOITS), "nomsix": (0x10, 512, 512, F_NOMSIX), "bigmsix": (0x10, 512, 512, F_BIGMSIX), "badopts": (0x08, 256, 256, F_BADOPTS),
     "nodev": (0x08, 256, 256, F_NODEV), "refused": (0x9C, 256, 256, F_REFUSE_ALL), "badring": (0x08, 1000, 256, 0),
@@ -138,7 +139,7 @@ def be32(v):
 
 
 def plan(mode):
-    """What the driver should do: (probe result, formats tried, the one that runs or None)."""
+    """What the driver should do: (probe result, [(format tried, both queues created)], the one that runs or None)."""
     opts, txn, rxn, flags = MODES[mode]
     if flags & F_NODEV:
         return 1, [], None
@@ -150,13 +151,15 @@ def plan(mode):
         tries = [f for f in PREFERENCE if opts >> OPTION[f] & 1]
     else:
         tries = [2]
-    tried = []
+    tried, final = [], None
     for f in tries:
-        tried.append(f)
         refused = flags & F_REFUSE_ALL or (flags & F_REFUSE_GQI and f < 3) or flags & F_BADDB
+        tried.append((f, not refused))
         if not refused:
-            return 0, tried, f
-    return 2, tried, None
+            final = f
+            if not flags & F_RETRY:             # with F_RETRY the stack sends the driver on to the next
+                break
+    return (0 if final else 2), tried, final
 
 
 class Queues:
@@ -246,9 +249,9 @@ def check(mode, blob, err):
         want_cmds = [["describe"], ["describe"], ["describe"]]
     else:
         want_cmds = [["describe"]]
-        for k, f in enumerate(tried):
+        for k, (f, whole) in enumerate(tried):
             cmds = [("configure", f)] + ([("register", f), ("register", f)] if f in (2, 4) else []) + [("tx", f)]
-            if f == final:
+            if whole:
                 cmds.append(("rx", f))
             if k == 0:
                 want_cmds[0] += cmds
@@ -485,6 +488,10 @@ def check(mode, blob, err):
         need(q.rearm[0] == q.rearm[1] and q.rearm[0] >= 3, "DQO interrupt re-arm writes: %s" % q.rearm)
     else:
         need(q.rearm == [1, 1], "GQI interrupt doorbell writes: %s" % q.rearm)
+    if flags & F_RETRY:                         # one success per further format, then "no other"
+        need([v for k, v in results if k == 30] == [0] * (len(tried) - 1) + [1], "gvnic_retry results: %s"
+             % [v for k, v in results if k == 30])
+        need("no other queue format is offered" in text, "console after the last gvnic_retry")
     if flags & F_BADOPTS:
         need("option list runs past the descriptor" in text, "the overrunning option list went unnoticed")
     return n + 8
@@ -510,7 +517,7 @@ def main():
             need(r.returncode == 0, "exit %d" % r.returncode)
             n = check(mode, r.stdout, r.stderr)
             rc, tried, final = plan(mode)
-            how = " -> ".join(NAMES[f] for f in tried) or "-"
+            how = " -> ".join(NAMES[f] for f, _ in tried) or "-"
             print("ok   gvnic %-9s %5d checks (%s%s)" % (mode, n, how, "" if final else "; probe returns %d" % rc))
         except (Bad, IndexError, KeyError, struct.error) as e:
             print("FAIL gvnic %s: %s" % (mode, e))

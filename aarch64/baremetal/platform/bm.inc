@@ -182,7 +182,8 @@
 .equ    NICD_RX,        16
 .equ    NICD_MAC,       24
 .equ    NICD_NAME,      32
-.equ    NICD_SIZE,      40
+.equ    NICD_RETRY,     40              // or 0
+.equ    NICD_SIZE,      48
 .equ    NIC_MTU_BUF,    2048            // buffer size for one frame
 
 // --- TCP connection record (tcp.s); T_APP.. belongs to the application ---

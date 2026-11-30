@@ -10,13 +10,17 @@
 // Drivers are polled; none uses interrupts. nic_init tries each driver of
 // nic_drivers in turn. To add a card: write the four entries in a new file
 // and add one line to nic_drivers.
+//
+// A driver with more than one way to run its card may add
+//   retry()             called when the card started but no answer came from
+//                       the network: start it another way -> x0 = 0 if done
 // ============================================================================
 
         .include "bm.inc"
 
         .text
         .global nic_init, nic_tx, nic_rx, g_nic_mac, g_nic_name, g_nic_trace
-        .global g_nic_sent, g_nic_rcvd, g_nic_mtu
+        .global g_nic_sent, g_nic_rcvd, g_nic_mtu, nic_retry
 
 // nic_init() -> x0 = 0 if a card is up. A probe returns 0 (up), 1 (no such
 // card) or 2 (found but not started; it has printed why).
@@ -71,13 +75,22 @@ nic_rx: stp     x29, x30, [sp, #-16]!
 1:      ldp     x29, x30, [sp], #16
         ret
 
+// nic_retry() -> x0 = 0 if the driver restarted its card in another way
+nic_retry:
+        LDG     x9, g_nic
+        ldr     x9, [x9, #NICD_RETRY]
+        cbz     x9, 1f
+        br      x9
+1:      mov     x0, #1
+        ret
+
         .section .data
         .balign 8
 nic_drivers:
-        .quad   ena_probe, ena_tx, ena_rx, ena_mac, s_ena_name
-        .quad   gvnic_probe, gvnic_tx, gvnic_rx, gvnic_mac, s_gvnic_name
-        .quad   virtio_net_probe, virtio_net_tx, virtio_net_rx, virtio_net_mac, s_virtio
-        .quad   netvsc_probe, netvsc_tx, netvsc_rx, netvsc_mac, s_netvsc
+        .quad   ena_probe, ena_tx, ena_rx, ena_mac, s_ena_name, 0
+        .quad   gvnic_probe, gvnic_tx, gvnic_rx, gvnic_mac, s_gvnic_name, gvnic_retry
+        .quad   virtio_net_probe, virtio_net_tx, virtio_net_rx, virtio_net_mac, s_virtio, 0
+        .quad   netvsc_probe, netvsc_tx, netvsc_rx, netvsc_mac, s_netvsc, 0
         .quad   0
 // largest IP packet the network carries; a driver that learns a smaller one
 // from its device stores it here in probe (TCP derives its segment size)

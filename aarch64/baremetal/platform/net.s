@@ -115,6 +115,8 @@ net_start:
         LDG     x0, g_nic_rcvd
         bl      kputu
         KPUTS   "\n"
+        bl      nic_retry                       // a card with another way to run: once more
+        cbz     x0, .Ldhcp
         b       .Lfail
 .Lup:   mov     w0, #BOOT_DHCP
         bl      boot_mark
