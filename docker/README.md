@@ -153,7 +153,7 @@ docker run --rm --cpus=4 asm-llm:latest-eval -p "Hello" -n 64   # 3 threads
 Arguments after the image name go to the engine (`-m /model/model.asmbin` is
 already set). Its statistics go to stderr; on arm64 the decode line ends with
 the kernel chosen at startup, and `--kernel <name>` forces one (see the
-[top-level README](../README.md#kernel-selection)).
+[docs/USAGE.md](../docs/USAGE.md#kernel-selection)).
 
 ## Threads and `--cpus`
 
@@ -182,8 +182,8 @@ Graviton with a short prompt:
 | weight copy (kernels `il16sdot` / `il8mmla`, or the NUMA copy) | 849 MB (787 MB on Graviton5) |
 
 Which case applies follows from the kernel table in the
-[top-level README](../README.md#kernel-selection): Graviton2 and Apple never
-copy; Graviton3 copies up to 8 threads; Graviton4 always; Graviton5 at 1-2
+[docs/USAGE.md](../docs/USAGE.md#kernel-selection): Graviton2 copies
+up to 16 threads; Graviton3, Graviton4 and Apple always; Graviton5 up to 4
 threads (`il16sdot`) and from 3 threads (NUMA copy). The x86 engine makes no
 copy. The copy also adds load time: 0.18-0.37 s instead of 0.08-0.15 s for a
 16-token run.
@@ -193,9 +193,9 @@ The KV cache is an anonymous mapping sized for the full context (`-c`,
 resident as the context fills, so a long conversation adds up to that much
 to the numbers above.
 
-Larger models (estimates, not measured: the mapped file, plus the KV cache
-at the default context of 2048, plus the embedding again when the weights
-are copied):
+Larger models (estimates: the mapped file, plus the KV cache at the default
+context of 2048, plus the embedding again when the weights are copied;
+measured short-prompt figures are in [docs/MODELS.md](../docs/MODELS.md)):
 
 | model | no copy, short prompt | no copy, full context | with copy, full context |
 |---|---:|---:|---:|

@@ -35,7 +35,7 @@ create one service per family.
 
 Left as a parameter. Measured decode throughput per generation (1 thread,
 16 threads, best thread count) is in the
-[top-level README](../../README.md#aarch64-vs-llamacpp); `make bench-a64`
+[docs/BENCHMARKS.md](../../docs/BENCHMARKS.md); `make bench-a64`
 (ARM) or the x86 binary's own timing lines measure other sizes. On the
 `.16xlarge` instances measured, one engine peaked at 32-48 threads
 (Graviton2-4) and at 16 threads (Graviton5), not at 64. Running more than

@@ -1,0 +1,148 @@
+# Verification
+
+What was run, where, when, and with what result. The last section, [Not tested](#not-tested), is the single list of gaps for the whole repository.
+
+The checks compare the engines with each other: the A64 exact mode and the x86 engine give byte-identical output, and fast mode is checked against exact mode. Comparisons against Python and PyTorch references are upstream's and are documented upstream. The test targets named here are described in [TESTING.md](TESTING.md).
+
+Machines:
+
+| Name | Machine |
+|---|---|
+| Graviton2, 3, 4, 5 | AWS c6g, c7g, c8g, c9g; instance size given per section |
+| EPYC | AWS c7a.4xlarge, AMD EPYC 9R14 |
+| M5 | Apple M5 MacBook, Linux arm64 VM under Docker Desktop |
+| development host | x86-64, 2 cores, AVX2; A64 binaries under `qemu-aarch64 -cpu max` |
+
+## Qwen3-0.6B, before merging upstream 47808f6
+
+Code as it was before merging upstream 47808f6, when the default thread count was all usable CPUs.
+
+| Check | Where | Date | Result |
+|---|---|---|---|
+| Same output across machines: exact mode against the x86 engine, real model, 1, 8 and 16 threads, greedy and with `--temp 0.8 --seed 7` | Graviton2, 3, 4, 5 (exact mode); EPYC (x86 engine, natively and inside the amd64 image) | 2026-11-29 | same bytes |
+| Fast mode: all five kernels at 1, 8 and 64 threads, NUMA copy on and off | every chip tested | 2026-11-29 | identical bytes (30-36 combinations per chip) |
+| x86 references recorded on the EPYC against those recorded on the development host | EPYC | 2026-11-29 | match: all 246 stdout files, all 65 logit dumps, all models |
+| `make test-a64-native`, with `HOME` unset as under cloud-init | Graviton2, 3, 4, 5; M5 | 2026-11-29 | all twelve suites pass (`kernels`, `cpus`, `e2e`, `fast`, `rt`, `numa`, `tune`, `repack-e2e`, `tp-stress`, `worker`, `rss`, `server`). On Graviton2 the `il8mmla` kernel and the smmla builds are skipped (no i8mm). The checks that need qemu (`-strace`, hiding i8mm) skip natively |
+| x86 targets `test-math`, `scripts/test_math.py`, `test-threads-x86`, `test-worker-x86`, `test-server-x86` | EPYC | 2026-11-29 | pass |
+| Server with the real model | EPYC | 2026-11-29 | answers a chat completion, streams, returns 400 on bad JSON |
+| CPU quota, engine under `systemd-run --scope -p CPUQuota=400%` | Graviton2, 3, 4, 5 | 2026-11-29 | picks 4 threads and runs at the `-t 4` speed (Graviton4: 128.6 vs 128.4 tok/s) |
+| CPU quota, server under the same scope | Graviton2, 3, 4, 5 | 2026-11-29 | passes `-t 4` |
+| CPU quota, x86 engine under the same scope | EPYC | 2026-11-29 | picks 4 threads |
+| arm64 eval image with `--cpus=4` | M5 | 2026-11-29 | picks 4 threads |
+| amd64 eval image with `--cpus=1` | EPYC | 2026-11-29 | picks 1 thread |
+| amd64 server image with `--cpus=4` | EPYC | 2026-11-29 | passes `-t 4` |
+| NUMA rule as shipped, `set_mempolicy` calls under strace | Graviton5 | 2026-11-29 | none at 1 and 2 threads, two from 3 threads up; 111 tok/s at 3 threads, 144 at 4, 242 at 8, 310 at 16 |
+| Image build for both platforms with `docker buildx`, and as one multi-arch OCI archive | Apple silicon Mac | 2026-11-29 | built; the archive's index lists linux/amd64 and linux/arm64 |
+| amd64 eval and server images loaded and run | EPYC | 2026-11-29 | uid 65532, read-only root filesystem, chat completion returns, health check healthy; eval output has the same sha256 as the native binaries |
+| arm64 images run | M5 | 2026-11-29 | run |
+| x86 engine on CPUs without AVX2/FMA/F16C | qemu CPU models Westmere, SandyBridge, IvyBridge | 2026-11-29 | exits with status 4 and one error line |
+
+## Qwen3-0.6B, after merging upstream 47808f6
+
+The same checks repeated on the same machine types the same day, with upstream's thread rule (one less than the usable CPUs, at most 32).
+
+| Check | Where | Date | Result |
+|---|---|---|---|
+| Output hashes | Graviton2, 3, 4, 5; EPYC | 2026-11-29 | identical |
+| Native A64 suites | Graviton2, 3, 4, 5; M5 | 2026-11-29 | pass, except one kernel-selection test case on the Gravitons: the case took `-t 0` to mean one thread, a fault in the test. The corrected suite passed natively on the M5 only |
+| x86 targets | EPYC | 2026-11-29 | pass |
+| CPU quota of 400% | Graviton2, 3, 4, 5 | 2026-11-29 | 3 threads (Graviton4: 100 tok/s); the server passes `-t 3` |
+| No CPU limit, 64-vCPU instance | Graviton2 / 3 / 4 / 5 | 2026-11-29 | the engine picks 32 threads: 200 / 265 / 349 / 327 tok/s |
+
+## Qwen3-1.7B and 4B, synthetic shapes
+
+The synthetic models are random-weight models with the 1.7B and 4B structure at reduced width: 36 layers, 32 query / 8 KV heads with a query width larger than `dim`, head_dim 128 with 28 layers, row lengths that are not multiples of 128.
+
+| Check | Where | Date | Result |
+|---|---|---|---|
+| Every suite of [TESTING.md](TESTING.md#a64-targets) with the 1.7B- and 4B-shaped synthetic models in the matrix | development host | not recorded | pass: byte-identical between the x86 engine and ARM exact mode and across all ARM fast kernels and thread counts |
+| `test-bigfile`: a model file larger than 4 GiB with its tensors above the 2^32-byte mark | development host | not recorded | pass |
+| `test-export` | development host only | not recorded | pass |
+| Full-size random-weight Qwen3-4B checkpoint (three BF16 shards, 8 GB), export and run | development host | not recorded | exports in 34 s with a peak RSS of 148 MB to a 4,283,449,344-byte file (the real tokenizer makes it 4,284,422,336); the x86 engine and ARM exact mode run it to the same bytes, and the five fast kernels and the NUMA copy to the same bytes as each other |
+
+## Qwen3-1.7B and 4B, real weights
+
+`scripts/verify_real_model.sh` is the procedure. The real Qwen3-4B v2 file is under 2^32 bytes, so files over 4 GiB are covered by `test-bigfile` only.
+
+| Check | Where | Date | Result |
+|---|---|---|---|
+| Exact mode against the x86 engine, Qwen3-0.6B, 1.7B and 4B, 48 tokens, 8 threads (exact mode also at 32 threads on the Gravitons) | Graviton2, 3, 4, 5; M5; EPYC | 2026-11-29 | same output |
+| Fast mode: every kernel, NUMA copy on and off | each Graviton | 2026-11-29 | same bytes as every other |
+| Published code: output hashes for all three models | Graviton2, 3, 4 (c6g, c7g, c8g `.4xlarge`), Graviton5 (c9g.16xlarge); EPYC | 2026-11-29 | the same hashes |
+| Published code: `make test-a64-native` with the `bigfile` suite added | Graviton2, 3, 4 (`.4xlarge`), Graviton5 (`.16xlarge`) | 2026-11-29 | thirteen suites pass; `export` needs a git checkout and is skipped from a source tarball |
+| Published code: x86 targets plus the over-4-GiB file test for the x86 engine | EPYC | 2026-11-29 | pass |
+| Inline scales in the interleaved copy: for all three models every kernel at 1 and 32 threads, NUMA copy on and off, against the plain kernel | Graviton2, 3, 4, 5 (`.16xlarge`) | 2026-11-29 | the plain kernel's bytes (48-60 combinations per chip, none differing) |
+| Inline scales: exact mode hashes | Graviton2, 3, 4, 5 (`.16xlarge`) | 2026-11-29 | the hashes recorded before |
+| Inline scales: native suites | Graviton2, 3, 4, 5 (`.16xlarge`) | 2026-11-29 | the thirteen suites pass |
+| Kernel table as shipped (changed after the inline-scale run, from its measurements): automatic choice at 1, 4, 5, 8, 9, 16, 17 and 32 threads, Qwen3-0.6B and 1.7B | Graviton2, 3, 4, 5 (`.8xlarge`) | 2026-11-29 | without `--kernel` the engine picks the table's kernel (the thresholds on each chip fall where the table puts them), runs at the forced kernel's speed, and gives the plain kernel's bytes |
+| Kernel table as shipped: native suites | Graviton2, 3, 4, 5 (`.8xlarge`) | 2026-11-29 | the thirteen suites pass |
+| Published arm64 eval images for the three models | M5 | 2026-11-29 | the native output hashes; the engine picks `il16sdot` |
+| Published amd64 eval images for the three models, pulled | EPYC | 2026-11-29 | the native output hashes |
+| Published amd64 server images for the three models, pulled | EPYC | 2026-11-29 | each answered a chat completion (uid 65532, read-only root) |
+
+## Qwen3.5, test suites on synthetic models
+
+Synthetic random-weight `.asmbin` v3 models of four shapes (among them the Qwen3.5-2B layer pattern at a quarter of its width), fp16 and fp32 scales. Shapes and per-suite details: [aarch64/DESIGN.md](../aarch64/DESIGN.md), "Verified, and how".
+
+| Check | Where | Date | Result |
+|---|---|---|---|
+| ARM exact mode against the x86 Qwen3.5 build: 164 invocations (stdout, stderr, exit codes, logit dumps; chat sessions, thread counts 1 to 64, 27 broken model files) | development host only | 2026-11-29 | byte for byte |
+| Fast mode: each of the five kernels and the default choice, NUMA copy off and on, against the plain V19 kernel on all 164 invocations | development host only | 2026-11-29 | the same bytes; fast against exact is within the logit bound of the Qwen3 suites |
+| x86 engine, ARM exact and ARM fast against a numpy implementation of the model (`scripts/qwen35/ref_asmbin.py`) | development host only | 2026-11-29 | agree to 1e-5 of the logit range on prompts of every model (6e-8 to 1e-7 observed), and within the rounding-flip level on the others |
+| New math kernels (sigmoid gate, scaling, the causal conv step, the DeltaNet head update), x86 against ARM, 1,020 golden-vector cases with zeros, denormals and other edge values | development host only | 2026-11-29 | byte-identical |
+| Exporter against the upstream exporter that defined the format, fabricated checkpoint, single file or shards | development host only | 2026-11-29 | the same v3 bytes |
+| Worker protocol suite and HTTP front end on v3 models, both engines | development host only | 2026-11-29 | pass |
+| Qwen3 suites on the changed ARM code; default x86 binaries | development host only | 2026-11-29 | suites pass; binaries unchanged, byte for byte |
+| `scripts/verify_qwen35_real.sh` on synthetic models, with a golden file written by the numpy reference | development host only | 2026-11-29 | ran |
+
+## Qwen3.5-2B, real weights
+
+Commit fcaed45; the engine sources have not changed since. The export is 2,015,746,176 bytes (sha256 in [MODELS.md](MODELS.md#qwen35)). FINGERPRINT line: `8682a95ab8473ad552775b953f46c23b7490332c939fda80ccd1a055ab4c32b6`.
+
+| Check | Where | Date | Result |
+|---|---|---|---|
+| `scripts/verify_qwen35_real.sh`, exact mode and fast mode: prompt token ids, generated ids and the 16 step-by-step ids of `golden_2b.json`, the golden top-1, thread counts | M5; Graviton2, 3, 4, 5 (c6g / c7g / c8g / c9g `.16xlarge`) | 2026-11-29 | all six checks pass in both modes on each machine |
+| FINGERPRINT line | Graviton2, 3, 4, 5; M5 | 2026-11-29 | the same on all five |
+| Exact against fast mode, stdout hashes on the five prompts | M5 | 2026-11-29 | the same |
+| Every kernel at 1 and 32 threads, NUMA copy on and off, against the plain kernel | each Graviton | 2026-11-29 | the plain kernel's bytes (16-20 combinations per chip, none differing) |
+| Qwen3-0.6B hashes on the same code | each Graviton | 2026-11-29 | unchanged |
+| Decode speed against llama.cpp | Graviton2, 3, 4, 5; M5 | 2026-11-29 | [BENCHMARKS.md](BENCHMARKS.md#graviton-and-apple-m5-qwen35-2b) |
+| `make test-a64-native`, published code | Graviton2, 3, 4, 5 (c6g / c7g / c8g / c9g `.4xlarge`) | 2026-11-30 | the thirteen Qwen3 suites and the six Qwen3.5 suites pass (`export` is skipped from a source tarball; the `il8mmla` cases are skipped on Graviton2, which has no i8mm) |
+| `scripts/verify_qwen35_real.sh`, published code | Graviton2, 3, 4, 5 (`.4xlarge`) | 2026-11-30 | passes, same FINGERPRINT |
+| Server on the real Qwen3.5-2B model | each Graviton (`.4xlarge`) | 2026-11-30 | answers a single question and a multi-turn chat |
+| x86 targets and the Qwen3.5 worker and server tests | EPYC (c7a.4xlarge) | 2026-11-30 | pass |
+| x86 Qwen3.5 Linux binary on the real weights | EPYC (c7a.4xlarge) | 2026-11-30 | passes the six checks, prints the same FINGERPRINT as the ARM machines; its generated ids on the five prompts match the ARM results |
+
+## Not tested
+
+Deployment and platforms:
+
+- The ECS deployment in `deploy/aws/`: never applied to an AWS account.
+- Real pre-AVX2 x86 hardware: the CPU check was only exercised under qemu.
+- The amd64 image under x86 emulation on Apple silicon: with Docker Desktop the engine dies with SIGSEGV there. It runs on real x86.
+- Assemblers other than those used here: GNU binutils 2.41 and 2.42 and clang 18 for A64, nasm 2.16 for x86, and the Debian bookworm packages the Dockerfile installs.
+
+Threads, quotas and NUMA:
+
+- cgroup v1 hosts: the `/proc/self/cgroup` walk is covered there by tests with fake directory trees only.
+- Machines with more than two NUMA nodes: covered by tests with fake directory trees only.
+- The actual page placement of the NUMA copy: only the `set_mempolicy` calls were observed.
+- Kernel choice above 32 threads with the shipped table: the automatic choice was confirmed on 32-vCPU instances of Graviton2-5; 64 threads rest on the forced-kernel sweeps.
+- More than 64 CPUs in one process (the pool caps at 64 threads; the affinity buffer holds 8192 CPUs).
+
+Benchmarks:
+
+- Repeatability across days and across instances of the same type: every number in [BENCHMARKS.md](BENCHMARKS.md) is from one day and one instance per type.
+- Open: Graviton5 at two threads, forcing `il16sdot` measured 81.9 tok/s while the automatic choice (also `il16sdot`) measured 88.8; not explained beyond run-to-run variation.
+
+Qwen3.5:
+
+- The bare-metal Qwen3.5 kernel: it builds (`make os-qwen35`) but was not booted.
+- Qwen3.5-4B.
+- A v3 file over 4 GiB (`test-bigfile` covers v2).
+- `verify_export_qwen35.py` (the tensor-by-tensor check of the export), upstream's `ref_numpy.py` (they need torch / safetensors or the real files and 2B sizes) and `verify_qwen35.py` (KVM, bare-metal kernel, real weights) were not run.
+- Sampling with `--temp` on real weights.
+- NaN / Inf inputs to the four new math kernels, and overflow inside `conv4_step_avx2` and `deltanet_head_avx2`. Their golden vectors are finite and leave out the 1e30-class values, because inf - inf gives a default NaN whose sign differs between x86 and A64 (see [aarch64/DESIGN.md](../aarch64/DESIGN.md), "Exactness notes"); these kernels have no NaN mapping.
+- The Go front end's multi-message rendering for Qwen3.5 (system messages, earlier assistant turns): it follows the Qwen3 layout with the v3 ids. Only a single user message, with and without thinking, is compared with the CLI. It was not compared with the Hugging Face chat template.
+- The weight-page release test (`test-rss-a64`) and the pool stress driver with DeltaNet jobs: not run for v3.
+- The kernel table was not retuned for Qwen3.5, and the test suites use synthetic Qwen3.5 models only.

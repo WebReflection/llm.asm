@@ -693,8 +693,7 @@ Without `-t`, or with `-t 0`, both engines use upstream's automatic rule
 (66c4ed5): min(32, max(1, A - 1)), leaving one CPU free, where upstream's A is the
 CPU count of the affinity mask. This fork replaces A by the usable CPU count
 `U` ("Spin budget and usable CPUs"), i.e. caps it by the cgroup CPU quota.
-Both engines cap the result at 32 (upstream's cap; the A64 engine capped
-at 64 before the merge), so exact mode prints the same `threads=` as x86 on
+Both engines cap the result at 32 (upstream's cap), so exact mode prints the same `threads=` as x86 on
 any host. `docker run --cpus=4` gives 3 threads. `-t N` (N > 0) is clamped
 to [1, 64] with signed compares on both, and `threads=` prints the pool
 size. Usage line (both): `-t <threads>  Thread count (default: auto)`. The
@@ -716,8 +715,8 @@ x86 default under fake cgroup trees, `--cpus` and `taskset`.
   (one configuration from `TP_*` variables) and `test-tp-stress-a64-all`
   (preset). Hangs are caught by a watchdog THREAD (nanosleep, no signals: a
   signal would interrupt a stuck `futex_wait` and the re-check loop would
-  silently recover, which is how the first, SIGALRM-based watchdog hid a
-  planted missing-wake bug).
+  silently recover: a SIGALRM-based watchdog hides a planted missing-wake
+  bug).
 - `soak-a64`: e2e.py `soak`, see the e2e.py docstring.
 
 ## Exact and fast kernels (`A64_EXACT`, `Q8_VARIANT`)
@@ -827,15 +826,18 @@ objects (transformer.o, q8_bench.o) call them unconditionally.
 Layout: each group of 4 rows is K/32 blocks of 128 + 4*ss bytes (ss = 2 for
 fp16 scales, 4 for fp32). Block b holds its 128 weight bytes, chunk c
 (Q8T_IL = 8/16/32 bytes) of row r at (c*4+r)*IL, then the four rows' scales
-in the file format, row r at 128 + r*ss. The scales used to follow all
-weights of the group, at 4K. On Neoverse V1 with Qwen3-1.7B at one thread a
-profile then showed 62% of cycles stalled in the back end and 29% of the
-time on the scale load alone: a second memory stream that restarts in every
-group. With the scales next to their weights the kernel reads one stream
-(Graviton3, Qwen3-1.7B, one thread: 11.6 to 14.6 tok/s; output bytes
-unchanged). Software prefetch of the scale stream recovered about half of
-that, prefetching the weights further ahead nothing. The group stride is
-4 * row_stride. When M is not a multiple of
+in the file format, row r at 128 + r*ss. Storing the scales inline after
+each block's weights removes a second memory stream: the kernel reads one
+stream per group. The alternative layout, all scales after the group's
+weights (at 4K), is a second stream that restarts in every group; on
+Neoverse V1 with Qwen3-1.7B at one thread its profile shows 62% of cycles
+stalled in the back end and 29% of the time on the scale load alone, and
+llama.cpp is then faster at one thread on every ARM machine, by up to
+26-29% on Graviton3 with the larger models. Measured on one Graviton3 instance, Qwen3-1.7B, one thread:
+11.6 tok/s with the scales after the group, 14.6 inline, same output bytes.
+Software prefetch of a separate scale stream recovers about half of that
+difference, prefetching the weights further ahead nothing. The group stride
+is 4 * row_stride. When M is not a multiple of
 4, the last group is padded with zero rows; their outputs are computed and
 discarded. A range may start or end inside a group: the kernel computes the
 whole group and stores only the rows inside [r0, r1), so any [r0, r1) works.
@@ -1121,7 +1123,8 @@ check and counted. Observed worst case: 0.15 of the bound (A2), 0.20 (A5).
 
 ## Measured performance
 
-Measured on 2026-11-29, before merging upstream 47808f6.
+Measured on 2026-11-29, before merging upstream 47808f6. The tables for
+the shipped code are in [docs/BENCHMARKS.md](../docs/BENCHMARKS.md).
 
 Qwen3-0.6B Q8_0, decode tok/s, `-n 64`, greedy, 25-token prompt, default
 fast build with the automatic kernel; llama.cpp built from master the same
@@ -1143,7 +1146,7 @@ under Docker Desktop, 12 CPUs, 5 rounds, other work running on the host.
 253.5. x86 engine by thread count: 1 40.6, 2 78.5, 4 111.4, 8 113.0, 16
 103.4 (llama.cpp 32.1, 50.4, 86.4, 104.0, 104.3).
 
-Where llama.cpp is still faster: one thread on every ARM machine (Graviton2
+Where llama.cpp is faster in this run: one thread on every ARM machine (Graviton2
 3%, Graviton3 6%, Graviton4 even, Graviton5 1%, M5 4%), two threads on
 Graviton3 (67.6 against 72.1) and Graviton5 (88.8 against 90.3; Graviton2
 50.1 against 50.3 is within noise), four threads on Graviton3 (117.3 against
@@ -1183,8 +1186,7 @@ q_dim 4096 > dim), both engines:
   9728 are all multiples of 128, the synthetic shapes use K = 160 and 608
   to keep the tail paths covered. The activation buffer `q8_xq` holds
   Q8_MAX_K = 16384 values on both engines: enough for every Qwen3 up to 4B
-  (largest K 9728); larger K is now refused at load time instead of
-  overrunning the buffer.
+  (largest K 9728); larger K is refused at load time.
 - Thread pool: rows (x86 static ceil(M/N), A64 claim word with M < 2^23)
   and heads (32 for 4B) are 64-bit counts; M up to 151,936.
 - Copy table (`q8il.inc`, 1024 entries): 4 matrices per layer plus the LM
@@ -1194,13 +1196,13 @@ q_dim 4096 > dim), both engines:
   64-bit size (4B at the default context of 2048: 576 MiB together).
 - Worker protocol: no field depends on the model size beyond u32 vocab,
   context length and token ids.
-- Exporter: read only `model.safetensors`; wrote untied models as if
-  tied (the header flag was cleared but the engines ignored it); held whole
-  tensors and several float32 temporaries in memory (several GB for the 4B
-  embedding). Now: shards via each shard's own header (index file
-  optional and cross-checked), row-block streaming (peak RSS 148 MB for a
-  full-size 4B checkpoint), refusal of untied, non-Qwen3, rope-scaled,
-  sliding-window and out-of-limit configs. Output for 0.6B byte-identical.
+- Exporter: reads shards via each shard's own header (index file
+  optional and cross-checked); streams row blocks (peak RSS 148 MB for a
+  full-size 4B checkpoint) instead of holding whole tensors and float32
+  temporaries in memory (several GB for the 4B embedding); refuses untied,
+  non-Qwen3, rope-scaled, sliding-window and out-of-limit configs. Output
+  for 0.6B is byte-identical to upstream's exporter, which reads only
+  `model.safetensors` and writes an untied model as if tied.
 
 `model_check` (shared/transformer.asm, aarch64/transformer.s) runs in
 `model_init` after the magic / version check; on failure `model_init`
@@ -1279,8 +1281,8 @@ Files: `aarch64/transformer.s` (loader, layer table, `deltanet_layer`,
 - **One ARM binary for v1, v2 and v3.** `model_init` turns either layout
   into one table (`CTX_LAYER_TAB`, 128 bytes per layer: type, 12 tensor
   pointers in descriptor-slot order, rows of the fused projection, columns of
-  the output projection). For v1 / v2 the table is the pointer walk that
-  `transformer_forward` used to repeat per token; `transformer_forward` and
+  the output projection). For v1 / v2 the table is the pointer walk over the
+  uniform layer stride, done once at load; `transformer_forward` and
   `q8_prepare_model` (copy registration for the interleaved and NUMA copies)
   only read the table. A v1 / v2 file is a model whose layers are all type 0,
   rotary dims = head_dim, no output gate, sampling limit = vocabulary, the
@@ -1501,8 +1503,8 @@ embedding rows from the sampling limit on have their scales multiplied by
    single file == shards, header fields as expected, untied LM head and a
    DeltaNet head dim of 64 refused; the x86 Qwen3.5 engine and ARM exact
    print the same bytes on the exported files.
-6. **Qwen3 unchanged**: the Qwen3 suites pass on the new ARM code (results
-   and times in the README), and the default x86 binaries are byte-identical
+6. **Qwen3 unchanged**: the Qwen3 suites pass on the new ARM code (records
+   in [docs/VERIFICATION.md](../docs/VERIFICATION.md)), and the default x86 binaries are byte-identical
    to those of the commit before.
 7. **Kernel golden vectors** (`make test-kernels-a64`): `sigmoid_mul_avx2`,
    `scale_f32_avx2`, `conv4_step_avx2` and `deltanet_head_avx2` run in the
@@ -1530,70 +1532,17 @@ exact and fast give the same stdout hashes on the five prompts. On each
 Graviton every kernel at 1 and 32 threads, NUMA copy on and off, gives the
 plain kernel's bytes (16-20 combinations per chip). Peak RSS with a short
 prompt on Graviton2: 2.0 GB (`r1legacy`), 2.6 GB with a copying kernel.
-Decode speed against llama.cpp is in the README ("Verification"); the kernel
+Decode speed against llama.cpp is in
+[docs/BENCHMARKS.md](../docs/BENCHMARKS.md#graviton-and-apple-m5-qwen35-2b); the kernel
 table was not retuned for this model.
 
 ### Not verified
 
-- On real weights: the tensor check of `verify_export_qwen35.py` and
-  sampling with `--temp`. (The x86 Qwen3.5 Linux binary was run on the real
-  weights on an EPYC on 2026-11-30: six checks pass, same FINGERPRINT and
-  generated ids as the ARM machines. The server was run on the real model
-  on Graviton2-5, and `make test-a64-native` with the q35 suites passes
-  there.)
-- NaN / Inf inputs to the four new math kernels, and overflow inside
-  `conv4_step_avx2` and `deltanet_head_avx2`: their golden vectors are
-  finite and leave out the 1e30-class values, because inf - inf gives a
-  default NaN whose sign differs between x86 and A64 (see "Exactness
-  notes"); no NaN mapping was added to these kernels.
-- Upstream's `ref_numpy.py`, `verify_export_qwen35.py` (they need torch /
-  safetensors or the real files and 2B sizes) and `verify_qwen35.py` (KVM,
-  bare-metal kernel, real weights) were not run. The bare-metal Qwen3.5
-  kernel builds (`make os-qwen35`) but was not booted.
-- The Go front end's multi-message rendering for Qwen3.5 (system messages,
-  earlier assistant turns) follows the Qwen3 layout with the v3 ids; only a
-  single user message, with and without thinking, is compared with the CLI.
-  It was not compared with the Hugging Face chat template.
-- v3 files over 4 GiB, the weight-page release test (`test-rss-a64`) and
-  the pool stress driver with DeltaNet jobs: not run for v3.
+See [docs/VERIFICATION.md](../docs/VERIFICATION.md#not-tested).
 
 ## Not tested, or open
 
-- Kernel choice above 32 threads with the shipped table: the automatic
-  choice was confirmed on 32-vCPU instances of Graviton2-5 (table kernel at
-  each threshold, forced-kernel speed, same bytes); 64 threads rest on the
-  forced-kernel sweeps.
-
-- cgroup v1 hosts: the `/proc/self/cgroup` walk is covered there by fake trees
-  only. On cgroup v2 it was confirmed on hardware before the merge of
-  upstream 47808f6, with the earlier default of all usable CPUs: under
-  `systemd-run --scope -p CPUQuota=400%` Graviton2-5 and the EPYC picked 4
-  threads and ran at the `-t 4` speed, and the server passed `-t 4`. The
-  merged default (3 threads under that quota) is covered by fake trees
-  only.
-- Machines with more than two NUMA nodes, and the actual page placement
-  (only the `set_mempolicy` calls were observed: none at 1-2 threads, two from
-  3 threads up on Graviton5; 111 tok/s at 3 threads, 144 at 4, 242 at 8, 310
-  at 16 with the rule as shipped).
-- The x86 engine's CPU check on real pre-AVX2 hardware (tested under qemu CPU
-  models Westmere, SandyBridge, IvyBridge only: exit status 4, one line).
-- The amd64 image under x86 emulation on Apple silicon (Docker Desktop): the
-  engine dies with SIGSEGV there. It runs on real x86.
-- Graviton5 at two threads: forcing `il16sdot` measured 81.9 tok/s while the
-  automatic choice (also `il16sdot`) measured 88.8; not explained beyond
-  run-to-run variation.
-- More than 64 CPUs in one process (the pool caps at 64 threads; the affinity
-  buffer holds 8192 CPUs).
-- The ECS files in `deploy/aws/` were never applied.
-
-Confirmed natively on 2026-11-29, before merging upstream 47808f6 and again
-after it (after the merge one kernel-selection test case failed on the
-Gravitons because it assumed `-t 0` meant one thread; the fixed suite was
-run natively on the M5 only): `make test-a64-native` passes all
-twelve suites on Graviton2, 3, 4 and 5 (HOME unset) and in a Linux VM on an
-Apple M5; the x86 targets pass on an EPYC 9R14, where the amd64 eval image
-with `--cpus=1` picks one thread and the server image with `--cpus=4` passes
-`-t 4`.
+See [docs/VERIFICATION.md](../docs/VERIFICATION.md#not-tested), the single list for the repository.
 
 ## Worker mode (`--worker`)
 

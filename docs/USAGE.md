@@ -1,0 +1,143 @@
+# Building and running
+
+`aarch64/` ports `01-qwen3-inference` to pure A64 assembly: same `.asmbin` files, same CLI flags and `--chat` REPL, static zero-libc ELF. Design, kernel mapping and test details: [aarch64/DESIGN.md](../aarch64/DESIGN.md).
+
+## Requirements
+
+| Engine | CPU | Build tools |
+|---|---|---|
+| ARM64 | ARMv8.2-A with dotprod (`asimddp`) and LSE atomics (`atomics` in `/proc/cpuinfo`), e.g. AWS Graviton2 or newer, Apple Silicon under Linux | GNU `binutils` and `make` on an aarch64 host |
+| x86-64 | AVX2, FMA and F16C | `nasm`, `ld` and `make` |
+
+Each binary checks its CPU at startup; on a CPU without the features it prints one error line and exits with status 4.
+
+To cross build the ARM engine on x86-64: `aarch64-linux-gnu-` binutils (Debian/Ubuntu `binutils-aarch64-linux-gnu`), plus `qemu-aarch64` (qemu-user) to run the binary and the tests. The A64 sources also assemble with clang's integrated assembler (`make check-a64-clang`).
+
+## Build
+
+On an x86-64 host the top-level targets build the x86 engine, as upstream. On an aarch64 host the same targets build the A64 engine:
+
+```bash
+make inference                     # x86-64 host: x86 engine; aarch64 host: A64 engine. -> build/asm-llm
+./build/asm-llm -m models/qwen3-0.6b-q8_0.asmbin -p "Explain how a CPU cache works in 3 concise sentences." -n 64
+make all                           # aarch64 host: project 01 only; 02 and 03 are x86-64 only and are skipped
+```
+
+Explicit A64 targets work on both hosts. On x86-64 they use `aarch64-linux-gnu-` binutils (`A64_PREFIX`), and the test targets run the binaries under `qemu-aarch64 -cpu max` (`A64_RUN`):
+
+```bash
+make inference-a64                 # -> build/a64/asm-llm (mode chosen by A64_EXACT, default fast)
+make inference-a64-exact           # -> build/a64/exact/asm-llm
+make inference-a64-fast            # -> build/a64/fast/asm-llm
+qemu-aarch64 -cpu max build/a64/asm-llm -m models/qwen3-0.6b-q8_0.asmbin -p "Hello" -n 16   # on x86-64
+```
+
+The x86 engine can be built on an aarch64 host with x86-64 binutils, as the Dockerfile does: `make inference HOST_ARCH=x86_64 LD=x86_64-linux-gnu-ld` (needs `nasm` and `binutils-x86-64-linux-gnu`).
+
+The Qwen3.5 build of the x86 engine is `make inference MODEL_ARCH=qwen35` -> `build/asm-llm-qwen35`. The ARM binary needs no separate build for Qwen3.5.
+
+Binary sizes:
+
+| Binary | Size |
+|---|---:|
+| AArch64, fast | 37,352 B |
+| AArch64, exact | 28,768 B |
+| x86-64 (worker mode, CPU check, quota cap, model checks) | 20,296 B |
+| x86-64, Qwen3.5 build | 24,336 B |
+| x86-64, upstream | 15,064 B |
+
+Both AArch64 binaries read v1, v2 and v3 files.
+
+## x86-64 engine
+
+The x86-64 engine (`01-qwen3-inference/`, `shared/`) is upstream's, with these changes:
+
+- On a CPU without AVX2, FMA or F16C it prints one error line and exits with status 4 instead of crashing.
+- Upstream's automatic thread count (one less than the CPUs in the affinity mask, at most 32) also respects a cgroup CPU quota.
+- A model file whose shape the engine cannot run, or that is shorter than its header says, is rejected at load time with one error line and exit status 2 (the same check and text as the ARM engine, see [MODELS.md](MODELS.md#limits-checked-at-load)).
+- A `--worker` mode, see [Worker mode and server](#worker-mode-and-server).
+- A Qwen3.5 build (`make inference MODEL_ARCH=qwen35`) from an upstream pull request, see [MODELS.md](MODELS.md#qwen35).
+
+## Exact and fast mode
+
+| Toggle | Architecture | Values |
+|---|---|---|
+| `FAST_Q8` | x86-64 | `1` (default): INT8xINT8 AVX2 kernel; `0`: FP32 activations |
+| `A64_EXACT` | AArch64 | `0` (default): fast mode, kernel per `Q8_VARIANT` (default `rt`: chosen at startup; a number builds one fixed variant); `1`: exact mode |
+
+- Exact mode (`make inference-a64 A64_EXACT=1`) produces byte-identical output to the x86 `FAST_Q8=1` binary for the same model, prompt and seed.
+- Fast mode sums the same integer block products in a different floating-point order, so its output differs from exact mode: logits are within a derived error bound, and greedy output can differ at near ties.
+- Both modes give identical output at every thread count, and all fast kernels give identical output to each other.
+
+Fast mode has five int8 matmul kernels, a `clone()` + `futex()` thread pool, a weight copy interleaved across nodes on NUMA machines, and a default thread count taken from a container's CPU quota. The sections below describe each.
+
+## Kernel selection
+
+The fast build picks its matmul kernel at startup from the CPU (MIDR_EL1, read from sysfs) and the thread count. The decode statistics line ends with `kernel=<name>`.
+
+| CPU | AWS | kernel |
+|---|---|---|
+| Neoverse N1 | Graviton2 | `il16sdot` up to 16 threads, `r1legacy` above |
+| Neoverse V1 | Graviton3 | `il16sdot` |
+| Neoverse V2 | Graviton4 | `il16sdot` up to 8 threads, `il8mmla` above |
+| Neoverse V3 | Graviton5 | `il16sdot` up to 4 threads, `r1none` above |
+| Apple | - | `il16sdot` |
+| any other / unreadable | - | `r2pf512` |
+
+- `--kernel <name>` forces one of `r1legacy`, `r1none`, `r2pf512`, `il16sdot`, `il8mmla`.
+- `il8mmla` needs i8mm. Without it `--kernel il8mmla` exits with status 4, and a table row that picks it gets `il16sdot`.
+- `il16sdot` and `il8mmla` work on an interleaved copy of the weights made at load time.
+
+The measurements behind each row are in [aarch64/DESIGN.md](../aarch64/DESIGN.md), "Run-time kernel selection".
+
+## NUMA
+
+On a machine with more than one NUMA node online, at 3 threads or more, the fast build copies the matmul weights into memory interleaved across the nodes and releases the file pages of the copied layer matrices (the embedding stays resident twice). `--numa-interleave=0` or `=1` overrides the automatic choice.
+
+Measured on Graviton5 (2 nodes), decode tok/s:
+
+| Threads | copy off | copy on |
+|---:|---:|---:|
+| 1 | 49.7 | 46.1 |
+| 2 | 88.5 | 83.0 |
+| 3 | 104.2 | 119.6 |
+| 4 | 129.8 | 147.0 |
+| 8 | 196.7 | 241.8 |
+| 16 | 191.2 | 320.4 |
+
+Below 3 threads no copy is made by default: it costs 7% at one thread and 6% at two.
+
+## Thread count and CPU quotas
+
+- Without `-t` (or with `-t 0`), both engines use upstream's automatic rule: one less than the usable CPU count, at least 1, at most 32.
+- Usable CPUs are the CPUs in the process's affinity mask, capped by the CPU quota of its cgroup. The quota is found through `/proc/self/cgroup`, including quotas set on parent cgroups. The quota cap is this repository's addition.
+- The server with `THREADS=0` passes the same count.
+- So `docker run --cpus=4` gives 3 threads.
+- `-t N` is clamped to [1, 64] on both engines, and the decode statistics line reports the pool size.
+
+Containers: [docker/README.md](../docker/README.md#threads-and---cpus). Server: [server/README.md](../server/README.md#thread-count).
+
+## Worker mode and server
+
+`asm-llm --worker` (both engines) loads the model once and answers framed requests on stdin/stdout. The protocol is specified in [aarch64/DESIGN.md](../aarch64/DESIGN.md), "Worker mode".
+
+The Go front end in [server/](../server/README.md) supervises a worker and serves an OpenAI-compatible API on port 8080:
+
+```bash
+make server
+build/server/server -engine build/asm-llm -model models/qwen3-0.6b-q8_0.asmbin
+```
+
+## Images and AWS
+
+Prebuilt images (linux/amd64 and linux/arm64 under one tag, Qwen3-0.6B Q8_0 weights included):
+
+```bash
+docker run --rm -it ghcr.io/jpr5/llm.asm:eval-qwen3-0.6b                       # chat REPL
+docker run --rm ghcr.io/jpr5/llm.asm:eval-qwen3-0.6b -p "Hello" -n 64           # one-shot
+docker run --rm -p 8080:8080 ghcr.io/jpr5/llm.asm:server-qwen3-0.6b             # OpenAI-compatible server
+```
+
+One `Dockerfile` builds an `eval` image (REPL or one-shot) and a `server` image; linux/amd64 carries the x86 engine and linux/arm64 the A64 engine, also as one multi-arch tag (`make image-server-multi`). See [docker/README.md](../docker/README.md).
+
+ECS task and service templates for Graviton or x86, not yet applied to an AWS account: [deploy/aws/README.md](../deploy/aws/README.md).
