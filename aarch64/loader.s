@@ -74,6 +74,7 @@
         .equ    L_SEG, 96                       // locals of the matrix loop
         .equ    L_SROW, 104
         .equ    L_CNT, 112
+        .equ    L_CONV, 120                     // function that turns file rows into engine rows
 model_load:
         stp     x29, x30, [sp, #-128]!
         mov     x29, sp
@@ -391,6 +392,29 @@ model_load:
         mov     x2, #0
         bl      model_layer_table
         str     xzr, [x19, #CTX_LAYERS_PTR]
+        // weight types per layer: an .asmbin has one set for all of them
+        ldr     x9, [x19, #CTX_LAYER_TAB]
+        ldr     x10, [x19, #CTX_N_LAYERS]
+        ldr     w11, [x19, #CTX_Q4_LAYERS]
+        ldr     w12, [x19, #CTX_Q4_TYPE]
+        mov     w15, #LT_WT_FUSED
+0:
+        tst     w11, #Q4C_QKV
+        csel    w13, w12, wzr, ne
+        strb    w13, [x9, #LT_WT_PROJ]
+        tst     w11, #Q4C_O
+        csel    w13, w12, wzr, ne
+        strb    w13, [x9, #LT_WT_OUT]
+        tst     w11, #Q4C_GU
+        csel    w13, w12, wzr, ne
+        strb    w13, [x9, #LT_WT_GU]
+        tst     w11, #Q4C_DOWN
+        csel    w13, w12, wzr, ne
+        strb    w13, [x9, #LT_WT_DOWN]
+        strb    w15, [x9, #LT_WT_V]
+        add     x9, x9, #LT_STRIDE
+        subs    x10, x10, #1
+        b.ne    0b
 
         // slot lengths of a v1 / v2 layer (model_check_v3 left a v3 file's)
         ldr     x9, [x19, #CTX_VERSION]
@@ -641,7 +665,7 @@ model_load:
         // ---- the matrices, in file order. A matrix in the .asmbin layout
         // whose kernel reads that layout is read straight into place. The
         // others come through the scratch buffer a piece at a time: GGUF
-        // blocks are turned into .asmbin rows (gg_q8_rows), in place for a
+        // blocks are turned into engine rows (ld_conv: gg_q8_rows ...), in place for a
         // plain kernel; an interleaved kernel's repack function writes its
         // layout. x24 = row of the matrix, x28 = row stride, x20 = rows per
         // piece, x27 = destination. ----
@@ -665,15 +689,21 @@ model_load:
         bl      ld_scratch
         cbz     x0, .Lml_err_mem
         ldp     x9, x10, [x25, #ME_BYTES]       // bytes, M
-        udiv    x28, x9, x10                    // row stride (at most 17408 bytes)
+        udiv    x28, x9, x10                    // row stride in the engine (at most 17408 bytes)
         mov     x20, #LD_SCRATCH_BYTES
         ldr     x9, [x25, #ME_FMT]
         ldr     x11, [x25, #ME_RP]
+        ADDR    x12, ld_conv
+        ldr     x12, [x12, x9, lsl #3]
+        str     x12, [sp, #L_CONV]
         cbz     x9, 151f
         cbz     x11, 151f
         lsr     x20, x20, #1                    // converted, then repacked: half the buffer each
 151:
-        udiv    x20, x20, x28
+        ldr     x12, [x25, #ME_SRS]             // (the longer of the row's two forms)
+        cmp     x12, x28
+        csel    x12, x12, x28, hi
+        udiv    x20, x20, x12
         cbz     x11, 161f
         tst     x10, #3                         // the last group's padding rows are zero
         b.eq    161f
@@ -704,8 +734,9 @@ model_load:
         cmp     x15, x20
         csel    x15, x15, x20, lo
         str     x15, [sp, #L_CNT]
-        madd    x0, x14, x28, x12
-        mul     x1, x15, x28
+        ldr     x9, [x25, #ME_SRS]
+        madd    x0, x14, x9, x12
+        mul     x1, x15, x9
         ldr     x2, [x21, #LD_SCR]
         bl      ld_read
         cbnz    x0, .Lml_err_read
@@ -717,13 +748,15 @@ model_load:
         madd    x1, x24, x28, x27               // plain kernel: rows straight into place
         ldr     x2, [sp, #L_CNT]
         ldr     x3, [x25, #ME_K]
-        bl      gg_q8_rows
+        ldr     x9, [sp, #L_CONV]
+        blr     x9
         b       174f
 171:
         add     x1, x0, #(LD_SCRATCH_BYTES / 2)
         ldr     x2, [sp, #L_CNT]
         ldr     x3, [x25, #ME_K]
-        bl      gg_q8_rows
+        ldr     x9, [sp, #L_CONV]
+        blr     x9
         ldr     x0, [x21, #LD_SCR]
         add     x0, x0, #(LD_SCRATCH_BYTES / 2)
 172:
@@ -882,6 +915,9 @@ ld_add_mat:
 2:
         stp     x1, x0, [x19, #ME_DBYTES]
         str     x2, [x19, #ME_THP]
+        ldp     x9, x10, [x19, #ME_BYTES]
+        udiv    x9, x9, x10
+        str     x9, [x19, #ME_SRS]
         mov     x9, #1                          // .asmbin rows, one run: all M rows at ME_OFF
         stp     xzr, x9, [x19, #ME_FMT]
         ldr     x9, [x19, #ME_OFF]
@@ -1237,6 +1273,8 @@ ld_e_read:      .asciz "error: cannot read the model file\n"
         .balign 8
 ld_linux_ops:
         .quad   ld_linux_read, ld_linux_alloc, ld_linux_free
+ld_conv:                                        // by ME_FMT: (x0 src, x1 dst, x2 rows, x3 K)
+        .quad   0, gg_q8_rows, gg_q4k_rows, gg_q6k_rows
 
         .bss
         .balign 64

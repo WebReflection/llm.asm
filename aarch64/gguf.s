@@ -47,6 +47,14 @@
         .equ    GG_MAX_STR,     0x100000        // longest string taken from the file
         .equ    GG_TYPE_F32,    0
         .equ    GG_TYPE_Q8_0,   8
+        .equ    GG_TYPE_Q4_K,   12
+        .equ    GG_TYPE_Q6_K,   14
+        // locals of gg_plan: the runs of the matrix being put together
+        .equ    PL_RUNS,        0               // 3 x {file offset, rows}
+        .equ    PL_FMT,         48              // MF_* of the runs, bytes of a row in the file
+        .equ    PL_SRS,         56
+        .equ    PL_V,           64              // a v_proj of another type: offset, format, row bytes
+        .equ    PL_SIZE,        96
         .equ    HASH_BITS,      21              // token string -> id (working memory)
         .equ    TOK_NORMAL,     1
         .equ    TOK_UNUSED,     5
@@ -806,6 +814,9 @@ gg_classify:
 // ----------------------------------------------------------------------------
 // gg_tensor(x0 record index, x1 type wanted, x2 first dimension wanted, x3
 // second (0: a vector), x4 bytes) -> x0 = file offset of the tensor's data.
+// x1 = -1 asks for a matrix of x3 rows of x2 weights in any type the loader
+// turns into engine rows; then x1 = its MF_* format and x2 = bytes of a row
+// in the file come back (x4 is not used).
 // Fails with a line naming the tensor if it is missing, of another type or
 // shape, or not inside the file.
 // ----------------------------------------------------------------------------
@@ -823,8 +834,35 @@ gg_tensor:
         ADDR    x21, gg_m_missing
         cbz     x9, 8f
         ldr     x10, [x20, #TN_TYPE]
+        mov     x22, #0
+        mov     x23, #0
+        cmn     x1, #1
+        b.eq    11f
         cmp     x10, x1
         b.ne    7f
+        b       12f
+11:
+        // a matrix: Q8_0, or Q4_K / Q6_K when the rows are whole super-blocks
+        mov     x22, #MF_GG_Q8_0
+        add     x23, x2, x2, lsr #4             // 34 bytes per 32 weights
+        cmp     x10, #GG_TYPE_Q8_0
+        b.eq    13f
+        tst     x2, #255
+        b.ne    7f
+        lsr     x12, x2, #8
+        mov     x22, #MF_GG_Q4_K
+        mov     x13, #144
+        mul     x23, x12, x13
+        cmp     x10, #GG_TYPE_Q4_K
+        b.eq    13f
+        mov     x22, #MF_GG_Q6_K
+        mov     x13, #210
+        mul     x23, x12, x13
+        cmp     x10, #GG_TYPE_Q6_K
+        b.ne    7f
+13:
+        mul     x4, x23, x3
+12:
         ADDR    x21, gg_m_shape
         ldp     x10, x11, [x20, #TN_D0]
         cmp     x10, x2
@@ -850,6 +888,8 @@ gg_tensor:
         sub     x9, x9, x0
         cmp     x4, x9
         b.hi    6f
+        mov     x1, x22
+        mov     x2, x23
         ldr     x23, [sp, #48]
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
@@ -990,22 +1030,28 @@ gg_tname:
         bl      ld_add_item
         cbnz    x0, .Lgp_range
 .endm
-// run \seg of the matrix being put together at sp: tensor kind \kind, \mreg rows of \kreg
+// run \seg of the matrix being put together at sp: tensor kind \kind, \mreg
+// rows of \kreg. The runs of one matrix have one type.
 .macro  PLAN_SEG seg, kind, mreg, kreg
         add     x0, x23, #\kind
-        mov     x1, #GG_TYPE_Q8_0
+        mov     x1, #-1
         mov     x2, \kreg
         mov     x3, \mreg
-        add     x4, \kreg, \kreg, lsr #4        // 34 bytes per 32 weights
-        mul     x4, x4, \mreg
         bl      gg_tensor
-        stp     x0, \mreg, [sp, #\seg * 16]
+        stp     x0, \mreg, [sp, #PL_RUNS + \seg * 16]
+        .if     \seg == 0
+        stp     x1, x2, [sp, #PL_FMT]
+        .else
+        ldr     x9, [sp, #PL_FMT]
+        cmp     x9, x1
+        b.ne    .Lgp_mixed
+        .endif
 .endm
 
         .type gg_plan, %function
 gg_plan:
         GG_ENTER
-        sub     sp, sp, #48                     // up to 3 runs: file offset, rows
+        sub     sp, sp, #PL_SIZE
         ldr     x25, [x19, #CTX_DIM]
         ldr     x26, [x19, #CTX_HIDDEN_DIM]
         ldr     x27, [x19, #CTX_Q_DIM]
@@ -1025,20 +1071,54 @@ gg_plan:
         PLAN_VEC 1, x21, 6                      // attn_q_norm
         PLAN_VEC 2, x21, 7                      // attn_k_norm
         PLAN_VEC 3, x25, 1                      // ffn_norm
-        PLAN_SEG 0, 4, x27, x25                 // q | k | v
+        PLAN_SEG 0, 4, x27, x25                 // q | k | v: one matrix if v has their type
         PLAN_SEG 1, 5, x28, x25
-        PLAN_SEG 2, 6, x28, x25
+        add     x0, x23, #6
+        mov     x1, #-1
+        mov     x2, x25
+        mov     x3, x28
+        bl      gg_tensor
+        ldr     x9, [sp, #PL_FMT]
+        cmp     x9, x1
+        b.ne    2f
+        stp     x0, x28, [sp, #PL_RUNS + 32]
         add     x0, x27, x28, lsl #1
         mov     x1, x25
         add     x2, x24, #LT_SLOT + 2 * 8
         mov     x3, #3
         bl      gg_add_mat
+        strb    w0, [x24, #LT_WT_PROJ]
+        mov     w9, #LT_WT_FUSED
+        strb    w9, [x24, #LT_WT_V]
+        b       3f
+2:
+        str     x0, [sp, #PL_V]                 // else q | k, and v by itself
+        stp     x1, x2, [sp, #PL_V + 8]
+        add     x0, x27, x28
+        str     x0, [x24, #LT_PROJ_M]
+        mov     x1, x25
+        add     x2, x24, #LT_SLOT + 2 * 8
+        mov     x3, #2
+        bl      gg_add_mat
+        strb    w0, [x24, #LT_WT_PROJ]
+        ldr     x0, [sp, #PL_V]
+        stp     x0, x28, [sp, #PL_RUNS]
+        ldp     x1, x2, [sp, #PL_V + 8]
+        stp     x1, x2, [sp, #PL_FMT]
+        mov     x0, x28
+        mov     x1, x25
+        add     x2, x24, #LT_SLOT + LT_V_SLOT * 8
+        mov     x3, #1
+        bl      gg_add_mat
+        strb    w0, [x24, #LT_WT_V]
+3:
         PLAN_SEG 0, 7, x25, x27                 // attn_output [dim, q_dim]
         mov     x0, x25
         mov     x1, x27
         add     x2, x24, #LT_SLOT + 3 * 8
         mov     x3, #1
         bl      gg_add_mat
+        strb    w0, [x24, #LT_WT_OUT]
         PLAN_SEG 0, 8, x26, x25                 // gate | up
         PLAN_SEG 1, 9, x26, x25
         lsl     x0, x26, #1
@@ -1046,12 +1126,14 @@ gg_plan:
         add     x2, x24, #LT_SLOT + 4 * 8
         mov     x3, #2
         bl      gg_add_mat
+        strb    w0, [x24, #LT_WT_GU]
         PLAN_SEG 0, 10, x25, x26                // ffn_down [dim, hidden]
         mov     x0, x25
         mov     x1, x26
         add     x2, x24, #LT_SLOT + 5 * 8
         mov     x3, #1
         bl      gg_add_mat
+        strb    w0, [x24, #LT_WT_DOWN]
         add     x24, x24, #LT_STRIDE
         add     x23, x23, #TN_PER_LAYER
         add     x22, x22, #1
@@ -1062,6 +1144,9 @@ gg_plan:
         ldr     x21, [x19, #CTX_VOCAB_SIZE]     // tied embedding / LM head
         mov     x23, #TN_EMB
         PLAN_SEG 0, 0, x21, x25
+        ldr     x9, [sp, #PL_FMT]               // the embedding has no Q4_K kernel
+        cmp     x9, #MF_GG_Q4_K
+        b.eq    .Lgp_embq4
         mov     x0, x21
         mov     x1, x25
         add     x2, x19, #CTX_EMB_PTR
@@ -1078,19 +1163,24 @@ gg_plan:
         add     x2, x19, #CTX_FINAL_NORM_PTR
         bl      ld_add_item
         cbnz    x0, .Lgp_range
-        add     sp, sp, #48
+        add     sp, sp, #PL_SIZE
         b       gg_ok
 .Lgp_range:
         FAIL    me_range
+.Lgp_mixed:
+        FAIL    gg_e_mixed
+.Lgp_embq4:
+        FAIL    gg_e_embq4
         .size gg_plan, . - gg_plan
 
-// gg_add_mat(x0 M, x1 K, x2 address of the engine's pointer, x3 runs; the
-// runs {file offset, rows} are at the caller's sp): append a Q8_0 matrix in
-// GGUF rows to ld_mats.
+// gg_add_mat(x0 M, x1 K, x2 address of the engine's pointer, x3 runs) -> x0 =
+// the engine's weight type of the matrix. The runs {file offset, rows}, their
+// format and file row bytes are the caller's PL_* locals at its sp. Appends
+// the matrix to ld_mats.
 gg_add_mat:
         stp     x29, x30, [sp, #-32]!
         mov     x29, sp
-        str     x19, [sp, #16]
+        stp     x19, x20, [sp, #16]
         ADDR    x9, g_ld
         ldr     x10, [x9, #LD_NMAT]
         cmp     x10, #LD_MAX_MATS
@@ -1100,30 +1190,43 @@ gg_add_mat:
         mov     x11, #ME_SIZE
         ADDR    x19, ld_mats
         madd    x19, x10, x11, x19
-        add     x9, x29, #32                    // the caller's runs
-        ldp     x10, x11, [x9]
+        add     x9, x29, #32                    // the caller's locals
+        ldp     x10, x11, [x9, #PL_RUNS]
         stp     x10, x11, [x19, #ME_SEG]
-        ldp     x12, x13, [x9, #16]
+        ldp     x12, x13, [x9, #PL_RUNS + 16]
         stp     x12, x13, [x19, #ME_SEG + 16]
-        ldp     x12, x13, [x9, #32]
+        ldp     x12, x13, [x9, #PL_RUNS + 32]
         stp     x12, x13, [x19, #ME_SEG + 32]
-        add     x9, x1, x1, lsr #4              // row stride
+        ldp     x12, x13, [x9, #PL_FMT]         // format, bytes of a row in the file
+        str     x13, [x19, #ME_SRS]
+        stp     x12, x3, [x19, #ME_FMT]
+        mov     x20, #0                         // engine type and row bytes: Q8_0, K + K/16
+        add     x9, x1, x1, lsr #4
+        cmp     x12, #MF_GG_Q4_K
+        b.ne    1f
+        mov     x20, #2                         // Q4_K, K/2 + K/16
+        lsr     x9, x1, #1
+        add     x9, x9, x1, lsr #4
+        ADDR    x11, g_ctx                      // the model holds Q4_K tensors (the status line names
+        mov     w13, #1                         // the Q4 kernel); which ones is in the layer table
+        str     w13, [x11, #CTX_Q4_LAYERS]
+        str     w20, [x11, #CTX_Q4_TYPE]
+1:
         mul     x9, x9, x0
         stp     x10, x9, [x19, #ME_OFF]         // (first run's offset; bytes of all rows)
         stp     x0, x1, [x19, #ME_M]
-        stp     xzr, x2, [x19, #ME_TYPE]
-        mov     x9, #1
-        stp     x9, x3, [x19, #ME_FMT]
+        stp     x20, x2, [x19, #ME_TYPE]
         str     xzr, [x19, #ME_XROWS]
-        mov     x2, #0
+        mov     x2, x20
         bl      q8_layout
-        cbnz    x0, 1f
+        cbnz    x0, 2f
         ldr     x1, [x19, #ME_BYTES]
         mov     x2, #0
-1:
+2:
         stp     x1, x0, [x19, #ME_DBYTES]
         str     x2, [x19, #ME_THP]
-        ldr     x19, [sp, #16]
+        mov     x0, x20
+        ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #32
         ret
 8:
@@ -1156,6 +1259,227 @@ gg_q8_rows:
 3:
         ret
         .size gg_q8_rows, . - gg_q8_rows
+
+// ----------------------------------------------------------------------------
+// gg_q4k_rows(x0 src, x1 dst, x2 rows, x3 K): GGUF Q4_K rows -> the engine's
+// Q4_K rows. A super-block of 256 weights is 144 bytes in both: in the file
+// {fp16 d, fp16 dmin, 12 bytes of packed 6-bit scales and mins, 128 code
+// bytes}; in the engine all code bytes of the row first (the same bytes, 128
+// per super-block), then per super-block 16 bytes {d, dmin, 8 x (scale low 4
+// bits | min low 4 bits << 4), u32 of the high bits: scale j at 2j, min j at
+// 16 + 2j}. The same values, moved. Leaf; clobbers x0-x2, x9-x17, v0-v7.
+// ----------------------------------------------------------------------------
+        .global gg_q4k_rows
+        .type gg_q4k_rows, %function
+gg_q4k_rows:
+        lsr     x9, x3, #8                      // super-blocks per row
+        cbz     x2, 9f
+1:
+        add     x10, x1, x3, lsr #1             // headers of this row
+        mov     x11, x9
+2:
+        ldp     q0, q1, [x0, #16]               // codes
+        ldp     q2, q3, [x0, #48]
+        ldp     q4, q5, [x0, #80]
+        ldp     q6, q7, [x0, #112]
+        stp     q0, q1, [x1]
+        stp     q2, q3, [x1, #32]
+        stp     q4, q5, [x1, #64]
+        stp     q6, q7, [x1, #96]
+        add     x1, x1, #128
+        ldr     w12, [x0]                       // d, dmin
+        str     w12, [x10]
+        mov     x13, #0                         // j
+        mov     w14, #0                         // high bits
+3:
+        add     x15, x0, x13
+        cmp     x13, #4
+        b.hs    4f
+        ldrb    w16, [x15, #4]                  // j < 4: scale = s[j] & 63, min = s[j + 4] & 63
+        ldrb    w17, [x15, #8]
+        and     w16, w16, #63
+        and     w17, w17, #63
+        b       5f
+4:
+        ldrb    w12, [x15, #8]                  // s[j + 4]: low nibble scale, high nibble min
+        ldrb    w16, [x15, #0]                  // s[j - 4] >> 6: high bits of the scale
+        ldrb    w17, [x15, #4]                  // s[j] >> 6: high bits of the min
+        lsr     w16, w16, #6
+        lsr     w17, w17, #6
+        and     w15, w12, #15
+        orr     w16, w15, w16, lsl #4
+        lsr     w12, w12, #4
+        orr     w17, w12, w17, lsl #4
+5:
+        and     w12, w16, #15
+        and     w15, w17, #15
+        orr     w12, w12, w15, lsl #4
+        add     x15, x10, x13
+        strb    w12, [x15, #4]
+        lsr     w16, w16, #4
+        lsr     w17, w17, #4
+        lsl     x12, x13, #1
+        lsl     w16, w16, w12
+        orr     w14, w14, w16
+        add     w12, w12, #16
+        lsl     w17, w17, w12
+        orr     w14, w14, w17
+        add     x13, x13, #1
+        cmp     x13, #8
+        b.lo    3b
+        str     w14, [x10, #12]
+        add     x10, x10, #16
+        add     x0, x0, #144
+        subs    x11, x11, #1
+        b.ne    2b
+        mov     x1, x10
+        subs    x2, x2, #1
+        b.ne    1b
+9:
+        ret
+        .size gg_q4k_rows, . - gg_q4k_rows
+
+// ----------------------------------------------------------------------------
+// gg_q6k_rows(x0 src, x1 dst, x2 rows, x3 K): GGUF Q6_K rows -> Q8_0 rows.
+// There is no 6-bit kernel, so the weights are requantized, which changes
+// them slightly. A super-block of 256 weights (210 bytes: 128 of low 4 bits,
+// 64 of high 2 bits, 16 int8 scales, fp16 d) is w = d * v with the integer
+// v = scale[sub-block] * (q - 32), |v| <= 4096. Per 32 weights, with m the
+// largest |v|:
+//     q8    = sign(v) * ((2 * |v| * 127 + m) / (2 * m))     integer division
+//     scale = fp16((float)d * (float)m / 127.0f)            single precision, to nearest even
+// (m = 0: zeros). The rule is the same in scripts/gguf_to_asmbin.py; integer
+// but for the scale, which is three IEEE operations in a fixed order.
+// Frame: 512 bytes of v, K, the row count. Clobbers x0-x17, v0-v2.
+// ----------------------------------------------------------------------------
+        .global gg_q6k_rows
+        .type gg_q6k_rows, %function
+gg_q6k_rows:
+        sub     sp, sp, #544
+        str     x3, [sp, #512]                  // K
+        str     x2, [sp, #520]                  // rows left
+        lsr     x9, x3, #8                      // super-blocks per row
+        cbz     x2, 9f
+1:
+        ldr     x3, [sp, #512]
+        add     x10, x1, x3                     // scales of this row
+        mov     x11, x9
+2:
+        // v[256]: two halves of 128, each four strands of 32 (as llama.cpp's dequantize_row_q6_K)
+        mov     x12, #0                         // half
+3:
+        add     x13, x0, x12, lsl #6            // ql + 64 * half
+        add     x14, x0, #128
+        add     x14, x14, x12, lsl #5           // qh + 32 * half
+        add     x15, x0, #192
+        add     x15, x15, x12, lsl #3           // scales + 8 * half
+        lsl     x16, x12, #8
+        add     x16, sp, x16                    // v + 128 * half (int16)
+        mov     x17, #0                         // l
+4:
+        ldrb    w4, [x13, x17]                  // ql[l]
+        add     x7, x13, x17
+        ldrb    w5, [x7, #32]                   // ql[l + 32]
+        ldrb    w6, [x14, x17]                  // qh[l]
+        lsr     x7, x17, #4                     // is
+        add     x7, x15, x7                     // &scale[is]
+        add     x2, x16, x17, lsl #1            // &v[l]
+        and     w8, w4, #15                     // strand 0
+        and     w3, w6, #3
+        orr     w8, w8, w3, lsl #4
+        sub     w8, w8, #32
+        ldrsb   w3, [x7]
+        mul     w8, w8, w3
+        strh    w8, [x2]
+        and     w8, w5, #15                     // strand 1
+        ubfx    w3, w6, #2, #2
+        orr     w8, w8, w3, lsl #4
+        sub     w8, w8, #32
+        ldrsb   w3, [x7, #2]
+        mul     w8, w8, w3
+        strh    w8, [x2, #64]
+        lsr     w8, w4, #4                      // strand 2
+        ubfx    w3, w6, #4, #2
+        orr     w8, w8, w3, lsl #4
+        sub     w8, w8, #32
+        ldrsb   w3, [x7, #4]
+        mul     w8, w8, w3
+        strh    w8, [x2, #128]
+        lsr     w8, w5, #4                      // strand 3
+        lsr     w3, w6, #6
+        orr     w8, w8, w3, lsl #4
+        sub     w8, w8, #32
+        ldrsb   w3, [x7, #6]
+        mul     w8, w8, w3
+        strh    w8, [x2, #192]
+        add     x17, x17, #1
+        cmp     x17, #32
+        b.lo    4b
+        add     x12, x12, #1
+        cmp     x12, #2
+        b.lo    3b
+        // eight blocks of 32
+        ldrh    w4, [x0, #208]
+        fmov    s0, w4
+        fcvt    s0, h0                          // d
+        mov     w4, #127
+        ucvtf   s2, w4
+        mov     x12, #0                         // block
+        mov     x13, sp
+5:
+        mov     w14, #0                         // m
+        mov     x15, #0
+6:
+        ldrsh   w16, [x13, x15, lsl #1]
+        cmp     w16, #0
+        cneg    w16, w16, lt
+        cmp     w16, w14
+        csel    w14, w16, w14, hi
+        add     x15, x15, #1
+        cmp     x15, #32
+        b.lo    6b
+        ucvtf   s1, w14
+        fmul    s1, s0, s1
+        fdiv    s1, s1, s2
+        fcvt    h1, s1
+        fmov    w16, s1
+        cmp     w14, #0
+        csel    w16, wzr, w16, eq
+        strh    w16, [x10], #2
+        mov     x15, #0
+        lsl     w17, w14, #1                    // 2m
+7:
+        ldrsh   w16, [x13, x15, lsl #1]
+        mov     w5, #0
+        cbz     w14, 8f
+        cmp     w16, #0
+        cneg    w4, w16, lt
+        mov     w5, #254
+        madd    w4, w4, w5, w14                 // 2 * |v| * 127 + m
+        udiv    w5, w4, w17
+        cmp     w16, #0
+        cneg    w5, w5, lt
+8:
+        strb    w5, [x1], #1
+        add     x15, x15, #1
+        cmp     x15, #32
+        b.lo    7b
+        add     x13, x13, #64
+        add     x12, x12, #1
+        cmp     x12, #8
+        b.lo    5b
+        add     x0, x0, #210
+        subs    x11, x11, #1
+        b.ne    2b
+        mov     x1, x10
+        ldr     x2, [sp, #520]
+        subs    x2, x2, #1
+        str     x2, [sp, #520]
+        b.ne    1b
+9:
+        add     sp, sp, #544
+        ret
+        .size gg_q6k_rows, . - gg_q6k_rows
 
 // ----------------------------------------------------------------------------
 // int64 gg_tokenizer(void) -> 0, or the error line. The four tables of an
@@ -1662,6 +1986,8 @@ gg_e_arch:      .asciz  "error: not a Qwen3 GGUF file (general.architecture is n
 gg_e_tokmodel:  .asciz  "error: GGUF tokenizer is not byte-level BPE (tokenizer.ggml.model is not gpt2)\n"
 gg_e_template:  .asciz  "error: the chat template in the GGUF file is not a known Qwen template\n"
 gg_e_toktypes:  .asciz  "error: GGUF tokenizer: token types and tokens differ in number\n"
+gg_e_mixed:     .asciz  "error: GGUF tensors that the engine runs as one matrix (attn_q with attn_k, ffn_gate with ffn_up) have different types\n"
+gg_e_embq4:     .asciz  "error: GGUF tensor token_embd.weight has type Q4_K, which is not supported for the embedding\n"
 gg_e_notbpe:    .asciz  "error: GGUF tokenizer: a token is not text of the byte-level BPE alphabet\n"
 gg_e_nobyte:    .asciz  "error: GGUF tokenizer: a byte value has no token\n"
 gg_e_merges:    .asciz  "error: GGUF tokenizer: more merges than the merge table holds\n"
@@ -1674,6 +2000,8 @@ gg_suffixes:    .quad   gg_x0, gg_x1, gg_x2, gg_x3, gg_x4, gg_x5, gg_x6, gg_x7, 
 // FNV-1a (64 bit) of the chat templates the built-in template stands for
 gg_templates:
         .quad   0x25c53352722a3ce6              // Qwen3 (Qwen/Qwen3-0.6B-GGUF, 4100 bytes)
+        .quad   0x16df8fc8bc7d0164              // Qwen3 as Unsloth's GGUF files carry it (4761 bytes):
+                                                // the same output, tool-call loop and splits reworded
         .quad   0
         .balign 4
 // token ids the engine has built in, and the text each must have

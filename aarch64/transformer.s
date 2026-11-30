@@ -947,12 +947,9 @@ model_free:
         .equ    TF_KVB,    144          // layer_kv_base_bytes
         .equ    TF_FRAME,  160
 
-// Weight type of the next matmul: Q8_0, or the Q4 type if group bit is Q4.
-.macro  SET_WQ4 bit
-        ldr     w9, [x19, #CTX_Q4_LAYERS]
-        ldr     w0, [x19, #CTX_Q4_TYPE]
-        tst     w9, #\bit
-        csel    w0, w0, wzr, ne
+// Weight type of the next matmul: this layer's (x27) type of that matrix.
+.macro  SET_WT which
+        ldrb    w0, [x27, #\which]
         bl      matmul_set_wq4
 .endm
 
@@ -1072,13 +1069,26 @@ transformer_forward:
 
 .Ltf_full_attn:
         // 3b. Fused Q + K + V (+ output gate) projection
-        SET_WQ4 Q4C_QKV
+        SET_WT  LT_WT_PROJ
         ldr     x0, [x27, #LT_SLOT + 2*8]       // W_proj rows [q | k | v | gate]
         ldr     x1, [x19, #CTX_BUF_XB]
         ldr     x2, [x19, #CTX_BUF_Q]           // buf_q | buf_k | buf_v | gate
         ldr     x3, [x27, #LT_PROJ_M]           // M = q_dim + 2*kv_dim (+ q_dim)
         ldr     x4, [x19, #CTX_DIM]             // K = dim
         bl      tp_matmul_q8_0
+        // v_proj of another weight type than q | k (a GGUF file can have
+        // that): W_proj ends after k and v is a matmul of its own
+        ldrb    w0, [x27, #LT_WT_V]
+        cmp     w0, #LT_WT_FUSED
+        b.eq    1f
+        bl      matmul_set_wq4
+        ldr     x0, [x27, #LT_SLOT + LT_V_SLOT*8]
+        ldr     x1, [x19, #CTX_BUF_XB]
+        ldr     x2, [x19, #CTX_BUF_V]
+        ldr     x3, [x19, #CTX_KV_DIM]
+        ldr     x4, [x19, #CTX_DIM]
+        bl      tp_matmul_q8_0
+1:
 
         // 3c. QK-Norm (RMSNorm per head over head_dim, in place).
         // do-while like x86 (dec / jnz).
@@ -1188,7 +1198,7 @@ transformer_forward:
         bl      sigmoid_mul_avx2
 6:
         // 3g. Output projection: buf_xb = o_proj @ buf_att_out
-        SET_WQ4 Q4C_O
+        SET_WT  LT_WT_OUT
         ldr     x0, [x27, #LT_SLOT + 3*8]
         ldr     x1, [x19, #CTX_BUF_ATT_OUT]
         ldr     x2, [x19, #CTX_BUF_XB]
@@ -1210,7 +1220,7 @@ transformer_forward:
         ldr     s0, [x19, #CTX_RMS_EPS]
         bl      rmsnorm_avx2
 
-        SET_WQ4 Q4C_GU
+        SET_WT  LT_WT_GU
         ldr     x0, [x27, #LT_SLOT + 4*8]       // gate_proj rows, then up_proj rows
         ldr     x1, [x19, #CTX_BUF_XB]
         ldr     x2, [x19, #CTX_BUF_GATE]        // buf_gate (contiguous with buf_up)
@@ -1224,7 +1234,7 @@ transformer_forward:
         ldr     x2, [x19, #CTX_HIDDEN_DIM]
         bl      silu_mul_avx2
 
-        SET_WQ4 Q4C_DOWN
+        SET_WT  LT_WT_DOWN
         ldr     x0, [x27, #LT_SLOT + 5*8]       // down_proj
         ldr     x1, [x19, #CTX_BUF_GATE]
         ldr     x2, [x19, #CTX_BUF_XB]

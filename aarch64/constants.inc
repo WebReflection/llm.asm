@@ -197,11 +197,16 @@
 .equ ME_RP,                 56          // repack function, 0: file layout
 .equ ME_DST,                64          // offset in the weights block
 .equ ME_THP,                72
-.equ ME_FMT,                80          // rows in the file: 0 .asmbin layout, 1 GGUF Q8_0 blocks
+.equ ME_FMT,                80          // rows in the file: MF_*
 .equ ME_NSEG,               88          // 1 to 3 runs of rows (a fused matrix is several GGUF tensors)
 .equ ME_SEG,                96          // per run: file offset, rows
 .equ ME_XROWS,              144         // rows read behind the matrix's own (embedding only)
-.equ ME_SIZE,               152
+.equ ME_SRS,                152         // bytes of a row in the file (a Q6_K row is shorter than its Q8_0 form)
+.equ ME_SIZE,               160
+.equ MF_ASMBIN,             0           // ME_FMT: rows as the engine has them
+.equ MF_GG_Q8_0,            1           //   GGUF Q8_0 blocks
+.equ MF_GG_Q4_K,            2           //   GGUF Q4_K super-blocks -> Q4_K rows (the same values)
+.equ MF_GG_Q6_K,            3           //   GGUF Q6_K super-blocks -> Q8_0 rows (requantized)
 .equ LD_MAX_MATS,           4 * MODEL_MAX_LAYERS + 1
 
 // --- Limits ---
@@ -311,3 +316,11 @@
 .equ LT_SLOT,               8           // 12 pointers, descriptor slot order
 .equ LT_PROJ_M,             104         // rows of W_proj
 .equ LT_OUT_K,              112         // columns of W_out
+.equ LT_WT,                 120         // weight types (0 Q8_0, 1 Q4_0, 2 Q4_K), one byte each:
+.equ LT_WT_PROJ,            120         //   W_proj (q | k | v, or q | k when v is apart)
+.equ LT_WT_OUT,             121         //   W_out
+.equ LT_WT_GU,              122         //   gate | up
+.equ LT_WT_DOWN,            123         //   down_proj
+.equ LT_WT_V,               124         //   v_proj when it is a matrix of its own (slot LT_V_SLOT), else LT_WT_FUSED
+.equ LT_WT_FUSED,           0xFF
+.equ LT_V_SLOT,             8           // slot of a separate v_proj (free in a full-attention layer)
