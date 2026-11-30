@@ -183,6 +183,22 @@ The UEFI image of [BAREMETAL.md](BAREMETAL.md), which has the full tables. AMI b
 
 The first boot on c7g.xlarge, of an earlier commit, stopped at the network card: the ENA driver sent placement policy 2 for the TX queue where a queue in device memory needs 3, and the device model used for testing had accepted it. The model now refuses it.
 
+## Streaming loader, GGUF, pre-tokenizer
+
+2026-11-30, commit 8ad66d2, x86-64 host, A64 binaries under `qemu-aarch64 -cpu max`, the image under `qemu-system-aarch64`. Every engine now loads its model through `aarch64/loader.s`; nothing is mapped.
+
+| | result |
+|---|---|
+| `test-e2e-a64` (381 cases), `test-q35-e2e-a64` (165) | byte-identical with the x86 recordings |
+| `test-fast-e2e-a64`, `test-q35-fast-a64`, `test-kernels-a64`, `test-fast-a64`, `test-rt-a64`, `test-q35-rt-a64`, `test-numa-a64`, `test-rss-a64`, `test-q4-a64`, `test-worker-a64`, `test-q35-worker-a64`, `test-v3-cross`, `test-tune-a64`, `test-repack-e2e-a64`, `test-cpus-a64`, `test-bigfile`, `test-server`, `test-q35-server`, `check-a64-clang` | pass |
+| `test-gguf-a64`, `test-pretok-a64` | pass |
+| `test-baremetal-a64` (with `test-baremetal-load-a64`) | pass |
+| Exact and fast binaries against the binaries built before the loader: 87 fixture files; 24 models with every kernel forced | same stdout, stderr and exit code |
+| Stock `Qwen3-0.6B-Q8_0.gguf`, exact build and fast build with `il16sdot` | same stdout and logits as the `.asmbin` made from it by `scripts/gguf_to_asmbin.py`; tokenizer tables byte-identical with the project's export of the model; the weights differ from that export's ([MODELS.md](MODELS.md#gguf)) |
+| `--pretok` with the Qwen3 vocabulary, 47 chunks | the reference tokenizer's ids |
+
+On hardware: the bare-metal load step at commit a6fd4fb, c7g.xlarge ([BAREMETAL.md](BAREMETAL.md#load-step)). Not on hardware: the Linux binary with the loader (start-up time, resident size, NUMA placement on Graviton5), any GGUF file, `--pretok`, the native suites (`test-a64-native`; the golden tarball must be made again, its RSS and NUMA cases have changed).
+
 ## Not tested
 
 Deployment and platforms:
