@@ -71,32 +71,36 @@
 // ----------------------------------------------------------------------------
 // Selection table: THE place where the kernel choice per CPU lives.
 // Row: implementer (MIDR[31:24]), part number (MIDR[15:4], Q8_SEL_ANY = any
-// part), T, Q8 kernel when threads <= T, Q8 kernel when threads > T, Q4
-// kernel when threads <= T, Q4 kernel when threads > T. First match wins; no
+// part), T, Q8 kernel when threads <= T, Q8 kernel when threads > T, T4, Q4
+// kernel when threads <= T4, Q4 kernel when threads > T4. First match wins; no
 // match -> Q8K_DEFAULT, Q4K_DEFAULT. "threads" is the -t value clamped to
 // [1, 64] (the pool size asked for). The Q8 columns come from measurement:
 // native decode throughput (real Qwen3-0.6B, 1.7B and 4B weights) of these
 // kernels forced with --kernel, at 1 to 64 threads on AWS Graviton2 (N1),
 // Graviton3 (V1), Graviton4 (V2) and Graviton5 (V3) and at 1 to 12 threads in
 // a Linux VM on an Apple M5. Summary in DESIGN.md "Run-time kernel selection".
-// The Q4 columns are NOT measured: each follows the layout family of the Q8
-// kernel next to it (interleaved copy -> q4il, plain -> q4r1). Change them
-// after running scripts/bench_q4.sh on the hardware.
+// The Q4 columns: decode throughput of q4r1 and q4il forced with --q4-kernel
+// at 1, 8 and 32 threads (real Qwen3-1.7B, Q4_0 and Q4_K) on Graviton2-5.
+// q4il is faster at 1 and 8 threads on all four; at 32 threads the two are
+// level on Graviton2-4 and q4r1 is faster on Graviton5 (two NUMA nodes).
+// Nothing was measured between 8 and 32 threads, so the Graviton5 threshold
+// is the last point where q4il is ahead (8) and the Graviton2 one stays at
+// the Q8 threshold. Apple: q4il is the faster kernel on an M5 at 1-12 threads.
 // If il8mmla is chosen on a CPU without HWCAP2_I8MM, il16sdot is used.
 // ----------------------------------------------------------------------------
         .equ    Q8_SEL_ROW, 12
-.macro  Q8SEL impl, part, t, k_le, k_gt, q4_le, q4_gt
+.macro  Q8SEL impl, part, t, k_le, k_gt, t4, q4_le, q4_gt
         .hword  \impl, \part
-        .byte   \t, \k_le, \k_gt, \q4_le, \q4_gt, 0, 0, 0
+        .byte   \t, \k_le, \k_gt, \q4_le, \q4_gt, \t4, 0, 0
 .endm
         .section .rodata
         .balign 8
 q8_sel_tab:
-        Q8SEL   0x41, 0xd0c, 16, Q8K_IL16SDOT, Q8K_R1LEGACY, Q4K_IL, Q4K_R1  // Neoverse N1 (Graviton2): il16sdot <= 16 threads
-        Q8SEL   0x41, 0xd40, 64, Q8K_IL16SDOT, Q8K_IL16SDOT, Q4K_IL, Q4K_IL  // Neoverse V1 (Graviton3): il16sdot
-        Q8SEL   0x41, 0xd4f,  8, Q8K_IL16SDOT, Q8K_IL8MMLA, Q4K_IL, Q4K_IL   // Neoverse V2 (Graviton4): il16sdot <= 8 threads
-        Q8SEL   0x41, 0xd84,  4, Q8K_IL16SDOT, Q8K_R1NONE, Q4K_IL, Q4K_R1    // Neoverse V3 (Graviton5): il16sdot <= 4 threads
-        Q8SEL   0x61, Q8_SEL_ANY, 64, Q8K_IL16SDOT, Q8K_IL16SDOT, Q4K_IL, Q4K_IL // Apple: il16sdot
+        Q8SEL   0x41, 0xd0c, 16, Q8K_IL16SDOT, Q8K_R1LEGACY, 16, Q4K_IL, Q4K_R1  // Neoverse N1 (Graviton2): il16sdot, q4il <= 16 threads
+        Q8SEL   0x41, 0xd40, 64, Q8K_IL16SDOT, Q8K_IL16SDOT, 64, Q4K_IL, Q4K_IL  // Neoverse V1 (Graviton3): il16sdot, q4il
+        Q8SEL   0x41, 0xd4f,  8, Q8K_IL16SDOT, Q8K_IL8MMLA, 64, Q4K_IL, Q4K_IL   // Neoverse V2 (Graviton4): il16sdot <= 8 threads; q4il
+        Q8SEL   0x41, 0xd84,  4, Q8K_IL16SDOT, Q8K_R1NONE,   8, Q4K_IL, Q4K_R1   // Neoverse V3 (Graviton5): il16sdot <= 4, q4il <= 8 threads
+        Q8SEL   0x61, Q8_SEL_ANY, 64, Q8K_IL16SDOT, Q8K_IL16SDOT, 64, Q4K_IL, Q4K_IL // Apple: il16sdot, q4il
         .hword  0, 0                                         // end
         .byte   0, 0, 0, 0, 0, 0, 0, 0
 
@@ -528,10 +532,12 @@ q8_rt_init:
         ldrb    w12, [x9, #4]                   // T
         ldrb    w13, [x9, #5]                   // Q8: threads <= T
         ldrb    w14, [x9, #6]                   // Q8: threads > T
-        ldrb    w15, [x9, #7]                   // Q4: threads <= T
-        ldrb    w16, [x9, #8]                   // Q4: threads > T
+        ldrb    w15, [x9, #7]                   // Q4: threads <= T4
+        ldrb    w16, [x9, #8]                   // Q4: threads > T4
+        ldrb    w17, [x9, #9]                   // T4
         cmp     x20, x12
         csel    x0, x13, x14, ls
+        cmp     x20, x17
         csel    x1, x15, x16, ls
         b       7f
 6:

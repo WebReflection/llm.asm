@@ -263,7 +263,8 @@ def cmd_sel(a):
         for midr, t, k8, k4 in [("0x413fd0c1", 16, "il16sdot", "q4il"), ("0x413fd0c1", 17, "r1legacy", "q4r1"),
                                 ("0x411fd401", 64, "il16sdot", "q4il"),
                                 ("0x410fd4f1", 8, "il16sdot", "q4il"), ("0x410fd4f1", 9, "il8mmla", "q4il"),
-                                ("0x410fd840", 4, "il16sdot", "q4il"), ("0x410fd840", 5, "r1none", "q4r1"),
+                                ("0x410fd840", 4, "il16sdot", "q4il"), ("0x410fd840", 5, "r1none", "q4il"),
+                                ("0x410fd840", 8, "r1none", "q4il"), ("0x410fd840", 9, "r1none", "q4r1"),
                                 ("0x610f0220", 3, "il16sdot", "q4il"),
                                 ("0x410fd0b0", 1, "r2pf512", "q4r1"), ("0x0", 2, "r2pf512", "q4r1")]:
             if k8 == "il8mmla" and not i8mm:
