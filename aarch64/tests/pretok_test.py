@@ -2,7 +2,11 @@
 """pretok_test.py -- --pretok against the reference tokenizer.
 
   pretok_test.py --bin EXACT_BINARY [--fast FAST_BINARY] --gguf MODEL.gguf [--run "qemu-aarch64 -cpu max"]
-                 [--texts FILE ...] [--max-chunks N]
+                 [--texts FILE ...] [--max-chunks N] [--asmbin]
+
+--asmbin: the engines get the .asmbin that scripts/gguf_to_asmbin.py makes of
+the GGUF file, so the x86 engine (which reads no GGUF) takes the same test:
+  pretok_test.py --bin build/asm-llm --gguf MODEL.gguf --asmbin
 
 The reference is Hugging Face `tokenizers` (pip install tokenizers) given the
 GGUF file's own vocabulary and merges and the Qwen pre-tokenizer: the Split
@@ -22,6 +26,8 @@ import os
 import shlex
 import subprocess
 import sys
+import shutil
+import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "..", "scripts"))
@@ -68,6 +74,9 @@ def main():
     ap.add_argument("--bin", required=True)
     ap.add_argument("--fast", help="a fast build: its defaults and switches, on the hand-written cases")
     ap.add_argument("--gguf", required=True)
+    ap.add_argument("--asmbin", action="store_true",
+                    help="run the engines on the .asmbin scripts/gguf_to_asmbin.py makes of the GGUF file "
+                         "(the x86 engine reads no GGUF)")
     ap.add_argument("--run", default="")
     ap.add_argument("--texts", nargs="*", default=[])
     ap.add_argument("--max-chunks", type=int, default=0)
@@ -97,9 +106,14 @@ def main():
     if a.max_chunks:
         chunks = chunks[:a.max_chunks]
     fails = differ_without = n_tok = 0
+    model, tmp = a.gguf, None
+    if a.asmbin:
+        tmp = tempfile.mkdtemp(prefix="pretok-", dir="/dev/shm" if os.path.isdir("/dev/shm") else None)
+        model = os.path.join(tmp, "model.asmbin")
+        gguf_to_asmbin.convert(gguf_to_asmbin.GGUF(a.gguf), model)
 
     def ids(binary, text, flag):
-        cmd = shlex.split(a.run) + [binary, "-m", a.gguf, "--raw", "-p", text, "-n", "1", "-t", "2", "-c", "1024",
+        cmd = shlex.split(a.run) + [binary, "-m", model, "--raw", "-p", text, "-n", "1", "-t", "2", "-c", "1024",
                                     "--print-tokens"] + ([flag] if flag else [])
         p = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=3600)
         line = [l for l in p.stderr.split(b"\n") if l.startswith(b"PROMPT_TOKENS:")]
@@ -125,6 +139,8 @@ def main():
             i = next((k for k in range(min(len(want), len(got))) if want[k] != got[k]), min(len(want), len(got)))
             print("FAIL  %r: %d reference ids, %d from the engine, first difference at %d: %s / %s"
                   % (text[:60], len(want), len(got), i, want[i:i + 6], got[i:i + 6]))
+    if tmp:
+        shutil.rmtree(tmp)
     print("pretok_test: %d chunks, %d reference tokens, %d failure(s); without --pretok %d chunks get other ids"
           % (len(chunks), n_tok, fails, differ_without))
     return 1 if fails else 0

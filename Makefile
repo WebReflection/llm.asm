@@ -75,6 +75,7 @@ P1_SHARED_OBJS := \
 	$(BUILD)/matmul.o \
 	$(BUILD)/threads.o \
 	$(BUILD)/tokenizer.o \
+	$(BUILD)/pretok.o \
 	$(BUILD)/transformer.o
 
 P1_OBJS := $(P1_SHARED_OBJS) $(BUILD)/main.o
@@ -89,7 +90,7 @@ TEST_OBJS := \
 Q35_BUILD  := $(BUILD)/q35
 Q35_TARGET := $(BUILD)/asm-llm-qwen35
 Q35_AFLAGS := -f elf64 -DFAST_Q8=1 -DQWEN35=1 -I$(SHARED_DIR)/
-Q35_OBJS   := $(foreach o,syscalls math matmul threads tokenizer transformer main,$(Q35_BUILD)/$(o).o)
+Q35_OBJS   := $(foreach o,syscalls math matmul threads tokenizer pretok transformer main,$(Q35_BUILD)/$(o).o)
 
 TEST_Q4_OBJS := \
 	$(BUILD)/syscalls.o \
@@ -173,6 +174,8 @@ $(TEST): $(TEST_OBJS)
 	$(LD) $(LDFLAGS) $(TEST_OBJS) -o $@
 
 # Q4_0 / Q4_K x86 kernels against a NumPy reference (python3 + numpy)
+$(BUILD)/pretok.o $(Q35_BUILD)/pretok.o: $(SHARED_DIR)/unicode.inc
+
 $(BUILD)/test_q4.o: $(P1_DIR)/test_q4.asm $(SHARED_DIR)/constants.inc $(FAST_Q8_STAMP) | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
 
@@ -1687,6 +1690,13 @@ PRETOK_GGUF ?= $(GGUF_DIR)/synth-g1.gguf
 test-pretok-a64: $(A64_EXACT_TARGET) $(A64_FAST_TARGET) $(GGUF_DIR)/gguf.json
 	$(PYTHON) $(A64_DIR)/tests/pretok_test.py --bin $(A64_EXACT_TARGET) --fast $(A64_FAST_TARGET) \
 		--gguf $(PRETOK_GGUF) --run "$(A64_RUN)" \
+		--texts $(wildcard scripts/eval_texts/*.txt)
+
+# The x86 engine's --pretok against the same reference, on the .asmbin made of
+# the same GGUF file (x86-64 hosts)
+.PHONY: test-pretok-x86
+test-pretok-x86: $(TARGET) $(GGUF_DIR)/gguf.json
+	$(PYTHON) $(A64_DIR)/tests/pretok_test.py --bin $(TARGET) --gguf $(PRETOK_GGUF) --asmbin \
 		--texts $(wildcard scripts/eval_texts/*.txt)
 
 # The load step: models streamed into the layouts of forced kernels, files the
