@@ -107,11 +107,11 @@ The ARM64 engine (Linux binary and bare-metal image) loads a GGUF file as it is 
 |---|---|
 | Container | GGUF version 3: header, key / value table, tensor table. Another version is refused as any file that is no model (`error: failed to load .asmbin model`) |
 | Architecture | `general.architecture` = `qwen3`; dimensions from `qwen3.block_count`, `embedding_length`, `feed_forward_length`, `attention.head_count`, `head_count_kv`, `key_length`, `layer_norm_rms_epsilon`, `rope.freq_base`, `context_length` |
-| Tensors | Q8_0 matrices, F32 norm vectors. Any other type is refused with one line naming the tensor and the type (`error: GGUF tensor blk.1.ffn_up.weight has type Q4_K, which is not supported`) |
+| Tensors | Q8_0, Q4_K and Q6_K matrices, F32 norm vectors; the types may change from tensor to tensor and from layer to layer, as in a Q4_K_M file ([below](#q4_k_m-files)). Any other type (F16, F32 matrices, the other K formats), and Q4_K or Q6_K on rows that are not a multiple of 256 weights, is refused with one line naming the tensor and the type (`error: GGUF tensor blk.1.ffn_up.weight has type Q4_K, which is not supported`) |
 | Tokenizer | built at load from `tokenizer.ggml.tokens`, `token_type` and `merges` (`tokenizer.ggml.model` must be `gpt2`): the same tables an export has |
-| Chat template | not interpreted. The engine's built-in Qwen template is used, and a file whose `tokenizer.chat_template` is not a known Qwen template (by its hash; one entry: Qwen3) is refused |
+| Chat template | not interpreted. The engine's built-in Qwen template is used, and a file whose `tokenizer.chat_template` is not a known Qwen template (by its hash; two entries: Qwen3 as Qwen publishes it, and the variant in Unsloth's Qwen3 files) is refused |
 | Context | the smaller of `qwen3.context_length` and 4096 (the exporter's default), then `-c` |
-| Exact mode | allowed: the Q8_0 values are moved, not recomputed |
+| Exact mode | allowed: Q8_0 and Q4_K values are moved, not recomputed; the Q6_K conversion is integer arithmetic and one correctly rounded float32 product and quotient per block, the same on any machine |
 
 What a stock file holds, recorded from `Qwen3-0.6B-Q8_0.gguf` (Qwen/Qwen3-0.6B-GGUF, 639,446,688 bytes): 28 metadata keys (`general.architecture`, `type`, `name`, `finetune`, `basename`, `size_label`, `quantization_version`, `file_type`; the ten `qwen3.*` keys above and `attention.value_length`; `tokenizer.ggml.model`, `pre` = `qwen2`, `tokens` (151,936), `token_type`, `merges` (151,387), `eos_token_id`, `padding_token_id`, `bos_token_id`, `add_bos_token`; `tokenizer.chat_template`, 4100 bytes), 310 tensors: 197 Q8_0, 113 F32; tensor data from byte 5,951,136.
 
@@ -121,7 +121,33 @@ Checked with that file under emulation (2026-11-30, `make test-gguf-real-a64`):
 - The header and the whole tokenizer section built from the GGUF are byte-identical with those of the project's own export of Qwen3-0.6B, so prompts get the same token ids.
 - The weights are not the same numbers as the project's export: the two files were quantized separately (0.8% of the embedding's int8 values differ by one; in the layer matrices a third of the values and half of the block scales differ). The two prompts tried gave the same generated ids and text from both files, with different logits. Byte-identical output between a stock GGUF and an export is not to be expected in general.
 
-Not done: Q4_K_M files (Q4_K, Q6_K, F16 tensors), Qwen3.5, GGUF on hardware, GGUF versions 1 and 2, big-endian files. `tokenizer.ggml.pre` is not read: the pre-tokenizer is the `--pretok` option, for any model file.
+### Q4_K_M files
+
+What the loader does with each type:
+
+| GGUF type | In the engine | Changed? |
+|---|---|---|
+| Q8_0 | Q8_0 rows | no: the int8 values and fp16 scales are moved |
+| Q4_K | the engine's Q4_K rows | no: the same 4-bit codes, 6-bit scales and minimums, `d` and `dmin`, in another byte order |
+| Q6_K | Q8_0 rows | yes: requantized at load, the engine has no 6-bit kernel |
+
+Q6_K to Q8_0: a Q6_K weight is `d * v` with the integer `v = scale * (q - 32)` (`scale` an int8 per 16 weights, `q` 6 bits) and an fp16 `d` per 256 weights. Per 32 weights, with `m` the largest `|v|`: `q8 = sign(v) * floor((2 * |v| * 127 + m) / (2 * m))` and the block's scale is `d * m / 127` computed in float32 and rounded to fp16; a block of zeros stays zeros. The step of a block becomes `m / 127` of `d` where the file had `scale`, so most weights move by a fraction of a step.
+
+Types per layer: the engine runs q, k and v as one matrix and gate and up as one. In a file where attn_v has another type than attn_q and attn_k in some layer, that layer's v projection is a matrix of its own with its own kernel. attn_q and attn_k of a layer must have one type, and so must ffn_gate and ffn_up; a Q4_K embedding is refused. Each with one line.
+
+Such a file has no `.asmbin` form (an `.asmbin` has one type per projection for all layers), so `scripts/gguf_to_asmbin.py` refuses it, and the check is `scripts/gguf_ref.py`: a numpy forward pass on the weights the loader makes, compared with the engine's logits.
+
+Memory: Q6_K tensors grow from 210 to 272 bytes per 256 weights when they become Q8_0.
+
+Recorded from `Qwen3-1.7B-Q4_K_M.gguf` (Unsloth's quantization, 1,107,409,472 bytes): 32 metadata keys, 310 tensors. `token_embd.weight` Q6_K; attn_q, attn_k, attn_output, ffn_gate, ffn_up Q4_K in all 28 layers; attn_v and ffn_down Q6_K in layers 0, 1, 2, 5, 8, 11, 14, 17, 20, 23 to 27 and Q4_K in the others; norm vectors F32. Its chat template (4761 bytes) differs from Qwen's (4100 bytes) in two places, neither in what the engine's built-in template renders: the search for the last user message before tool responses is written as a forward loop with slice comparisons in place of a reversed loop with `in`, and the reasoning text is split with the `first` / `last` filters in place of `[0]` / `[-1]`.
+
+Checked with that file under emulation (2026-11-30, fast build, `r2pf512` and `q4r1`, 2 threads):
+
+- "What is the capital of France?" is answered "The capital of France is **Paris**." (9 tokens, then the end token).
+- `scripts/gguf_ref.py`, 12 token positions: the engine's logits differ from the numpy reference on the loader's weights by at most 1.3% of the spread of a position's logits, the most likely token is the same at all 12, KL 0.0009.
+- The same reference on the file's own Q6_K values against the requantized ones: at most 1.9% of the spread, same most likely token at all 12, KL 0.0004. That is what the Q6_K to Q8_0 step costs on this sample; no perplexity was measured, and no comparison with llama.cpp on the same file was made.
+
+Not done: F16 and F32 matrices and the other K formats (Q3_K, Q5_K, Q2_K), a 6-bit kernel, perplexity of a Q4_K_M file, Qwen3.5, a Q4_K_M file on hardware or on the bare-metal image with a real file, GGUF versions 1 and 2, big-endian files. `tokenizer.ggml.pre` is not read: the pre-tokenizer is the `--pretok` option, for any model file.
 
 ## Format versions
 

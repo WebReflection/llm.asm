@@ -49,8 +49,8 @@ The disk image is GPT with one FAT32 EFI system partition:
     \MODEL.BIN            the model (any name; see model=)
 
 Models: any file the ARM64 engine reads: `.asmbin`, or a Qwen3 GGUF file with
-Q8_0 weights ([MODELS.md](MODELS.md#gguf); on the image under QEMU with a
-generated file only). Qwen3 with Q8_0, Q4_0 and Q4_K
+Q8_0 or Q4_K_M weights ([MODELS.md](MODELS.md#gguf); on the image under QEMU
+with generated files only). Qwen3 with Q8_0, Q4_0 and Q4_K
 weights and Qwen3.5 (`.asmbin` v3) run in the same image; the chat template
 ids of a v3 model come from the engine.
 

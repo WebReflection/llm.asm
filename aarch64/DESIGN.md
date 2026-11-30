@@ -2272,11 +2272,32 @@ own code.
   matrices entries of the matrix list, each tensor checked for type, shape
   and place in the file (`gg_tensor`). A fused matrix is a list of runs:
   q | k | v are three tensors, gate | up two (`ME_NSEG`, `ME_SEG`).
-- Matrix loop: rows arrive as GGUF Q8_0 blocks (fp16 scale, 32 int8) and
-  `gg_q8_rows` writes them as `.asmbin` rows (K int8, K/32 scales): for a
-  plain kernel straight into place, for an interleaved one into the second
-  half of the scratch buffer, from where the kernel's repack function takes
-  them. Same bytes per row in both layouts.
+- Matrix loop: an entry of the matrix list has a format (`ME_FMT`: `.asmbin`
+  rows, GGUF Q8_0, Q4_K or Q6_K) and the bytes of a row in the file
+  (`ME_SRS`); `ld_conv` gives the function that turns file rows into the
+  engine's rows: for a plain kernel straight into place, for an interleaved
+  one into the second half of the scratch buffer, from where the kernel's
+  repack function takes them. Same bytes per row in both layouts.
+  - `gg_q8_rows`: Q8_0 blocks (fp16 scale, 32 int8) to K int8, K/32 scales.
+  - `gg_q4k_rows`: a Q4_K super-block (d, dmin, 12 bytes of packed 6-bit
+    scales and minimums, 128 code bytes) to the engine's row: the code
+    bytes of the row, then per super-block d, dmin, eight bytes
+    `sc | m << 4` (low four bits) and a word of the high two bits. No
+    arithmetic on the values.
+  - `gg_q6k_rows`: Q6_K to Q8_0. Per super-block the 256 integers
+    `scale * (q - 32)` (int16), then per 32 of them the largest magnitude
+    m, `q8 = sign(v) * ((2 |v| 127 + m) / (2 m))` in integers, and the
+    scale `fp16(float32(d) * float32(m) / 127)`. Integer steps and three
+    correctly rounded float operations: the same bytes on any machine, and
+    the bytes `scripts/gguf_to_asmbin.py` computes.
+- Weight types per layer: the layer table has a type byte per projection
+  group (`LT_WT_PROJ`, `LT_WT_OUT`, `LT_WT_GU`, `LT_WT_DOWN`) that the
+  forward pass sets before each matmul (`SET_WT`); an `.asmbin` fills all
+  layers alike from its header. Where a GGUF layer's attn_v has another
+  type than attn_q and attn_k, `gg_plan` makes two matrices, q | k and v
+  (slot `LT_V_SLOT`, type `LT_WT_V`, otherwise `LT_WT_FUSED`), and the
+  layer runs a second matmul for v into its part of the projection
+  buffer. q with k, and gate with up, must agree in type.
 - `gg_tokenizer`: the four tables of an `.asmbin` tokenizer section, the way
   `export_weights.py` builds them. Token text: a NORMAL token's characters
   are the GPT-2 byte alphabet (U+0021..U+00FF printable as themselves,
@@ -2293,9 +2314,12 @@ own code.
 
 `scripts/gguf_to_asmbin.py` does the same conversion in Python and writes
 the `.asmbin`; the tests require the engine to print the same bytes for
-both (`make test-gguf-a64`: generated files, every kernel, fourteen files
-that must be refused; `make test-gguf-real-a64`: a real file). Results with
-the stock Qwen3-0.6B file: docs/MODELS.md, "GGUF".
+both (`make test-gguf-a64`: generated files, every kernel, sixteen files
+that must be refused; `make test-gguf-real-a64`: a real file). A file whose
+types change by layer has no `.asmbin`; `scripts/gguf_ref.py` runs a numpy
+forward pass on the same converted weights and compares logits. Results
+with the stock Qwen3-0.6B file and a Qwen3-1.7B Q4_K_M file:
+docs/MODELS.md, "GGUF".
 
 ## Pre-tokenizer (`aarch64/pretok.s`, `--pretok`)
 
