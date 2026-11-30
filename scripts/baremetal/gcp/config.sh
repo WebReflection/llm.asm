@@ -90,35 +90,47 @@ ensure_bucket() {
 }
 # tunnel_open: set URL to where the instance's HTTP port is reached. With an
 # external address that is the address; without, an IAP tunnel to
-# localhost:$TUNNEL_PORT, opened here and closed by tunnel_close. Returns 1
-# (reason printed) if the tunnel does not open.
+# localhost:$TUNNEL_PORT, opened here and closed by tunnel_close. gcloud tries
+# a connection to the instance before it listens, so an open tunnel means the
+# port answers. IAP does not know a new instance at once (error 4047) and
+# refuses while the guest is not listening (4003): both are tried again for
+# TUNNEL_WAIT seconds (default 120). Returns 1 (reason printed) otherwise.
 tunnel_open() {
 	_ip=$(get ip)
 	if [ -n "$_ip" ]; then URL="http://$_ip:$HTTP_PORT"; return 0; fi
-	tunnel_close
-	gcloud compute start-iap-tunnel "$(get instance)" "$HTTP_PORT" --local-host-port "localhost:$TUNNEL_PORT" \
-		--zone "$ZONE" > "$OUT/tunnel.log" 2>&1 &
-	put tunnel-pid $!
 	URL="http://localhost:$TUNNEL_PORT"
-	_i=0
-	while [ "$_i" -lt 30 ]; do
-		if python3 -c "import socket; socket.create_connection(('localhost', $TUNNEL_PORT), 2).close()" 2>/dev/null; then
-			return 0
-		fi
-		kill -0 "$(get tunnel-pid)" 2>/dev/null || break
-		_i=$((_i + 1))
-		sleep 1
+	_end=$(( $(date +%s) + ${TUNNEL_WAIT:-120} ))
+	while :; do
+		tunnel_close
+		gcloud compute start-iap-tunnel "$(get instance)" "$HTTP_PORT" --local-host-port "localhost:$TUNNEL_PORT" \
+			--zone "$ZONE" > "$OUT/tunnel.log" 2>&1 &
+		put tunnel-pid $!
+		_i=0
+		while [ "$_i" -lt 30 ] && kill -0 "$(get tunnel-pid)" 2>/dev/null; do
+			if python3 -c "import socket; socket.create_connection(('localhost', $TUNNEL_PORT), 2).close()" 2>/dev/null; then
+				return 0
+			fi
+			_i=$((_i + 1))
+			sleep 1
+		done
+		grep -qE '4047|4003|Failed to lookup instance|failed to connect to backend' "$OUT/tunnel.log" || break
+		[ "$(date +%s)" -lt "$_end" ] || break
+		sleep 5
 	done
 	echo "no IAP tunnel to $(get instance):$HTTP_PORT; gcloud said:" >&2
 	sed 's/^/   /' "$OUT/tunnel.log" >&2
 	echo "   needs: the firewall rule of 3-launch.sh (from $IAP_RANGE), the IAP API (iap.googleapis.com)," >&2
-	echo "   and iap.tunnelInstances.accessViaIAP for this account (in roles/iap.tunnelResourceAccessor and Owner)" >&2
+	echo "   and iap.tunnelInstances.accessViaIAP for this account (in roles/iap.tunnelResourceAccessor and Owner);" >&2
+	echo "   4003 to the end means the instance never listened: see the console" >&2
 	tunnel_close
 	return 1
 }
 tunnel_close() {
 	_pid=$(get tunnel-pid)
-	[ -n "$_pid" ] && kill "$_pid" 2>/dev/null
+	if [ -n "$_pid" ]; then
+		kill "$_pid" 2>/dev/null || true
+		wait "$_pid" 2>/dev/null || true
+	fi
 	del tunnel-pid
 	return 0
 }
