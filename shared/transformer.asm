@@ -58,6 +58,10 @@ extern log_f64
 
 extern matmul_set_fp16
 extern dequant_row_q8_0
+%if Q4_ON
+extern dequant_row_q4_0
+extern matmul_set_wq4
+%endif
 extern dot_f32_avx2
 extern saxpy_f32_avx2
 
@@ -84,6 +88,45 @@ global deltanet_heads_range
 %if FAST_Q8
 global gqa_attn_range
 %endif
+
+; Select the weight type (Q4_0 / Q8_0) of the next layer matmul from CTX_Q4_LAYERS
+%macro SET_WQ4 1
+%if Q4_ON
+    xor     edi, edi                    ; 0 = Q8_0
+    test    dword [rbx + CTX_Q4_LAYERS], %1
+    jz      %%set
+    mov     edi, [rbx + CTX_Q4_TYPE]    ; 1 = Q4_0, 2 = Q4_K
+%%set:
+    call    matmul_set_wq4
+%endif
+%endmacro
+
+; %1 = dst (not rcx/rdx) = row_stride(K = %2) for projection group %3 (Q4C_*)
+; Clobbers rcx, rdx. Needs rbx = g_ctx.
+%macro ROW_STRIDE 3
+    mov     ecx, [rbx + CTX_SCALE_SHIFT]
+    mov     %1, %2
+    mov     rdx, %1
+    shr     rdx, cl
+    xor     ecx, ecx
+    test    dword [rbx + CTX_Q4_LAYERS], %3
+    setnz   cl
+    shr     %1, cl
+    add     %1, rdx
+%endmacro
+
+; model_check: %1 = row_stride(K = %2) for the Q4 info bit(s) %3 in r15d;
+; cl = scale shift. Clobbers rsi.
+%macro MC_STRIDE 3
+    mov     %1, %2
+    shr     %1, cl
+    mov     rsi, %2
+    test    r15d, %3
+    jz      %%q8
+    shr     rsi, 1
+%%q8:
+    add     %1, rsi
+%endmacro
 
 ; Helper macro: align reg up to 64 bytes
 %macro ALIGN64 1
@@ -168,22 +211,19 @@ model_init:
 
 %ifdef QWEN35
     ; Verify header magic and version (v3 only; fp16 vs fp32 scales from HDR_FLAGS)
-%else
-    ; Verify header magic and version (v1 fp32 scales or v2 fp16 scales)
-%endif
     cmp     dword [r15 + HDR_MAGIC], ASMBIN_MAGIC
     jne     .err_bad_hdr
-%ifdef QWEN35
     cmp     dword [r15 + HDR_VERSION], ASMBIN_VERSION_V3
-%else
-    mov     eax, [r15 + HDR_VERSION]
-    cmp     eax, ASMBIN_VERSION
-    je      .ver_ok
-    cmp     eax, ASMBIN_VERSION_V2
-%endif
     jne     .err_bad_hdr
-%ifdef QWEN35
 %ifndef BARE_METAL
+    ; version 3 is also the Q4 layout (128-byte header, layer_stride != 0,
+    ; Q4 flags): that one needs the default build
+    lea     rax, [rel me_v3_q4]
+    cmp     qword [r15 + HDR_LAYER_STRIDE], 0
+    jne     .err_shape
+    lea     rax, [rel me_v3_q35q4]
+    test    dword [r15 + HDR_FLAGS], HDR_FLAG_Q4_LAYERS | HDR_FLAG_Q4_EMBED | HDR_FLAG_Q4K
+    jnz     .err_shape
     ; Shape / layout checks (same order and messages as aarch64/transformer.s, v3 part)
     mov     rdi, r15
     mov     rsi, r14
@@ -193,8 +233,82 @@ model_init:
 %endif
 %endif
 %ifndef QWEN35
+    ; Verify header magic and version:
+    ;   v1 = Q8_0 + fp32 scales, v2 = Q8_0 + fp16 scales,
+    ;   v3 = v2 + Q4 tensors (HDR_FLAG_Q4_LAYERS / HDR_FLAG_Q4_EMBED; FAST_Q8=1 only)
+    cmp     dword [r15 + HDR_MAGIC], ASMBIN_MAGIC
+    jne     .err_bad_hdr
+    xor     r8d, r8d                    ; q4_layers = 0
+    xor     r9d, r9d                    ; q4_embed  = 0
+    xor     r11d, r11d                  ; q4_type   = 0
+    mov     eax, [r15 + HDR_VERSION]
+    cmp     eax, ASMBIN_VERSION
+    je      .ver_ok
+    cmp     eax, ASMBIN_VERSION_V2
+    je      .ver_ok
+%if Q4_ON
+    cmp     eax, ASMBIN_VERSION_V3
+    jne     .err_bad_hdr
+    ; version 3 is also the Qwen3.5 layout (256-byte header, layer table,
+    ; layer_stride == 0): that one needs the qwen35 build
+    lea     rax, [rel me_v3_q35]
+    cmp     qword [r15 + HDR_LAYER_STRIDE], 0
+    je      .err_shape
+    lea     rax, [rel me_v3_q4tab]
+    cmp     qword [r15 + HDR_OFF_TOKENIZER], 256
+    jae     .err_shape
+    mov     eax, ASMBIN_VERSION_V3
+    mov     edx, [r15 + HDR_FLAGS]
+    test    edx, HDR_FLAG_FP16_SCALES
+    jz      .err_bad_hdr                ; Q4_0 always uses fp16 block scales
+    test    edx, HDR_FLAG_Q4_EMBED
+    setnz   r9b
+    mov     r11d, 1                     ; Q4 layer type: 1 = Q4_0
+    test    edx, HDR_FLAG_Q4K
+    jz      .q4_type
+    mov     r11d, 2                     ;                2 = Q4_K
+.q4_type:
+    test    edx, HDR_FLAG_Q4_LAYERS
+    jz      .ver_ok
+    mov     ecx, [r15 + HDR_Q4_MASK]    ; per-projection Q4_0 mask (q,k,v,o,gate,up,down)
+    and     ecx, 0x7F
+    jnz     .q4_mask_ok
+    mov     ecx, 0x7F                   ; 0 = all seven
+.q4_mask_ok:
+    mov     r10d, ecx
+    and     r10d, 0x07                  ; q|k|v run as one fused matmul: all or none
+    jz      .q4_o
+    cmp     r10d, 0x07
+    jne     .err_bad_hdr
+    or      r8d, Q4C_QKV
+.q4_o:
+    test    ecx, 0x08
+    jz      .q4_gu
+    or      r8d, Q4C_O
+.q4_gu:
+    mov     r10d, ecx
+    and     r10d, 0x30                  ; gate|up fused as well
+    jz      .q4_down
+    cmp     r10d, 0x30
+    jne     .err_bad_hdr
+    or      r8d, Q4C_GU
+.q4_down:
+    test    ecx, 0x40
+    jz      .ver_ok
+    or      r8d, Q4C_DOWN
+%else
+    jmp     .err_bad_hdr                ; legacy FP32-activation path has no Q4_0 kernel
+%endif
 .ver_ok:
+    mov     [rbx + CTX_Q4_LAYERS], r8d
+    mov     [rbx + CTX_Q4_EMBED], r9d
+    mov     [rbx + CTX_Q4_TYPE], r11d
     ; Shape / layout checks (same order and messages as aarch64/transformer.s)
+    mov     edx, r11d
+    shl     edx, 8
+    shl     r9d, 4
+    or      edx, r9d
+    or      edx, r8d                    ; Q4 info: groups | embed << 4 | type << 8
     mov     rdi, r15
     mov     rsi, r14
     call    model_check
@@ -217,6 +331,10 @@ model_init:
     mov     [rbx + CTX_SCALE_SHIFT], edx
     mov     edi, ecx
     call    matmul_set_fp16
+%if Q4_ON
+    xor     edi, edi
+    call    matmul_set_wq4              ; until transformer_forward selects per tensor
+%endif
 
     mov     [rbx + CTX_MMAP_BASE], r15
     mov     [rbx + CTX_MMAP_SIZE], r14
@@ -640,8 +758,10 @@ model_init:
 
 %ifndef QWEN35
 ; ----------------------------------------------------------------------------
-; const char *model_check(const void *base, uint64 size)
-; rdi = mapped .asmbin (magic and version already checked), rsi = file size.
+; const char *model_check(const void *base, uint64 size, uint64 q4)
+; rdi = mapped .asmbin (magic and version already checked), rsi = file size,
+; rdx = Q4 info from the header: bits 0-3 Q4C_* groups, bit 4 embedding is
+; Q4_0, bits 8-9 type of the Q4 groups (1 Q4_0, 2 Q4_K).
 ; Returns 0 if the engine supports the header's shape and every tensor lies
 ; inside the file, else a NUL-terminated "error: ...\n" line (model_init then
 ; returns -5 and main prints it). Same checks, order and text as
@@ -654,6 +774,7 @@ model_check:
     push    r14
     push    r15
     mov     r14, rsi                    ; file size
+    mov     r15d, edx                   ; Q4 info
 
     lea     rax, [rel me_trunc]
     cmp     [rdi + HDR_FILE_SIZE], r14
@@ -719,19 +840,47 @@ model_check:
     cmp     [rdi + HDR_EOS_2], edx
     jae     .mc_ret
 
-    ; scale shift: v2 or the fp16 flag -> 4, else 3 (as model_init)
+    ; Q4 rows: 64-weight groups (Q4_0) or 256-weight super-blocks (Q4_K)
+    lea     rax, [rel me_q4k]
+    mov     edx, 63
+    mov     ecx, r15d
+    shr     ecx, 8
+    cmp     ecx, 2
+    jne     .mc_q4m
+    mov     edx, 255
+.mc_q4m:
+    test    r15d, Q4C_QKV | Q4C_GU
+    jz      .mc_q4o
+    test    r9d, edx
+    jnz     .mc_ret
+.mc_q4o:
+    test    r15d, Q4C_O
+    jz      .mc_q4d
+    test    ebx, edx
+    jnz     .mc_ret
+.mc_q4d:
+    test    r15d, Q4C_DOWN
+    jz      .mc_q4e
+    test    r10d, edx
+    jnz     .mc_ret
+.mc_q4e:
+    test    r15d, 16
+    jz      .mc_q4ok
+    test    r9d, 63
+    jnz     .mc_ret
+.mc_q4ok:
+
+    ; scale shift: v2, v3 or the fp16 flag -> 4, else 3 (as model_init)
     mov     ecx, 3
     cmp     dword [rdi + HDR_VERSION], ASMBIN_VERSION_V2
-    je      .mc_sh4
+    jae     .mc_sh4
     test    dword [rdi + HDR_FLAGS], HDR_FLAG_FP16_SCALES
     jz      .mc_sh
 .mc_sh4:
     mov     ecx, 4
 .mc_sh:
     ; one layer, same pointer walk as transformer_forward
-    mov     r8, r9
-    shr     r8, cl
-    add     r8, r9                      ; r8 = row_stride(dim)
+    MC_STRIDE r8, r9, Q4C_QKV           ; r8 = row_stride(dim) of q|k|v
     lea     rax, [r9 + r11]
     shl     rax, 3                      ; 4 norms: (2*dim + 2*head_dim) * 4
     ALIGN64 rax
@@ -745,23 +894,23 @@ model_check:
     ALIGN64 rax
     add     rax, rdx                    ; v_proj
     ALIGN64 rax
-    mov     rdx, rbx
-    shr     rdx, cl
-    add     rdx, rbx
+    MC_STRIDE r8, rbx, Q4C_O
+    mov     rdx, r8
     imul    rdx, r9
     add     rax, rdx                    ; o_proj [dim, q_dim]
     ALIGN64 rax
+    MC_STRIDE r8, r9, Q4C_GU
     mov     rdx, r10
     imul    rdx, r8
     add     rax, rdx                    ; gate_proj
     ALIGN64 rax
     add     rax, rdx                    ; up_proj
     ALIGN64 rax
-    mov     rdx, r10
-    shr     rdx, cl
-    add     rdx, r10
+    MC_STRIDE r8, r10, Q4C_DOWN
+    mov     rdx, r8
     imul    rdx, r9
     add     rax, rdx                    ; down_proj [dim, hidden_dim]
+    MC_STRIDE r8, r9, 16                ; r8 = row_stride(dim) of the embedding
     mov     rsi, [rdi + HDR_LAYER_STRIDE]
     cmp     rax, rsi
     lea     rax, [rel me_stride]
@@ -1200,19 +1349,35 @@ transformer_forward:
     mov     [rsp + 116], eax
 
     ; 1. Embedding lookup: dequantize row token_id of embed_tokens into buf_x
+    ;    emb_row_stride = (dim >> q4_embed) + (dim >> scale_shift)
     mov     rax, [rbx + CTX_DIM]
     mov     ecx, [rbx + CTX_SCALE_SHIFT]
     mov     rdx, rax
     shr     rdx, cl
+%ifdef QWEN35
     add     rdx, rax                    ; emb_row_stride = dim + (dim >> scale_shift)
+%else
+    mov     ecx, [rbx + CTX_Q4_EMBED]
+    mov     r8, rax
+    shr     r8, cl
+    add     rdx, r8
+%endif
     imul    rdi, rdx
     add     rdi, [rbx + CTX_EMB_PTR]
     mov     rsi, [rbx + CTX_BUF_X]
     mov     rdx, rax                    ; dim
+%if Q4_ON
+    test    ecx, ecx
+    jz      .emb_q8
+    call    dequant_row_q4_0
+    jmp     .emb_done
+.emb_q8:
+%endif
     call    dequant_row_q8_0
 %ifdef QWEN35
     TAP_CALL -1
 %endif
+.emb_done:
 
 %ifdef QWEN35
     ; 2. Compute RoPE cos/sin tables ONCE for this position (reused by all layers!)
@@ -1280,12 +1445,9 @@ transformer_forward:
     shl     rcx, 2
     add     rax, rcx
 
-    ; Helper: row_stride(K) = K + (K >> scale_shift) [3 for v1 fp32, 4 for v2 fp16]
-    mov     ecx, [rbx + CTX_SCALE_SHIFT]
-    mov     r12, [rbx + CTX_DIM]
-    mov     r13, r12
-    shr     r13, cl
-    add     r12, r13                    ; r12 = dim_stride (1152 v1 / 1088 v2)
+    ; row_stride(K) = (K >> q4) + (K >> scale_shift)
+    ;   [scale_shift 3 for v1 fp32, 4 for fp16; q4 = 1 if that projection group is Q4_0]
+    ROW_STRIDE r12, [rbx + CTX_DIM], Q4C_QKV   ; 1152 v1 / 1088 v2 / 576 Q4_0 (0.6B)
 
     ALIGN64 rax
     mov     [rsp + 56], rax             ; q_proj [q_dim, dim]
@@ -1305,16 +1467,13 @@ transformer_forward:
 
     ALIGN64 rax
     mov     [rsp + 80], rax             ; o_proj [dim, q_dim]
-    mov     ecx, [rbx + CTX_SCALE_SHIFT]
-    mov     r13, [rbx + CTX_Q_DIM]
-    mov     rdx, r13
-    shr     rdx, cl
-    add     r13, rdx                    ; q_dim_stride (2304 v1 / 2176 v2)
+    ROW_STRIDE r13, [rbx + CTX_Q_DIM], Q4C_O   ; 2304 v1 / 2176 v2 / 1152 Q4_0
     imul    r13, [rbx + CTX_DIM]
     add     rax, r13
 
     ALIGN64 rax
     mov     [rsp + 88], rax             ; gate_proj [hidden_dim, dim]
+    ROW_STRIDE r12, [rbx + CTX_DIM], Q4C_GU
     mov     rcx, [rbx + CTX_HIDDEN_DIM]
     imul    rcx, r12
     add     rax, rcx
@@ -1354,6 +1513,7 @@ transformer_forward:
     mov     rdi, [rsp + SLOT(2)]        ; W_proj rows [q | k | v | gate?]
 %else
     ; --- 3b. Fused Q + K + V projection in ONE parallel matmul (zero padding between q/k/v!) ---
+    SET_WQ4 Q4C_QKV
     mov     rdi, [rsp + 56]             ; q_proj (contiguous with k_proj, v_proj)
 %endif
     mov     rsi, [rbx + CTX_BUF_XB]
@@ -1646,6 +1806,7 @@ transformer_forward:
 %ifdef QWEN35
     mov     rdi, [rsp + SLOT(3)]        ; o_proj
 %else
+    SET_WQ4 Q4C_O
     mov     rdi, [rsp + 80]             ; o_proj
 %endif
     mov     rsi, [rbx + CTX_BUF_ATT_OUT]
@@ -1678,6 +1839,7 @@ transformer_forward:
 %ifdef QWEN35
     mov     rdi, [rsp + SLOT(4)]        ; gate_proj (contiguous with up_proj)
 %else
+    SET_WQ4 Q4C_GU
     mov     rdi, [rsp + 88]             ; gate_proj (contiguous with up_proj)
 %endif
     mov     rsi, [rbx + CTX_BUF_XB]
@@ -1697,6 +1859,7 @@ transformer_forward:
 %ifdef QWEN35
     mov     rdi, [rsp + SLOT(5)]        ; down_proj
 %else
+    SET_WQ4 Q4C_DOWN
     mov     rdi, [rsp + 104]            ; down_proj
 %endif
     mov     rsi, [rbx + CTX_BUF_GATE]
@@ -1731,6 +1894,10 @@ transformer_forward:
     TAP_CALL -2
 %endif
 
+%if Q4_ON
+    mov     edi, [rbx + CTX_Q4_EMBED]   ; LM head uses the embedding weight type
+    call    matmul_set_wq4
+%endif
     mov     rdi, [rbx + CTX_EMB_PTR]    ; tied embeddings!
     mov     rsi, [rbx + CTX_BUF_X]
     mov     rdx, [rbx + CTX_BUF_LOGITS]
@@ -2208,12 +2375,17 @@ me_hd:     db "error: head_dim must be a multiple of 32", 10, 0
 me_gqa:    db "error: n_heads must be a multiple of n_kv_heads", 10, 0
 me_maxk:   db "error: dim, hidden_dim and n_heads*head_dim must be at most 16384", 10, 0
 me_vocab:  db "error: vocab_size is too small for the Qwen3 special tokens", 10, 0
+me_v3_q35: db "error: this is a Qwen3.5 model file (.asmbin v3 with a layer table); use the qwen35 build (make inference-qwen35)", 10, 0
+me_v3_q4tab: db "error: .asmbin v3 with a uniform layer stride and a 256-byte header: neither a Q4 nor a Qwen3.5 file", 10, 0
+me_q4k:    db "error: Q4 weights need row lengths that are multiples of 64 (Q4_0) or 256 (Q4_K)", 10, 0
 me_stride: db "error: layer_stride is smaller than one layer's tensors", 10, 0
 me_range:  db "error: a tensor in the model header lies outside the file", 10, 0
 %endif
 %ifdef QWEN35
 %ifndef BARE_METAL
 ; model_check messages, .asmbin v3 (byte-identical in aarch64/transformer.s)
+me_v3_q4:  db "error: this is a Q4 model file (.asmbin v3 with a uniform layer stride); use the default build (make inference)", 10, 0
+me_v3_q35q4: db "error: Qwen3.5 model file with Q4 flags, which is not supported", 10, 0
 me_trunc:  db "error: model file is shorter than its header says (truncated or incomplete copy)", 10, 0
 me_untied: db "error: model has an untied lm_head (tie_word_embeddings false), which is not supported", 10, 0
 me_qknorm: db "error: model header lacks the QK-norm flag: not a Qwen3 .asmbin", 10, 0

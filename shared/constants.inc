@@ -51,10 +51,24 @@
 %else
 %define ASMBIN_VERSION      1
 %define ASMBIN_VERSION_V2   2
+%define ASMBIN_VERSION_V3   3           ; v2 + Q4 tensors (see HDR_FLAG_Q4_*); layer_stride != 0
+%endif
+; Two layouts carry version 3. Qwen3.5 (the QWEN35 build): 256-byte header,
+; layer table, HDR_LAYER_STRIDE == 0. Q4 (the default build): the 128-byte v2
+; header with Q4 flags, HDR_LAYER_STRIDE != 0. Each build rejects the other.
+%ifdef QWEN35
+%define Q4_ON               0
+%elifdef FAST_Q8
+%define Q4_ON               FAST_Q8
+%else
+%define Q4_ON               0
 %endif
 %define HDR_FLAG_TIED_EMB   1
 %define HDR_FLAG_QK_NORM    2
 %define HDR_FLAG_FP16_SCALES 4
+%define HDR_FLAG_Q4_LAYERS  8           ; v3: the 7 per-layer projections are Q4_0
+%define HDR_FLAG_Q4_EMBED   16          ; v3: tied embedding / LM head is Q4_0
+%define HDR_FLAG_Q4K        32          ; v3: the Q4 layer projections use the Q4_K layout
 
 %define HDR_MAGIC           0
 %define HDR_VERSION         4
@@ -103,6 +117,10 @@
 %define HDR_TOK_NL2         208
 %define HDR_ARGMAX_LIMIT    212         ; valid token ids are < this (0 -> vocab_size)
 ; 216..255 reserved (zero)
+%endif
+%ifndef QWEN35
+%define HDR_Q4_MASK         112         ; Q4 v3 u32: bit i = projection i (q,k,v,o,gate,up,down)
+                                        ; is Q4; 0 = all seven (if HDR_FLAG_Q4_LAYERS)
 %endif
 
 %ifdef QWEN35
@@ -254,5 +272,14 @@
 %define CTX_TPL_THINK_NL    576         ; 1: think=1 appends "<think>\n" (Qwen3.5 template); 0: nothing (Qwen3)
 %define CTX_SIZE            640
 %else
-%define CTX_SIZE            384
+; Q4_0 (v3): row_stride(K) = (K >> q4) + (K >> scale_shift), q4 = 1 for Q4_0, 0 for Q8_0
+%define CTX_Q4_LAYERS       376         ; uint32: Q4C_* mask of the Q4_0 projection groups
+%define Q4C_QKV             1           ;   fused q|k|v
+%define Q4C_O               2           ;   o_proj
+%define Q4C_GU              4           ;   fused gate|up
+%define Q4C_DOWN            8           ;   down_proj
+%define Q4C_ALL             15
+%define CTX_Q4_TYPE         384         ; uint32: weight type of the Q4 projections (1 Q4_0, 2 Q4_K)
+%define CTX_Q4_EMBED        380         ; uint32: 1 = tied embedding / LM head is Q4_0
+%define CTX_SIZE            392
 %endif
