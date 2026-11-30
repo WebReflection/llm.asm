@@ -35,12 +35,13 @@ STATE="$HERE/.state${RIG:+-$RIG}"               # ids of what was created, one f
 OUT="$HERE/out${RIG:+-$RIG}"
 mkdir -p "$STATE" "$OUT"
 
-# key of the .asmbin in $BUCKET (any model the engine loads: Q8_0, Q4_K, Q4_0,
-# Qwen3.5) and the model id the API reports; remembered by 1-upload-source.sh
+# key of the model file in $BUCKET (any file the engine loads: .asmbin with Q8_0,
+# Q4_K, Q4_0 or Qwen3.5, or a Qwen3 GGUF file) and the model id the API reports; remembered by 1-upload-source.sh
 : "${MODEL_KEY:=$(cat "$STATE/model-key" 2>/dev/null || echo in/qwen3-0.6b-q8_0.asmbin)}"
 _base=${MODEL_KEY##*/}
 [ "$MODEL_KEY" = in/qwen3-0.6b-q8_0.asmbin ] && _base=qwen3-0.6b.asmbin
-: "${MODEL_NAME:=$(cat "$STATE/model-name" 2>/dev/null || echo "${_base%.asmbin}")}"
+_base=${_base%.asmbin}
+: "${MODEL_NAME:=$(cat "$STATE/model-name" 2>/dev/null || echo "${_base%.gguf}")}"
 
 # one run id per source upload; later steps reuse it
 if [ -f "$STATE/run" ]; then RUN=$(cat "$STATE/run"); else RUN=""; fi
