@@ -572,6 +572,138 @@ TDET_THREADS = (1, 2, 3, 4, 5, 7, 8, 16)
 
 
 # ----------------------------------------------------------------------------
+# Qwen3.5 matrix (record --matrix qwen35): the .asmbin v3 fixtures of
+# gen_synth_model.py --arch qwen35 against build/asm-llm-qwen35. Covers what
+# the model changes (DeltaNet state over positions and across chat turns,
+# gated attention, partial RoPE, header token ids, sampling limit, both scale
+# types, the v3 load checks); option parsing is covered by the Qwen3 matrix.
+# ----------------------------------------------------------------------------
+Q35_MODELS = [f"synth-{s}-v3{f}.asmbin" for s in ("q1", "q2", "q3") for f in ("-fp32", "")]
+Q35_BIG = ["synth-q4-v3-fp32.asmbin", "synth-q4-v3.asmbin"]
+Q35_ERRORS = ("truncated", "untied", "no_qknorm", "ht_mask", "zero_layers", "layers_256", "dim_not_32",
+              "head_dim_48", "gqa_3_2", "row_16416", "q_dim_16448", "rot_24", "rot_over_head_dim",
+              "eos_past_vocab", "limit_past_vocab", "tok_past_vocab", "table_outside", "layer_type_2",
+              "lin_heads_differ", "lin_heads_33", "lin_dim_64", "conv_k_3", "slot_missing", "slot_outside",
+              "embed_outside", "norm_outside", "version_9")
+Q35_TDET_THREADS = (1, 2, 3, 5, 8, 16)
+
+
+def build_matrix_q35():
+    cases = []
+
+    def add(name, args, stdin=None, timeout_scale=1, group=None, stdin_pause=0):
+        assert all(c["name"] != name for c in cases), name
+        c = dict(name=name, args=args, stdin=stdin, timeout_scale=timeout_scale)
+        if group:
+            c["group"] = group
+        if stdin_pause:
+            c["stdin_pause"] = stdin_pause
+        cases.append(c)
+
+    for m in Q35_MODELS:
+        tag = m[len("synth-"):-len(".asmbin")].replace("-v3", "").replace("-fp32", "f32")
+        add(f"{tag}-greedy-default-prompt", ["-m", m, "-n", "40", "-t", "1", "--print-tokens"])
+        add(f"{tag}-sample-t0.8-p0.9-seed7", ["-m", m, "-p", "Write a short poem about the sea.", "-n", "40",
+                                              "-t", "2", "--temp", "0.8", "--topp", "0.9", "--seed", "7",
+                                              "--print-tokens"])
+        add(f"{tag}-dump-logits", ["-m", m, "-p", "The capital of France is", "-n", "6", "-t", "2",
+                                   "--dump-logits", "@DUMP@"])
+        add(f"{tag}-dump-logits-long", ["-m", m, "-p", LONG_EN * 3, "-n", "2", "-t", "1",
+                                        "--dump-logits", "@DUMP@", "--print-tokens"])
+        add(f"{tag}-think", ["-m", m, "--think", "-p", "Explain how a transformer works.", "-n", "24",
+                             "-t", "1", "--print-tokens"])
+        add(f"{tag}-utf8-prompt", ["-m", m, "-p", UTF8_MIX, "-n", "24", "-t", "2", "--print-tokens"])
+        add(f"{tag}-chat-3turns-clear", ["-m", m, "--chat", "-n", "16", "-t", "1", "--print-tokens"],
+            stdin="Hello there\nWhat is 2+2?\n/clear\nCafé ünïcode 日本語 😀\n")
+    q1f, q1, q2f, q2, q3f, q3 = Q35_MODELS
+    for m in Q35_BIG:
+        tag = "q4f32" if "fp32" in m else "q4"
+        add(f"{tag}-greedy-default-prompt", ["-m", m, "-n", "16", "-t", "1", "--print-tokens"])
+        add(f"{tag}-sample-t0.8-p0.9-seed7", ["-m", m, "-p", "Write a short poem about the sea.", "-n", "16",
+                                              "-t", "2", "--temp", "0.8", "--topp", "0.9", "--seed", "7",
+                                              "--print-tokens"])
+        add(f"{tag}-dump-logits", ["-m", m, "-p", "The capital of France is", "-n", "4", "-t", "3",
+                                   "--dump-logits", "@DUMP@"])
+        add(f"{tag}-chat-2turns", ["-m", m, "--chat", "-n", "8", "-t", "2"], stdin="Hello there\nCafé 日本語 😀\n")
+    for name in Q35_ERRORS:
+        add(f"err-shape-{name}", ["-m", f"bad35_{name}.asmbin", "-n", "4", "-t", "1"])
+    add("usage-h", ["-h"])
+    add("err-bad-magic", ["-m", "bad_magic.asmbin"])
+    add("err-empty-file", ["-m", "empty.asmbin"])
+
+    # prompts, token lists (ids from the sampling limit on are valid inputs), context
+    add("q1-empty-prompt-template", ["-m", q1, "-p", "", "-n", "12", "-t", "1", "--print-tokens"])
+    add("q2-raw-prompt", ["-m", q2, "--raw", "-p", "user assistant the and of", "-n", "24", "-t", "1",
+                          "--print-tokens"])
+    add("q2f32-raw-think", ["-m", q2f, "--raw", "--think", "-p", "Hello! How are you today?", "-n", "24",
+                            "-t", "2", "--print-tokens"])
+    add("q3-long-prompt-2k", ["-m", q3, "-p", LONG_EN * 18, "-n", "16", "-t", "2", "--print-tokens"],
+        timeout_scale=2)
+    add("q1-tokens-csv", ["-m", q1, "--tokens", "248045,846,198,9707,0,1,2,248046,198", "-n", "20", "-t", "1",
+                          "--print-tokens"])
+    add("q1f32-tokens-from-limit-on", ["-m", q1f, "--tokens", "248077,248100,248319,248068,248069", "-n", "12",
+                                       "-t", "1", "--print-tokens", "--dump-logits", "@DUMP@"])
+    add("q2-tokens-from-limit-on", ["-m", q2, "--tokens", "8033,8100,8191,17,42", "-n", "12", "-t", "1",
+                                    "--print-tokens"])
+    add("q3-tokens-past-vocab", ["-m", q3, "--tokens", "9,8192,8193", "-n", "8", "-t", "1", "--print-tokens"])
+    add("q3f32-n-200", ["-m", q3f, "-p", "Tell me a long story.", "-n", "200", "-t", "2", "--print-tokens"],
+        timeout_scale=2)
+    add("q1-n-huge-stops-at-ctx", ["-m", q1, "-c", "96", "-n", "100000", "-t", "2", "--print-tokens"])
+    add("q2-prompt-exceeds-ctx", ["-m", q2, "-c", "40", "-p", LONG_EN * 4, "-n", "16", "-t", "1",
+                                  "--print-tokens"])
+    add("q3-c-1", ["-m", q3, "-c", "1", "-n", "8", "-t", "1", "--print-tokens"])
+    add("q1f32-temp1.5-topp1-fullcdf", ["-m", q1f, "--temp", "1.5", "--topp", "1.0", "--seed", "123", "-n", "32",
+                                        "-t", "2", "--print-tokens"])
+    add("q3-temp-huge", ["-m", q3, "--temp", "1000000", "--topp", "0.99", "-n", "24", "-t", "1",
+                         "--print-tokens"])
+    add("q2-threads-default", ["-m", q2, "-p", "Hi", "-n", "4", "--print-tokens"], timeout_scale=2)
+    add("q2-threads-64", ["-m", q2, "-p", "Hi", "-n", "4", "-t", "64", "--print-tokens"], timeout_scale=4)
+
+    # chat: the recurrent state continues across turns and restarts at position 0
+    add("chat-all-commands", ["-m", q1, "--chat", "-n", "8", "-t", "1", "--print-tokens"],
+        stdin="/think\nhi\n/nothink\nhi\n/new\nhey\n/reset\n/clear\nok\n/exit\nnot reached\n")
+    add("chat-raw", ["-m", q2, "--chat", "--raw", "-n", "8", "-t", "1", "--print-tokens"],
+        stdin="one\ntwo\nthree\n")
+    add("chat-think-flag", ["-m", q2f, "--chat", "--think", "-n", "10", "-t", "2", "--print-tokens"],
+        stdin="why?\n/nothink\nwhy?\n")
+    add("chat-context-full-reset", ["-m", q1f, "--chat", "-c", "100", "-n", "24", "-t", "1", "--print-tokens"],
+        stdin="first question here\nsecond question here\nthird question\nfourth\n")
+    add("chat-ctx-tiny-skip-close", ["-m", q3, "--chat", "-c", "16", "-n", "8", "-t", "1"],
+        stdin="hello\nagain\n")
+    add("chat-ctx-exact-unfed", ["-m", q3f, "--chat", "-c", "40", "-n", "12", "-t", "1", "--raw"],
+        stdin="aaaa bbbb cccc\ndddd\neeee\n")
+    add("chat-sampling", ["-m", q3, "--chat", "-n", "12", "-t", "2", "--temp", "0.9", "--seed", "5"],
+        stdin="one\ntwo\n/clear\nthree\n")
+    add("chat-eos-heavy-model", ["-m", q2, "--chat", "-n", "40", "-t", "1", "--print-tokens"],
+        stdin="Hello\nThe capital of France\nWrite a poem\n日本語\n")
+    add("chat-dump-logits-last-turn", ["-m", q1, "--chat", "-n", "4", "-t", "1", "--dump-logits", "@DUMP@"],
+        stdin="a\nb\n")
+    add("chat-many-turns", ["-m", q3, "--chat", "-n", "6", "-t", "1"],
+        stdin="".join(f"turn {i}\n" for i in range(12)))
+
+    # thread determinism: DeltaNet heads (q1 2, q2 3, q3 1, q4 4) and attention
+    # heads are pool jobs, so -t above the head count leaves chunks unclaimed
+    for shape, ma, mb in (("q1", q1, q1f), ("q2", q2f, q2), ("q3", q3, q3f)):
+        kinds = [
+            ("greedy", ["-m", ma, "-p", "The capital of France is", "-n", "8", "--dump-logits", "@DUMP@",
+                        "--print-tokens"], None, 0),
+            ("sample", ["-m", mb, "-p", "Write a short poem about the sea.", "-n", "8", "--temp", "0.8",
+                        "--topp", "0.9", "--seed", "11", "--print-tokens"], None, 0),
+            ("chat", ["-m", mb, "--chat", "-n", "6", "--print-tokens"],
+             "Hello there\nWhat is 2+2?\n/clear\nCafé 日本語\n", 0.25),
+        ]
+        for kind, args, stdin, pause in kinds:
+            for t in Q35_TDET_THREADS:
+                add(f"tdet-{shape}-{kind}-t{t}", args + ["-t", str(t)], stdin=stdin, stdin_pause=pause,
+                    group=f"{shape}-{kind}", timeout_scale=2 if t >= 8 else 1)
+    for t in (1, 3, 8, 16):
+        add(f"tdet-q4-greedy-t{t}", ["-m", "synth-q4-v3.asmbin", "-p", "Hi", "-n", "4", "--dump-logits", "@DUMP@",
+                                     "--print-tokens", "-t", str(t)], group="q4-greedy",
+            timeout_scale=2 if t >= 8 else 1)
+    return cases
+
+
+# ----------------------------------------------------------------------------
 # Running
 # ----------------------------------------------------------------------------
 def enc_stdin(s):
@@ -656,7 +788,7 @@ def cmd_record(a):
     cdir = os.path.join(a.golden, "cases")
     shutil.rmtree(cdir, ignore_errors=True)
     os.makedirs(cdir)
-    cases = build_matrix()
+    cases = build_matrix_q35() if a.matrix == "qwen35" else build_matrix()
     if a.filter:
         rx = re.compile(a.filter)
         cases = [c for c in cases if rx.search(c["name"])]
@@ -697,7 +829,7 @@ def cmd_record(a):
                 oc[k] = c[k]
         out_cases.append(oc)
     check_groups_identical(cases, results)
-    man = dict(format=FORMAT, reference_binary=os.path.basename(a.bin),
+    man = dict(format=FORMAT, matrix=a.matrix, reference_binary=os.path.basename(a.bin),
                x86_default_threads=x86_default_threads(),
                reference_sha256=sha(open(a.bin, "rb").read()),
                models=json.load(open(os.path.join(models_dir, "models.json"))),
@@ -929,7 +1061,7 @@ def cmd_soak(a):
 
 def cmd_list(a):
     if a.matrix:
-        for c in build_matrix():
+        for c in build_matrix() + build_matrix_q35():
             print(c["name"])
         return
     man = load_manifest(a.golden)
@@ -950,6 +1082,9 @@ def main():
         p.add_argument("--timeout", type=float, default=40.0, help="seconds per invocation (x timeout_scale)")
         if name == "compare":
             p.add_argument("--verify-models", action="store_true", help="also check model sha256")
+        else:
+            p.add_argument("--matrix", choices=["qwen3", "qwen35"], default="qwen3",
+                           help="qwen35: the .asmbin v3 fixtures (reference: the x86 Qwen3.5 build)")
     p = sub.add_parser("soak")
     p.add_argument("--bin", required=True)
     p.add_argument("--run", default="")

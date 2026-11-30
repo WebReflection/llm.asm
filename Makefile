@@ -689,6 +689,79 @@ test-e2e-a64: $(A64_EXACT_TARGET) $(GOLDEN_E2E_DEP)
 test-e2e-a64-list:
 	$(PYTHON) $(E2E_PY) list --golden $(GOLDEN_E2E)
 
+# --- 5b. Qwen3.5 (.asmbin v3) --------------------------------------------------
+# Same flow as section 5 with its own golden directory: gen_synth_model.py
+# --arch qwen35 writes the v3 fixtures, the x86 Qwen3.5 build
+# (build/asm-llm-qwen35) is recorded over e2e.py's qwen35 matrix, and the A64
+# engine (one binary for v1 / v2 / v3) is compared with it.
+#   test-q35-e2e-a64     exact build, byte for byte against the x86 recordings
+#   test-q35-fast-a64    fast build against the recordings (fast_e2e.py rules)
+#   test-q35-rt-a64      every selectable kernel, then every kernel with the
+#                        NUMA copy, against the V19 engine: same bytes
+#   test-q35-ref         engines against the numpy reference of the model
+#                        (aarch64/tests/q35_ref.py; python3 + numpy)
+#   test-q35-worker-a64  worker protocol on a v3 model (test-q35-worker-x86:
+#                        the x86 Qwen3.5 build)
+#   test-q35-export      exporter on a fabricated Qwen3.5 checkpoint
+#   test-q35-a64         all of the a64 ones
+# Q35=<regex> selects cases, as E2E does in section 5.
+GOLDEN_Q35 ?= $(BUILD)/golden-q35
+Q35        ?=
+Q35_REF_PY := $(A64_DIR)/tests/q35_ref.py
+
+.PHONY: golden-q35-x86 golden-q35-check test-q35-e2e-a64 test-q35-fast-a64 test-q35-rt-a64 test-q35-ref \
+        test-q35-worker-a64 test-q35-worker-x86 test-q35-export test-q35-a64
+
+$(GOLDEN_Q35)/MANIFEST.json: $(Q35_TARGET) $(SYNTH_PY) $(E2E_PY)
+	@test "$(HOST_ARCH)" = x86_64 || { echo "golden-q35-x86 records the x86 binary: x86_64 host only"; exit 1; }
+	rm -rf $(GOLDEN_Q35)
+	$(PYTHON) $(SYNTH_PY) --arch qwen35 --out $(GOLDEN_Q35)/models
+	$(PYTHON) $(E2E_PY) record --matrix qwen35 --bin $(Q35_TARGET) --run "$(X86_RUN)" --golden $(GOLDEN_Q35) \
+		$(if $(E2E_JOBS),-j $(E2E_JOBS))
+
+golden-q35-x86: $(GOLDEN_Q35)/MANIFEST.json
+
+golden-q35-check:
+	@test -f $(GOLDEN_Q35)/MANIFEST.json || { echo "missing $(GOLDEN_Q35)/MANIFEST.json: the Qwen3.5 recordings and models are made on x86 (make golden-pack there, then make test-a64-native GOLDEN=<tarball> here)"; exit 1; }
+
+ifeq ($(HOST_ARCH),x86_64)
+GOLDEN_Q35_DEP := $(GOLDEN_Q35)/MANIFEST.json
+else
+GOLDEN_Q35_DEP := golden-q35-check
+endif
+
+test-q35-e2e-a64: $(A64_EXACT_TARGET) $(GOLDEN_Q35_DEP)
+	$(PYTHON) $(E2E_PY) compare --bin $(A64_EXACT_TARGET) --run "$(A64_RUN)" --golden $(GOLDEN_Q35) \
+		--filter "$(Q35)" --timeout $(E2E_TIMEOUT) $(if $(E2E_JOBS),-j $(E2E_JOBS))
+
+test-q35-fast-a64: $(A64_EXACT_TARGET) $(A64_FAST_TARGET) $(GOLDEN_Q35_DEP)
+	$(PYTHON) $(FAST_E2E_PY) --fast $(A64_FAST_TARGET) --exact $(A64_EXACT_TARGET) --run "$(A64_RUN)" \
+		--golden $(GOLDEN_Q35) --filter "$(Q35)" --timeout $(E2E_TIMEOUT) $(if $(E2E_JOBS),-j $(E2E_JOBS))
+
+test-q35-rt-a64: $(A64_RDIR)/asm-llm $(A64_VDIR)/asm-llm-v19 $(GOLDEN_Q35_DEP)
+	$(PYTHON) $(RT_SEL_PY) e2e --rt $(A64_RDIR)/asm-llm --v19 $(A64_VDIR)/asm-llm-v19 \
+		--kernels "$(RT_KERNELS)" --run "$(A64_RUN)" --golden $(GOLDEN_Q35) --filter "$(Q35)" \
+		--timeout $(E2E_TIMEOUT) $(if $(E2E_JOBS),-j $(E2E_JOBS))
+	$(PYTHON) $(RT_SEL_PY) e2e --rt $(A64_RDIR)/asm-llm --v19 $(A64_VDIR)/asm-llm-v19 --rt-args="--numa-interleave=1" \
+		--kernels "$(RT_KERNELS)" --run "$(A64_RUN)" --golden $(GOLDEN_Q35) --filter "$(Q35)" \
+		--timeout $(E2E_TIMEOUT) $(if $(E2E_JOBS),-j $(E2E_JOBS))
+
+test-q35-ref: $(A64_EXACT_TARGET) $(A64_FAST_TARGET) $(if $(filter x86_64,$(HOST_ARCH)),$(Q35_TARGET)) $(GOLDEN_Q35_DEP)
+	$(PYTHON) $(Q35_REF_PY) --models $(GOLDEN_Q35)/models \
+		$(if $(filter x86_64,$(HOST_ARCH)),--engine "x86=$(X86_RUN) $(Q35_TARGET)") \
+		--engine "a64-exact=$(A64_RUN) $(A64_EXACT_TARGET)" --engine "a64-fast=$(A64_RUN) $(A64_FAST_TARGET)"
+
+test-q35-worker-a64: $(WORKER_BIN) $(GOLDEN_Q35_DEP)
+	$(PYTHON) $(A64_DIR)/tests/worker_test.py --arch qwen35 --bin $(WORKER_BIN) --models $(GOLDEN_Q35)/models \
+		--run "$(A64_RUN)" $(WORKER_ARGS)
+
+test-q35-worker-x86: $(Q35_TARGET) $(GOLDEN_Q35_DEP)
+	@test "$(HOST_ARCH)" = x86_64 || { echo "$@ tests the x86 binary: x86_64 host only"; exit 1; }
+	$(PYTHON) $(A64_DIR)/tests/worker_test.py --arch qwen35 --bin $(Q35_TARGET) --models $(GOLDEN_Q35)/models \
+		--run "$(X86_RUN)" $(WORKER_ARGS)
+
+test-q35-a64: test-q35-e2e-a64 test-q35-fast-a64 test-q35-rt-a64 test-q35-ref test-q35-worker-a64
+
 # --- 6. Thread pool: tiny-spin builds, stress driver, isolation, soak ---------
 # build/a64/tiny/ binaries use A64_SPIN_LIMIT=$(A64_TINY_SPIN), which sends
 # nearly every wait through both futex sleep/wake paths.

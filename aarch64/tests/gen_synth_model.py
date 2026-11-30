@@ -564,7 +564,7 @@ def write_model_v3(path, shape, fp16, tok_blob, seed):
     with open(path, "wb") as f:
         f.write(out)
     return dict(file=os.path.basename(path), shape=shape, version=3, fp16=fp16, bytes=len(out),
-                sha256=hashlib.sha256(out).hexdigest(), ids=ids, **sh)
+                sha256=hashlib.sha256(out).hexdigest(), ids=ids, layers=L, **sh)
 
 
 # Edits of synth-q3-v3.asmbin that the v3 part of model_check must reject

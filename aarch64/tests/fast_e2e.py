@@ -69,23 +69,46 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import e2e  # noqa: E402  (run_case, mask_timing, banners)
 
 
-TOK_IM_END, TOK_NL = 151645, 198
+TOK_IM_END, TOK_NL = 151645, 198     # Qwen3; .asmbin v3 models carry their ids (MODEL_IDS)
+MODEL_IDS = {}  # model file -> ids of the manifest's models.json (v3 fixtures only)
+
+
+def model_close(model):
+    """<|im_end|>, newline: what a chat turn appends to the KV sequence."""
+    ids = MODEL_IDS.get(model)
+    return [ids["im_end"], ids["nl"]] if ids else [TOK_IM_END, TOK_NL]
+
+
+def model_limit(model):
+    """Number of ids the engine may pick (v3 argmax_limit), None = all."""
+    ids = MODEL_IDS.get(model)
+    return ids["argmax_limit"] if ids else None
 
 
 def floats(b):
     return struct.unpack(f"<{len(b) // 4}f", b)
 
 
-def top2(v):
+def top2(v, limit=None):
+    if limit is not None:
+        v = v[:limit]
     i1 = max(range(len(v)), key=lambda i: v[i])
     m2 = max(v[i] for i in range(len(v)) if i != i1)
     return i1, v[i1] - m2
 
 
-def logit_check(exact_b, fast_b, tol_rel):
-    """-> (ok, tol, maxdiff, msg)"""
+def logit_check(exact_b, fast_b, tol_rel, limit=None):
+    """-> (ok, tol, maxdiff, msg). limit (v3 argmax_limit): the bound is taken
+    from, and applied to, the ids below it; the rows from it on (never picked,
+    any magnitude) are checked the same way among themselves."""
     if fast_b is None or len(fast_b) != len(exact_b):
         return False, 0.0, 0.0, "logits missing or wrong length"
+    if limit is not None and limit < len(exact_b) // 4:
+        ok2, _, _, msg2 = logit_check(exact_b[limit * 4:], fast_b[limit * 4:], tol_rel)
+        ok, tol, md, msg = logit_check(exact_b[:limit * 4], fast_b[:limit * 4], tol_rel)
+        if not ok2:
+            return False, tol, md, "ids from the sampling limit on: " + msg2
+        return ok, tol, md, msg
     E, F = floats(exact_b), floats(fast_b)
     tol = tol_rel * max(abs(x) for x in E)
     md, at = 0.0, 0
@@ -166,7 +189,7 @@ def analyse(c, r, a, models_dir, g_out, g_err, problems, notes):
     # KV contents before turn t: every earlier turn's prompt + generated tokens
     # (all are fed) + <|im_end|> \n unless --raw; checked against the ctx=N/
     # position printed after each turn (a reset or full context fails here).
-    close = [] if "--raw" in args else [TOK_IM_END, TOK_NL]
+    close = [] if "--raw" in args else model_close(arg_value(args, "-m"))
     ctxs = [int(m) for m in re.findall(rb"ctx=([0-9]+)/", e_err)]
     prev = []
     for i in range(t):
@@ -188,13 +211,13 @@ def analyse(c, r, a, models_dir, g_out, g_err, problems, notes):
     if lx is None:
         problems.append(f"could not reproduce step {j} with the exact build")
         return
-    ok, tol, md, msg = logit_check(lx, lf, case_tol_rel(c, a))
+    ok, tol, md, msg = logit_check(lx, lf, case_tol_rel(c, a), model_limit(model))
     if not ok:
         problems.append(f"step-{j} logits out of bound: {msg}")
         return
     if is_greedy(args):
         E = floats(lx)
-        i1, margin = top2(E)
+        i1, margin = top2(E, model_limit(model))
         if j < len(gg) and i1 != gg[j]:
             problems.append(f"reconstruction mismatch: exact argmax {i1} != golden token {gg[j]} at step {j}")
             return
@@ -229,6 +252,7 @@ def main():
     a = ap.parse_args()
     man = e2e.load_manifest(a.golden)
     LAYERS.update({m["file"]: m["layers"] for m in man["models"]["models"]})
+    MODEL_IDS.update({m["file"]: m["ids"] for m in man["models"]["models"] if "ids" in m})
     models_dir = os.path.join(a.golden, "models")
     cases = e2e.kernel_suite_cases(man["cases"])
     if a.filter:
@@ -275,14 +299,15 @@ def main():
                 if not numeric:
                     problems.append(f"{k} differs")
                     continue
-                ok, tol, md, msg = logit_check(g, got, case_tol_rel(c, a))
+                lim = model_limit(arg_value(c["args"], "-m"))
+                ok, tol, md, msg = logit_check(g, got, case_tol_rel(c, a), lim)
                 if not ok:
                     problems.append(f"{k}: {msg}")
                 else:
                     notes.append(f"{k} within bound: {msg}")
                     E, F = floats(g), floats(got)
-                    i1, margin = top2(E)
-                    f1 = max(range(len(F)), key=lambda i: F[i])
+                    i1, margin = top2(E, lim)
+                    f1, _ = top2(F, lim)
                     if margin > 2 * tol and f1 != i1:
                         problems.append(f"{k}: fast argmax {f1} != exact {i1} with margin {margin:.3g} > 2*tol")
         same = (g_out == r["stdout"] and gm_err == am_err and files_same)
