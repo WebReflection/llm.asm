@@ -51,7 +51,7 @@ def main():
     models = sorted(glob.glob(os.path.join(a.models, "synth-q*.asmbin")))
     if not models:
         sys.exit("q4_v4: no synth-q*.asmbin in " + a.models)
-    with tempfile.TemporaryDirectory(prefix="q4v4-", dir="/dev/shm" if os.path.isdir("/dev/shm") else None) as tmp:
+    with tempfile.TemporaryDirectory(prefix="q4v4-") as tmp:
         v4, bad = os.path.join(tmp, "v4.asmbin"), os.path.join(tmp, "lmhead.asmbin")
         for m in models:
             b = bytearray(open(m, "rb").read())

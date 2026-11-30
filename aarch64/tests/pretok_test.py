@@ -108,7 +108,7 @@ def main():
     fails = differ_without = n_tok = 0
     model, tmp = a.gguf, None
     if a.asmbin:
-        tmp = tempfile.mkdtemp(prefix="pretok-", dir="/dev/shm" if os.path.isdir("/dev/shm") else None)
+        tmp = tempfile.mkdtemp(prefix="pretok-")
         model = os.path.join(tmp, "model.asmbin")
         gguf_to_asmbin.convert(gguf_to_asmbin.GGUF(a.gguf), model)
 

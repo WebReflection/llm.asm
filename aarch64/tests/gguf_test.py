@@ -68,7 +68,7 @@ def main():
             if detail:
                 print("    " + detail[-1500:].replace("\n", "\n    "))
 
-    with tempfile.TemporaryDirectory(prefix="gguf-", dir="/dev/shm" if os.path.isdir("/dev/shm") else None) as tmp:
+    with tempfile.TemporaryDirectory(prefix="gguf-") as tmp:
         def pair(gguf, prompts, threads, kernels, n):
             ref = os.path.join(tmp, "ref.asmbin")
             gguf_to_asmbin.convert(gguf_to_asmbin.GGUF(gguf), ref)
