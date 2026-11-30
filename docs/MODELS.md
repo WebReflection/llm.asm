@@ -105,7 +105,7 @@ The ARM64 engine (Linux binary and bare-metal image) loads a GGUF file as it is 
 
 | | |
 |---|---|
-| Container | GGUF version 3: header, key / value table, tensor table |
+| Container | GGUF version 3: header, key / value table, tensor table. Another version is refused as any file that is no model (`error: failed to load .asmbin model`) |
 | Architecture | `general.architecture` = `qwen3`; dimensions from `qwen3.block_count`, `embedding_length`, `feed_forward_length`, `attention.head_count`, `head_count_kv`, `key_length`, `layer_norm_rms_epsilon`, `rope.freq_base`, `context_length` |
 | Tensors | Q8_0 matrices, F32 norm vectors. Any other type is refused with one line naming the tensor and the type (`error: GGUF tensor blk.1.ffn_up.weight has type Q4_K, which is not supported`) |
 | Tokenizer | built at load from `tokenizer.ggml.tokens`, `token_type` and `merges` (`tokenizer.ggml.model` must be `gpt2`): the same tables an export has |

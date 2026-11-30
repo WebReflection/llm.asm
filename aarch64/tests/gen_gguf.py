@@ -10,7 +10,7 @@ special tokens at their ids; the stock Qwen3 chat template from
 qwen3_chat_template.jinja next to this script) and files derived from it
 that the engine must refuse, each with the line it must print:
 
-  bad-version.gguf      container version 2
+  bad-version.gguf      container version 2 (the line of any file that is no model)
   bad-arch.gguf         general.architecture "llama"
   bad-template.gguf     another chat template
   bad-nokey.gguf        no qwen3.block_count
@@ -198,7 +198,7 @@ def main():
     good, meta = build(np.random.default_rng(a.seed), template)
     T = "error: GGUF tensor "
     bad = {
-        "bad-version": (dict(version=2), "error: unsupported GGUF version (version 3 is read)"),
+        "bad-version": (dict(version=2), "error: failed to load .asmbin model"),
         "bad-arch": (dict(arch=b"llama"), "error: not a Qwen3 GGUF file (general.architecture is not qwen3)"),
         "bad-template": (dict(template=template + b" "),
                          "error: the chat template in the GGUF file is not a known Qwen template"),

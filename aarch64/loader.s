@@ -125,6 +125,8 @@ model_load:
         mov     x9, #1
         str     x9, [x21, #LD_GGUF]
         bl      gg_parse
+        cmp     x0, #1
+        b.eq    .Lml_err_bad_hdr
         cbnz    x0, .Lml_err_shape
         mov     x22, #(1 << 62)
 1:
@@ -772,6 +774,7 @@ model_load:
         mov     x0, #-2
         b       .Lml_ret
 .Lml_err_bad_hdr:
+        bl      ld_release
         mov     x0, #-3
         b       .Lml_ret
 .Lml_err_overlap:

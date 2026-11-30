@@ -3,7 +3,8 @@
 //
 // A stock Qwen3 GGUF file is read without an intermediate file:
 //
-//   gg_parse      header, metadata key / value table, tensor table. The
+//   gg_parse      header (any version but 3 is "not a model file", result 1),
+//                 metadata key / value table, tensor table. The
 //                 dimensions come from the qwen3.* keys. The copy of the
 //                 file header is then rewritten as the .asmbin v2 header of
 //                 the same model, so loader.s runs its usual checks.
@@ -398,7 +399,7 @@ gg_msg:
         ret
 
 // ----------------------------------------------------------------------------
-// int64 gg_parse(void) -> 0, or the error line. x23 (caller's) = header copy.
+// int64 gg_parse(void) -> 0, the error line, or 1: not GGUF version 3.
 // ----------------------------------------------------------------------------
         .type gg_parse, %function
 gg_parse:
@@ -427,7 +428,8 @@ gg_parse:
         bl      gg_u32
         cmp     x0, #3
         b.eq    4f
-        FAIL    gg_e_version
+        mov     x0, #1                          // not a container this reads: the caller's
+        b       gg_fail                         // "bad header" (as any file with a wrong magic)
 4:
         bl      gg_u64
         str     x0, [x20, #GG_NT]
@@ -1656,7 +1658,6 @@ gg_m_type2:     .asciz  ", which is not supported\n"
 gg_e_meta:      .asciz  "error: GGUF metadata is malformed, or the file ends inside it\n"
 gg_e_read:      .asciz  "error: cannot read the model file\n"
 gg_e_mem:       .asciz  "error: not enough memory for the model\n"
-gg_e_version:   .asciz  "error: unsupported GGUF version (version 3 is read)\n"
 gg_e_arch:      .asciz  "error: not a Qwen3 GGUF file (general.architecture is not qwen3)\n"
 gg_e_tokmodel:  .asciz  "error: GGUF tokenizer is not byte-level BPE (tokenizer.ggml.model is not gpt2)\n"
 gg_e_template:  .asciz  "error: the chat template in the GGUF file is not a known Qwen template\n"
