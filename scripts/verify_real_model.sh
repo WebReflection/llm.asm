@@ -13,9 +13,12 @@
 #               model.safetensors or model-0000N-of-0000M.safetensors shards)
 #   -f          re-export even if MODEL exists
 #   -s DTYPE    exporter scale dtype: fp16 (v2, default) or fp32 (v1)
+#   -q ARGS     extra exporter arguments, e.g. "--quant q4_k" or
+#               "--quant q4_k --imatrix scripts/imatrix/qwen3-1.7b.npz" (.asmbin v3)
 #   -t LIST     thread counts (default "1 8")
 #   -n N        tokens to generate per prompt (default 64)
-#   -x ARGS     extra engine arguments (e.g. "--kernel il16sdot", "--numa-interleave=1")
+#   -x ARGS     extra engine arguments (e.g. "--kernel il16sdot", "--q4-kernel q4il",
+#               "--numa-interleave=1")
 #   -o DIR      output directory (default: verify-<model>-<engine>-<host>)
 #   -r REF      reference JSON (a results.json from another machine, or one
 #               written by hand: {"prompts":[{"id":"p1","gen_tokens":[...]}]}):
@@ -42,27 +45,27 @@
 # ============================================================================
 set -euo pipefail
 
-ENGINE= MODEL= HFDIR= FORCE=0 SCALE=fp16 THREADS="1 8" NGEN=64 EXTRA= OUT= REF= LLAMA= NCMP=16
-while getopts "e:m:d:fs:t:n:x:o:r:L:N:h" o; do
+ENGINE= MODEL= HFDIR= FORCE=0 SCALE=fp16 THREADS="1 8" NGEN=64 EXTRA= OUT= REF= LLAMA= NCMP=16 QARGS=
+while getopts "e:m:d:fs:q:t:n:x:o:r:L:N:h" o; do
     case "$o" in
         e) ENGINE=$OPTARG ;; m) MODEL=$OPTARG ;; d) HFDIR=$OPTARG ;; f) FORCE=1 ;;
-        s) SCALE=$OPTARG ;; t) THREADS=$OPTARG ;; n) NGEN=$OPTARG ;; x) EXTRA=$OPTARG ;;
+        s) SCALE=$OPTARG ;; q) QARGS=$OPTARG ;; t) THREADS=$OPTARG ;; n) NGEN=$OPTARG ;; x) EXTRA=$OPTARG ;;
         o) OUT=$OPTARG ;; r) REF=$OPTARG ;; L) LLAMA=$OPTARG ;; N) NCMP=$OPTARG ;;
-        *) sed -n '2,45p' "$0"; exit 2 ;;
+        *) sed -n '2,48p' "$0"; exit 2 ;;
     esac
 done
-[ -n "$ENGINE" ] && [ -n "$MODEL" ] || { sed -n '2,45p' "$0"; exit 2; }
+[ -n "$ENGINE" ] && [ -n "$MODEL" ] || { sed -n '2,48p' "$0"; exit 2; }
 HERE=$(cd "$(dirname "$0")" && pwd)
 
 if [ ! -f "$MODEL" ] || [ "$FORCE" = 1 ]; then
     [ -n "$HFDIR" ] || { echo "error: $MODEL does not exist and no -d HF_DIR to export from" >&2; exit 2; }
-    echo "== export $HFDIR -> $MODEL ($SCALE)"
+    echo "== export $HFDIR -> $MODEL ($SCALE${QARGS:+, $QARGS})"
     if [ -x /usr/bin/time ]; then
         /usr/bin/time -v python3 "$HERE/export_weights.py" --model-dir "$HFDIR" --out "$MODEL" \
-            --scale-dtype "$SCALE" 2> "$MODEL.export-time.txt"
+            --scale-dtype "$SCALE" $QARGS 2> "$MODEL.export-time.txt"
         grep -E "Maximum resident|Elapsed \(wall" "$MODEL.export-time.txt" || true
     else
-        python3 "$HERE/export_weights.py" --model-dir "$HFDIR" --out "$MODEL" --scale-dtype "$SCALE"
+        python3 "$HERE/export_weights.py" --model-dir "$HFDIR" --out "$MODEL" --scale-dtype "$SCALE" $QARGS
     fi
 fi
 [ -f "$MODEL" ] || { echo "error: no model $MODEL" >&2; exit 2; }

@@ -1420,6 +1420,21 @@ bench-a64: $(BENCH_BINS)
 	RUN="$(A64_RUN)" LLAMA_BENCH="$(LLAMA_BENCH)" GGUF="$(GGUF)" OVERSUB="$(OVERSUB)" \
 	$(if $(BENCH_OUT),OUT="$(BENCH_OUT)") sh scripts/bench_compare.sh
 
+# Q8_0 vs Q4_0 vs Q4_K on one machine (scripts/bench_q4.sh, see its header):
+#   make bench-q4-a64 MODELS="q8_0=a.asmbin q4_0=b.asmbin q4_k=c.asmbin" [Q4_BENCH_KERNELS="auto q4r1 q4il"]
+#        [BENCH_THREADS=..] [BENCH_ROUNDS=5] [BENCH_NGEN=64] [LLAMA_BENCH=/path/llama-bench
+#        GGUFS="gguf-q4_k_m=x.gguf gguf-q4_0=y.gguf"] [BENCH_OUT=dir] [OVERSUB=1]
+# Also runs the kernel micro-benchmark (build/a64/rt/q8_bench).
+MODELS            ?=
+GGUFS             ?=
+Q4_BENCH_KERNELS  ?= auto q4r1 q4il
+.PHONY: bench-q4-a64
+bench-q4-a64: $(A64_RDIR)/asm-llm $(A64_RDIR)/q8_bench
+	MODELS="$(MODELS)" ENGINE="$(A64_RDIR)/asm-llm" Q4_KERNELS="$(Q4_BENCH_KERNELS)" \
+	THREADS="$(BENCH_THREADS)" ROUNDS="$(BENCH_ROUNDS)" NGEN="$(BENCH_NGEN)" RUN="$(A64_RUN)" \
+	LLAMA_BENCH="$(LLAMA_BENCH)" GGUFS="$(GGUFS)" OVERSUB="$(OVERSUB)" MICRO="$(A64_RDIR)/q8_bench" \
+	$(if $(BENCH_OUT),OUT="$(BENCH_OUT)") sh scripts/bench_q4.sh
+
 # HTTP front end (server/, Go standard library only).
 #   build/server/server              host build
 #   build/server/server-linux-arm64  static linux/arm64 build
