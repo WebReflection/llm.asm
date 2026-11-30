@@ -20,6 +20,10 @@
 //                         pl011, 8250 (byte registers), 8250w (32-bit
 //                         registers), or pciserial:<PCI I/O window base>
 //                         for a 16550 PCI card (QEMU pci-serial)
+//   power=off|ged:HEXADDR|pl061:HEXADDR,PIN
+//                         stop signal source instead of the ACPI scan (power.s)
+//   stop_ms=N             a request in flight at a stop request is cut short
+//                         after N milliseconds (default 2000)
 // ============================================================================
 
         .include "bm.inc"
@@ -119,6 +123,8 @@ cfg_keys:                                       // order = CFG_* offsets
         .asciz  "max_tokens"
         .asciz  "trace"
         .asciz  "uart"
+        .asciz  "power"
+        .asciz  "stop_ms"
 s_def_model:    .asciz "MODEL.BIN"
 s_def_mode:     .asciz "server"
 s_def_port:     .asciz "8080"

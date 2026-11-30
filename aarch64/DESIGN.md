@@ -2185,5 +2185,9 @@ User documentation, the engine interface and the test results are in
 - `engine/asmllm.s`: other end of the worker protocol; renders the chat
   template of `server/template.go` into GENERATE frames, with Qwen3's token
   ids or, for an `.asmbin` v3 model, the ids of its READY frame.
+- `platform/power.s`: the stop request (ACPI power button). The event source
+  is found by scanning the DSDT bytes for the Generic Event Device's event
+  register or a PL061 event pin, and polled; a request in flight gets
+  `stop_ms`, then PSCI `SYSTEM_OFF`.
 - `platform/boot.s`: milliseconds since entry at each boot milestone and the
   allocator's byte counts, on the console and at `GET /v1/internal/boot`.

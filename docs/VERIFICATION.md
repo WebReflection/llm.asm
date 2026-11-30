@@ -191,6 +191,7 @@ Bare-metal image (the full list is in [BAREMETAL.md](BAREMETAL.md#not-tested-and
 - Sustained load; more than 8 connections; packet loss.
 - Real Q4 and Qwen3.5 weights on the image (synthetic models under QEMU only).
 - Cold-start and Linux-baseline measurements: scripted, not run.
+- The stop request (ACPI power button, clean power-off on `stop-instances`) on EC2: under QEMU only, on both sources the image knows (`make test-baremetal-power-a64`).
 
 Threads, quotas and NUMA:
 

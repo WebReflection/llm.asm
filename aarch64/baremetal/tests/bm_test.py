@@ -13,6 +13,10 @@ it with the Linux build of the same engine (python3 stdlib only).
            parallel clients, a client that goes away).
   echo     the model-free engine: platform, HTTP path and parallel-for pool
            without any model.
+  power    the stop request: system_powerdown on the QEMU monitor (QMP) and
+           POST /v1/internal/poweroff, with the machine idle, in the middle
+           of an answer and at the console prompt; the machine has to power
+           off by itself.
 
 QEMU here is TCG (emulation): this checks behaviour, not speed.
 """
@@ -55,7 +59,7 @@ class Machine:
     """One QEMU boot of a disk image built from (efi, cfg text, model)."""
 
     def __init__(self, args, cfg, smp, model=None, machine="virt", net_port=None, timeout=180,
-                 pci_serial=False):
+                 pci_serial=False, qmp=False):
         self.dir = tempfile.mkdtemp(prefix="bm-")
         cfgf = os.path.join(self.dir, "llm.cfg")
         with open(cfgf, "w") as f:
@@ -80,6 +84,11 @@ class Machine:
         if pci_serial:      # a 16550 on a PCI card; the image is told to use it (uart=pciserial:...)
             self.log16550 = os.path.join(self.dir, "serial16550.log")
             q += ["-chardev", "file,id=c1,path=" + self.log16550, "-device", "pci-serial,chardev=c1"]
+        self.qmp = None
+        self.asked = time.time()
+        if qmp:
+            self.qmp = os.path.join(self.dir, "qmp.sock")
+            q += ["-qmp", "unix:%s,server=on,wait=off" % self.qmp]
         self.timeout = max(timeout, args.timeout)
         self.proc = subprocess.Popen(q, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                      stderr=subprocess.PIPE)
@@ -102,6 +111,28 @@ class Machine:
             time.sleep(0.1)
         raise RuntimeError("serial console never showed %r:\n%s" %
                            (marker, self.serial().decode("latin1")[-2000:]))
+
+    def powerdown(self):
+        """Press the power button (QMP system_powerdown)."""
+        c = socket.socket(socket.AF_UNIX)
+        c.connect(self.qmp)
+        f = c.makefile("rw")
+        f.readline()
+        for cmd in ("qmp_capabilities", "system_powerdown"):
+            f.write(json.dumps({"execute": cmd}) + "\n")
+            f.flush()
+            while "return" not in json.loads(f.readline()):
+                pass
+        c.close()
+        self.asked = time.time()
+
+    def off_within(self, seconds):
+        """Seconds from the stop request until QEMU exits by itself, or None."""
+        try:
+            self.proc.wait(seconds)
+        except subprocess.TimeoutExpired:
+            return None
+        return time.time() - self.asked
 
     def wait_exit(self):
         try:
@@ -534,10 +565,196 @@ def cmd_echo(args):
     return fails
 
 
+POWER_MACHINES = [      # GED event register (virt) and PL061 event pin (virt-4.1), EL1 and EL2
+    "virt,gic-version=2", "virt,gic-version=3",
+    "virt,gic-version=2,virtualization=on", "virt,gic-version=3,virtualization=on",
+    "virt-4.1,gic-version=2", "virt-4.1,gic-version=3",
+    "virt-4.1,gic-version=3,virtualization=on"]
+NET = "ip=10.0.2.15/24\ngw=10.0.2.2\n"
+
+
+def power_check(name, m, limit, want=b"power: off"):
+    t = m.off_within(limit)
+    s = m.serial()
+    ok = t is not None and want in s and b"*** " not in s
+    print("%s %s: %s" % ("ok  " if ok else "FAIL", name,
+                         "off after %.1f s" % t if t is not None else "still running after %d s" % limit))
+    if not ok:
+        print(s.decode("latin1")[-1500:])
+    return 0 if ok else 1
+
+
+def stays_up(name, m, seconds):
+    up = m.off_within(seconds) is None
+    print("%s %s" % ("ok  " if up else "FAIL", name))
+    return 0 if up else 1
+
+
+def cmd_power(args):
+    """--efi is the echo image; --model-efi with --model adds the cut of a real answer."""
+    fails = 0
+    base = "mode=server\nport=8080\nmodel=LLM.CFG\n" + NET
+    for mach in POWER_MACHINES:
+        port = free_port()
+        m = Machine(args, base, 2, None, mach, net_port=port, qmp=True)
+        try:
+            s = m.wait_for(b"http: listening")
+            src = [l for l in s.decode("latin1").splitlines() if l.startswith("power:")]
+            st = post(port, "/healthz", None, method="GET")[0]
+            m.powerdown()
+            fails += power_check("%s idle, %s" % (mach, src[0] if src else "no source"), m, 20)
+            fails += st != 200 or not src
+        finally:
+            m.close()
+    # the HTTP route: refused without a configured token, wrong method, wrong token, then off
+    port = free_port()
+    m = Machine(args, base, 1, None, "virt", net_port=port)
+    try:
+        m.wait_for(b"http: listening")
+        st = post(port, "/v1/internal/poweroff", {})[0]
+        print("%s poweroff route without token= -> %d" % ("ok  " if st == 403 else "FAIL", st))
+        fails += st != 403
+        fails += stays_up("the machine stays up", m, 3)
+    finally:
+        m.close()
+    port = free_port()
+    m = Machine(args, base + "token=tok\nonexit=halt\n", 1, None, "virt", net_port=port)
+    try:
+        m.wait_for(b"http: listening")
+        good = {"Authorization": "Bearer tok"}
+        for name, meth, h, want in [("wrong token", "POST", {"Authorization": "Bearer tik"}, 401),
+                                    ("GET", "GET", good, 405), ("right token", "POST", good, 200)]:
+            st = post(port, "/v1/internal/poweroff", {} if meth == "POST" else None, headers=h, method=meth)[0]
+            print("%s poweroff route, %s -> %d" % ("ok  " if st == want else "FAIL", name, st))
+            fails += st != want
+        m.asked = time.time()
+        fails += power_check("POST /v1/internal/poweroff (onexit=halt)", m, 20)
+    finally:
+        m.close()
+    # a stop while the client of a large answer has stopped reading
+    port = free_port()
+    m = Machine(args, base + "stop_ms=500\n", 1, None, "virt-4.1", net_port=port, qmp=True)
+    try:
+        m.wait_for(b"http: listening")
+        text = "".join("line %d of the big message. " % i for i in range(60000))
+        body = json.dumps({"messages": [U(text)], "max_tokens": 4000000, "stream": True}).encode()
+        c = socket.create_connection(("127.0.0.1", port))
+        c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        c.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+                  b"Content-Length: %d\r\n\r\n" % len(body) + body)
+        c.recv(1000)
+        time.sleep(2)
+        m.powerdown()
+        fails += power_check("stop with a stalled client, stop_ms=500", m, 20)
+        c.close()
+    finally:
+        m.close()
+    # the console prompt
+    for mach in ("virt", "virt-4.1"):
+        m = Machine(args, "mode=console\nmodel=LLM.CFG\n", 1, None, mach, qmp=True)
+        try:
+            m.wait_for(b"> ")
+            m.powerdown()
+            fails += power_check("%s at the console prompt" % mach, m, 20)
+        finally:
+            m.close()
+    # power=off: the button is ignored;  power=ged:/pl061: instead of the scan
+    m = Machine(args, base + "power=off\n", 1, None, "virt", net_port=free_port(), qmp=True)
+    try:
+        m.wait_for(b"http: listening")
+        m.powerdown()
+        fails += stays_up("power=off: the button is ignored", m, 4)
+    finally:
+        m.close()
+    # a wrong address: nothing there (the read faults) or another device; the machine keeps running
+    for opt, says in (("pl061:0xb000000,3", b"power: no PL061 at"), ("ged:0xb000000", b"power: no event register at"),
+                      ("pl061:0x9000000,3", b"power: no PL061 at")):
+        m = Machine(args, base + "power=%s\n" % opt, 1, None, "virt", net_port=free_port(), qmp=True)
+        try:
+            s = m.wait_for(b"http: listening")
+            ok = says in s and b"*** " not in s
+            print("%s power=%s: %s" % ("ok  " if ok else "FAIL", opt, says.decode()))
+            fails += not ok
+        finally:
+            m.close()
+    for mach, opt in (("virt", "ged:9080000"), ("virt-4.1", "pl061:0x9030000,3")):
+        m = Machine(args, base + "power=%s\n" % opt, 1, None, mach, net_port=free_port(), qmp=True)
+        try:
+            m.wait_for(b"http: listening")
+            m.powerdown()
+            fails += power_check("%s power=%s" % (mach, opt), m, 20)
+        finally:
+            m.close()
+    if args.model_efi and args.model:
+        args.efi = args.model_efi
+        fails += power_cut(args)
+    return fails
+
+
+def power_cut(args):
+    """A stop in the middle of an answer of the real engine. With a short stop_ms the answer is
+    cut (fewer tokens than the uncut answer, finish_reason "length", complete as HTTP); with a
+    long one it runs to its end. Either way the machine powers off right after it."""
+    fails = 0
+    cfg = "mode=server\nmodel=model.bin\nthreads=2\nport=8080\nstop_ms=%d\n" + NET
+    full = None
+    for mach, stream, stop_ms in (("virt", False, 60000), ("virt", False, 300), ("virt-4.1", True, 300),
+                                  ("virt,virtualization=on", True, 0)):
+        port = free_port()
+        m = Machine(args, cfg % stop_ms, 2, args.model[0], mach, net_port=port, qmp=True)
+        try:
+            m.wait_for(b"http: listening")
+            res = {}
+
+            def ask():
+                try:
+                    res["r"] = post(port, "/v1/chat/completions",
+                                    {"messages": [U("Tell me a long story")], "max_tokens": 2000,
+                                     "stream": stream, "stream_options": {"include_usage": True}})
+                except Exception as e:      # noqa: BLE001
+                    res["e"] = e
+            th = threading.Thread(target=ask)
+            th.start()
+            time.sleep(1.5)
+            m.powerdown()
+            if full is None:                # while it finishes the answer: no new connections
+                time.sleep(0.5)
+                try:
+                    st = post(port, "/healthz", None, method="GET", timeout=5)[0]
+                except OSError:
+                    st = None
+                print("%s a new connection after the stop request is refused" % ("ok  " if st is None else "FAIL"))
+                fails += st is not None
+            th.join(120)
+            name = "%s stop mid-answer (%s, stop_ms=%d)" % (mach, "stream" if stream else "json", stop_ms)
+            if "r" not in res:
+                print("FAIL %s: no answer: %r" % (name, res.get("e")))
+                fails += 1
+            else:
+                st, h, data = res["r"]
+                took = time.time() - m.asked
+                d = digest(st, h, data, stream)
+                fin, n, done = (d[5], d[6]["completion_tokens"], d[7]) if stream else \
+                    (d[6], d[7]["completion_tokens"], True)
+                if full is None:            # the first case is the uncut answer
+                    full = n
+                    ok = st == 200 and fin == "length" and n > 0
+                else:
+                    ok = st == 200 and fin == "length" and done and 0 < n < full and took < stop_ms / 1000 + 3
+                print("%s %s: answer ended %.1f s after the stop with %d tokens (uncut: %d)" %
+                      ("ok  " if ok else "FAIL", name, took, n, full))
+                fails += not ok
+            fails += power_check(name, m, 20)
+        finally:
+            m.close()
+    return fails
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["console", "server", "echo"])
+    ap.add_argument("cmd", choices=["console", "server", "echo", "power"])
     ap.add_argument("--efi", required=True, help="BOOTAA64.EFI")
+    ap.add_argument("--model-efi", help="power: image with the real engine for the mid-answer cases")
     ap.add_argument("--linux", help="Linux asm-llm binary of the same build mode")
     ap.add_argument("--run", default="qemu-aarch64 -cpu max", help="runner prefix for the Linux binary")
     ap.add_argument("--model", action="append", default=[], help=".asmbin (repeatable)")
@@ -551,7 +768,7 @@ def main():
     args = ap.parse_args()
     args.smp = [int(x) for x in args.smp.split(",")]
     args.machine = args.machine.split(";")
-    fails = {"console": cmd_console, "server": cmd_server, "echo": cmd_echo}[args.cmd](args)
+    fails = {"console": cmd_console, "server": cmd_server, "echo": cmd_echo, "power": cmd_power}[args.cmd](args)
     print("%s: %s" % (args.cmd, "all passed" if not fails else "%d FAILED" % fails))
     sys.exit(1 if fails else 0)
 

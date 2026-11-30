@@ -20,6 +20,14 @@ trap 'finish failed' ERR
 set -e
 
 dnf install -y binutils make mtools dosfstools gdisk tar gzip python3
+
+# the machine's ACPI tables (DSDT: where the stop signal comes from), for power.s
+(mkdir -p acpi && for t in /sys/firmware/acpi/tables/* /sys/firmware/acpi/tables/dynamic/*; do
+	[ -f "$t" ] && cat "$t" > "acpi/$(basename "$t").dat"
+ done
+ dmesg | grep -i -e acpi -e gpio -e pl061 -e 'power button' > acpi/dmesg.txt
+ grep -H . /sys/class/dmi/id/product_name /sys/class/dmi/id/bios_version > acpi/machine.txt
+ tar -czf acpi-tables.tgz acpi && aws s3 cp acpi-tables.tgz "$S3/acpi-tables.tgz") || true
 aws s3 cp "$S3/src.tgz" src.tgz
 aws s3 cp "$S3/llm.cfg" llm.cfg
 aws s3 cp "s3://@BUCKET@/@MODEL_KEY@" model.asmbin

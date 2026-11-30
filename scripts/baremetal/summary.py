@@ -29,3 +29,7 @@ for (label, typ, kind), rs in sorted(groups.items()):
               "first completion %s s; image says listening at %s ms"
               % (label, typ, kind, len(rs), med(rs, "to_running_s"), med(rs, "to_healthz_s"),
                  med(rs, "healthz_after_running_s"), med(rs, "to_first_completion_s"), med(rs, "image_listening_ms")))
+        if kind == "restart" and any(r.get("stop_kind") for r in rs):
+            plain = [r for r in rs if r.get("stop_kind") == "plain"]
+            print("%-10s %-14s stop     %d of %d stopped without --force, median %s s to \"stopped\""
+                  " (all stops: %s s)" % (label, typ, len(plain), len(rs), med(plain, "stop_s"), med(rs, "stop_s")))

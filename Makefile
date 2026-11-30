@@ -1549,7 +1549,7 @@ clean:
 BM_DIR      := $(A64_DIR)/baremetal
 BM_BUILD    := $(A64_BUILD)/bm
 BM_ENGINE   ?= asmllm
-BM_PLAT_SRC := pe efi cfg util acpi console kernel mmu smp main boot pci nic virtio_net ena ena_mmio smmu net tcp http api
+BM_PLAT_SRC := pe efi cfg util acpi console kernel mmu smp main boot power pci nic virtio_net ena ena_mmio smmu net tcp http api
 BM_PLAT_OBJS := $(foreach o,$(BM_PLAT_SRC),$(BM_BUILD)/platform/$(o).o)
 BM_ASMLLM   := $(BM_BUILD)/engine/linux_abi.o $(BM_BUILD)/engine/asmllm.o \
                $(subst @MM@,,$(filter-out @MM@,$(A64_P1_TMPL)))
@@ -1570,7 +1570,8 @@ BM_TEST_SMP ?= 1,4
 BM_TEST_PY  := $(BM_DIR)/tests/bm_test.py
 
 .PHONY: baremetal-a64 baremetal-image-a64 baremetal-run-a64 test-baremetal-a64 \
-        test-baremetal-console-a64 test-baremetal-server-a64 test-baremetal-echo-a64 test-ena-a64 test-baremetal-big-a64 test-baremetal-models-a64
+        test-baremetal-console-a64 test-baremetal-server-a64 test-baremetal-echo-a64 test-ena-a64 test-baremetal-big-a64 test-baremetal-models-a64 \
+        test-baremetal-power-a64
 baremetal-a64: $(BM_EFI)
 
 $(BM_BUILD)/platform/%.o: $(BM_DIR)/platform/%.s $(BM_DIR)/platform/bm.inc
@@ -1643,6 +1644,11 @@ test-baremetal-models-a64: $(BM_BUILD)/asmllm-fast/BOOTAA64.EFI $(A64_FAST_TARGE
 test-baremetal-echo-a64: $(BM_BUILD)/echo/BOOTAA64.EFI
 	$(PYTHON) $(BM_TEST_PY) echo --efi $(BM_BUILD)/echo/BOOTAA64.EFI --smp $(BM_TEST_SMP)
 
+# the stop request (power button over QMP, HTTP route) on the GED and PL061 machines
+test-baremetal-power-a64: $(BM_BUILD)/echo/BOOTAA64.EFI $(BM_BUILD)/asmllm-fast/BOOTAA64.EFI
+	$(PYTHON) $(BM_TEST_PY) power --efi $(BM_BUILD)/echo/BOOTAA64.EFI \
+		--model-efi $(BM_BUILD)/asmllm-fast/BOOTAA64.EFI --model $(firstword $(BM_TEST_MODELS))
+
 # ENA driver against a device model (tests/ena_mock.s), no hardware: admin
 # commands, descriptors and ring arithmetic checked against the reference layouts.
 $(BM_BUILD)/ena_mock.o: $(BM_DIR)/tests/ena_mock.s $(BM_DIR)/platform/bm.inc
@@ -1666,4 +1672,4 @@ test-baremetal-big-a64: $(BM_BUILD)/asmllm-fast/BOOTAA64.EFI $(A64_FAST_TARGET) 
 		--run "$(A64_RUN)" --model $(BUILD)/bm-big/q06.asmbin --smp 2 --mem 3G --timeout 600 --prompts 1
 
 test-baremetal-a64: test-ena-a64 test-baremetal-console-a64 test-baremetal-server-a64 test-baremetal-models-a64 \
-                    test-baremetal-echo-a64
+                    test-baremetal-echo-a64 test-baremetal-power-a64

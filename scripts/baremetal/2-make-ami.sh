@@ -43,6 +43,7 @@ while :; do
 done
 aws s3 cp "$S3/$RUN/helper.log" "$OUT/helper.log"
 aws s3 cp "$S3/$RUN/expected.txt" "$OUT/expected.txt"
+aws s3 cp "$S3/$RUN/acpi-tables.tgz" "$OUT/acpi-tables.tgz" || true    # the helper's ACPI tables
 
 aws ec2 detach-volume --volume-id "$VOL" >/dev/null
 aws ec2 wait volume-available --volume-ids "$VOL"

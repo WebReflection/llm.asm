@@ -651,7 +651,12 @@ api_chat:
         cbnz    x0, .Lgen_failed
         ldr     x9, [x22, #GR_STOP]
         cmp     x9, #GS_CANCELLED
-        b.eq    .Lgone
+        b.ne    711f
+        LDG     x9, g_power_cut                 // cut by a stop request: answer
+        cbz     x9, .Lgone                      // with what there is ("length")
+        mov     x9, #GS_LENGTH
+        str     x9, [x22, #GR_STOP]
+711:
         mov     w0, #1
         bl      utf8_push
         bl      ob_reset
@@ -722,7 +727,12 @@ api_chat:
         b       3f
 1:      ldr     x9, [x22, #GR_STOP]
         cmp     x9, #GS_CANCELLED
-        b.eq    .Lgone
+        b.ne    721f
+        LDG     x9, g_power_cut                 // cut by a stop request: answer
+        cbz     x9, .Lgone                      // with what there is ("length")
+        mov     x9, #GS_LENGTH
+        str     x9, [x22, #GR_STOP]
+721:
         mov     w0, #1                          // what is left of a cut-off sequence
         bl      utf8_push
         LDG     x9, g_utf_len

@@ -111,7 +111,8 @@ plat_main:
         mov     x9, #42
         str     x9, [x22, #GR_SEED]
         str     xzr, [x22, #GR_FLAGS]
-        str     xzr, [x22, #GR_POLL]
+        ADRL    x9, console_poll
+        str     x9, [x22, #GR_POLL]
 
         ldr     x24, [x19, #CFG_PROMPT]
         cbz     x24, .Lrepl
@@ -171,6 +172,17 @@ print_done:
         bl      kputu
         KPUTS   "]\n"
         ldp     x29, x30, [sp], #16
+        ret
+
+// poll callback of the console: a stop request cuts the answer short after
+// stop_ms
+console_poll:
+        stp     x29, x30, [sp, #-16]!
+        mov     x29, sp
+        bl      power_poll
+        cbz     x0, 1f
+        bl      power_expired
+1:      ldp     x29, x30, [sp], #16
         ret
 
 // emit callbacks of the console: (ctx, bytes, n) -> 0

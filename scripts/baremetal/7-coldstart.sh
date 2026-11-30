@@ -2,7 +2,9 @@
 # 7-coldstart.sh TYPE [N] -- cold start of the bare-metal AMI on instance
 # type TYPE, measured from this machine, N times each (default 3):
 #   launch    run-instances -> running -> /healthz -> first chat completion
-#   restart   stop, start-instances -> running -> /healthz -> first completion
+#   restart   stop, start-instances -> running -> /healthz -> first completion;
+#             the stop is a plain stop-instances, timed, and forced only if the
+#             instance is not stopped after STOP_TIMEOUT seconds (default 120)
 #   bench     N completions of 256 tokens against a running instance
 # Appends to out/coldstart.csv and prints the medians. Every instance it
 # starts is terminated before it returns. Needs 2-make-ami.sh to have run.
@@ -18,9 +20,9 @@ export TOKEN
 python3 "$HERE/coldstart.py" launch --label baremetal --type "$TYPE" --ami "$(get ami)" --sg "$SG" \
     --port "$HTTP_PORT" --prompt "$PROMPT" --tokens "$MAX_TOKENS" -n "$N" --csv "$CSV" \
     --tag "llm-asm-baremetal-$RUN"
-# the image has no ACPI power button handler: a plain stop waits for EC2's own timeout
 python3 "$HERE/coldstart.py" restart --label baremetal --type "$TYPE" --ami "$(get ami)" --sg "$SG" \
-    --port "$HTTP_PORT" --prompt "$PROMPT" --tokens "$MAX_TOKENS" -n "$N" --csv "$CSV" --force-stop \
+    --port "$HTTP_PORT" --prompt "$PROMPT" --tokens "$MAX_TOKENS" -n "$N" --csv "$CSV" \
+    --stop-timeout "${STOP_TIMEOUT:-120}" --console-out "$OUT/stop-console-$TYPE.txt" \
     --tag "llm-asm-baremetal-$RUN"
 
 # throughput: one more instance, N requests of 256 generated tokens
@@ -37,3 +39,4 @@ del ip
 del instance-started
 python3 "$HERE/summary.py" "$CSV"
 echo "image's own figures: $OUT/boot-$TYPE.json"
+echo "console at each stop: $OUT/stop-console-$TYPE.txt"

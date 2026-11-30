@@ -8,6 +8,7 @@
 //   GET  /v1/models            the one model
 //   POST /v1/chat/completions  api.s (JSON or server-sent events)
 //   GET  /v1/internal/boot     boot timings and memory use (boot.s)
+//   POST /v1/internal/poweroff power off (only with token= configured)
 //
 // With token= in LLM.CFG every /v1/ request needs "Authorization: Bearer".
 // Requests are handled one at a time on the boot core: a request that arrives
@@ -21,6 +22,7 @@
         .equ    H_STATE,        T_APP + 0       // 1 = "100 Continue" sent
         .equ    HDR_MAX,        16384
         .equ    READ_TIMEOUT_S, 30
+        .equ    DRAIN_MS,       500
         .equ    RESP_SIZE,      4 * 1048576
         .equ    CONTENT_SIZE,   524288
         .equ    UTF_SIZE,       3 * CONTENT_SIZE + 64
@@ -70,6 +72,8 @@ http_serve:
         mov     w0, #0
         bl      boot_print
 2:      bl      net_poll
+        bl      power_poll
+        cbnz    x0, .Lhs_stop
         ADRL    x23, g_tcbs
         mov     x24, #0
 3:      ldr     w9, [x23, #T_STATE]
@@ -84,9 +88,44 @@ http_serve:
         cmp     x24, #TCP_MAX_CONN
         b.lo    3b
         b       2b
+        // ---- stop requested: drop what has no answer yet, let the answered
+        // connections finish closing (DRAIN_MS at most), power off ----
+.Lhs_stop:
+        bl      plat_clock_ns
+        mov     x25, x0
+        ADRL    x23, g_tcbs
+        mov     x24, #0
+5:      ldr     w9, [x23, #T_STATE]
+        cbz     w9, 6f
+        ldr     w9, [x23, #T_FLAGS]
+        tbnz    w9, #5, 6f
+        mov     x0, x23
+        bl      tcp_abort
+6:      add     x23, x23, #T_SIZE
+        add     x24, x24, #1
+        cmp     x24, #TCP_MAX_CONN
+        b.lo    5b
+7:      bl      net_poll
+        ADRL    x23, g_tcbs
+        mov     x24, #0
+        mov     w26, #0
+71:     ldr     w9, [x23, #T_STATE]
+        orr     w26, w26, w9
+        add     x23, x23, #T_SIZE
+        add     x24, x24, #1
+        cmp     x24, #TCP_MAX_CONN
+        b.lo    71b
+        cbz     w26, 72f
+        bl      plat_clock_ns
+        sub     x0, x0, x25
+        ldr     x9, =DRAIN_MS * 1000000
+        cmp     x0, x9
+        b.lo    7b
+72:     bl      power_off
 8:      ADRL    x0, s_no_mem
         bl      plat_fatal
         .size http_serve, . - http_serve
+        .ltorg
 
 // ----------------------------------------------------------------------------
 // http_conn(x0 = tcb): answer the request if it has arrived completely.
@@ -307,6 +346,42 @@ http_conn:
         bl      http_reply
         b       .Lhc_close
 171:    mov     x0, x26
+        ADRL    x1, s_p_off
+        bl      k_streq
+        cbz     x0, 173f
+        ADRL    x0, g_http_method
+        ADRL    x1, s_post
+        bl      k_streq
+        cbnz    x0, 172f
+        bl      ob_reset
+        mov     w0, #405
+        ADRL    x1, s_t_invalid
+        ADRL    x2, s_c_method
+        mov     x3, #0
+        ADRL    x4, s_m_post
+        bl      http_error
+        b       .Lhc_close
+172:    ADRL    x9, g_cfg                       // never open to everyone
+        ldr     x9, [x9, #CFG_TOKEN]
+        cbnz    x9, 1721f
+        bl      ob_reset
+        mov     w0, #403
+        ADRL    x1, s_t_invalid
+        ADRL    x2, s_c_forbidden
+        mov     x3, #0
+        ADRL    x4, s_m_off
+        bl      http_error
+        b       .Lhc_close
+1721:   bl      ob_reset
+        ADRL    x0, s_off
+        bl      ob_s
+        mov     w0, #200
+        ADRL    x1, s_ct_json
+        mov     x2, #0
+        bl      http_reply
+        bl      power_request
+        b       .Lhc_close
+173:    mov     x0, x26
         ADRL    x1, s_p_chat
         bl      k_streq
         cbz     x0, .Lhc_404
@@ -459,6 +534,13 @@ http_poll:
         mov     w10, #(TF_DEAD | TF_FIN_RCVD)
         tst     w9, w10
         cset    x0, ne
+        cbnz    x0, 1f
+        bl      power_poll                      // a stop request cuts the answer
+        cbz     x0, 1f                          // short once stop_ms have passed
+        bl      power_expired
+        cbz     x0, 1f
+        STG     x0, g_power_cut
+1:
         ldr     x19, [sp, #16]
         ldp     x29, x30, [sp], #32
         ret
@@ -903,6 +985,10 @@ s_p_ready:      .asciz "/readyz"
 s_p_models:     .asciz "/v1/models"
 s_p_chat:       .asciz "/v1/chat/completions"
 s_p_boot:       .asciz "/v1/internal/boot"
+s_p_off:        .asciz "/v1/internal/poweroff"
+s_off:          .asciz "{\"status\":\"powering off\"}\n"
+s_c_forbidden:  .asciz "forbidden"
+s_m_off:        .asciz "poweroff needs token= in LLM.CFG"
 s_ok:           .asciz "ok\n"
 s_ready:        .asciz "ready\n"
 s_nl:           .asciz "\n"
@@ -938,6 +1024,7 @@ s_e_end:        .asciz "}}"
 s_st_200:       .asciz "OK"
 s_st_400:       .asciz "Bad Request"
 s_st_401:       .asciz "Unauthorized"
+s_st_403:       .asciz "Forbidden"
 s_st_404:       .asciz "Not Found"
 s_st_405:       .asciz "Method Not Allowed"
 s_st_413:       .asciz "Request Entity Too Large"
@@ -948,7 +1035,7 @@ s_st_503:       .asciz "Service Unavailable"
         .section .data
         .balign 8
 status_tab:
-        .quad   200, s_st_200, 400, s_st_400, 401, s_st_401, 404, s_st_404
+        .quad   200, s_st_200, 400, s_st_400, 401, s_st_401, 403, s_st_403, 404, s_st_404
         .quad   405, s_st_405, 413, s_st_413, 431, s_st_431, 503, s_st_503
         .quad   0, s_st_500
 

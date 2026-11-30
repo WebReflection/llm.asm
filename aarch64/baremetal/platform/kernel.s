@@ -41,7 +41,7 @@ vectors:
         .balign 128
         b       trap_bad                        // serror
         .balign 128
-        b       trap_bad                        // 0x200 current EL, SPx: sync
+        b       trap_sync_spx                   // 0x200 current EL, SPx: sync
         .balign 128
         b       trap_bad
         .balign 128
@@ -100,6 +100,41 @@ vectors:
         stp     x10, x11, [sp, #FR_ELR]
         str     x13, [sp, #FR_SP]
 .endm
+
+// A synchronous fault of the platform itself. If plat_probe32 is reading a
+// device register that may not exist, resume at its failure exit.
+trap_sync_spx:
+        stp     x16, x17, [sp, #-16]!
+        adrp    x16, g_probe_fix
+        ldr     x17, [x16, :lo12:g_probe_fix]
+        cbnz    x17, 1f
+        ldp     x16, x17, [sp], #16
+        b       trap_bad
+1:      str     xzr, [x16, :lo12:g_probe_fix]
+        add     sp, sp, #16
+        adrp    x16, g_el2
+        ldrb    w16, [x16, :lo12:g_el2]
+        cbnz    w16, 2f
+        msr     elr_el1, x17
+        eret
+2:      msr     elr_el2, x17
+        eret
+
+// plat_probe32(x0 = address) -> x0 = the 32-bit value there, x1 = 0; or
+// x1 = 1 if the read faulted. Clobbers x16, x17.
+        .global plat_probe32
+        .type plat_probe32, %function
+plat_probe32:
+        adr     x17, 1f
+        STG     x17, g_probe_fix
+        ldr     w0, [x0]
+        STG     xzr, g_probe_fix
+        mov     x1, #0
+        ret
+1:      mov     x0, #0
+        mov     x1, #1
+        ret
+        .size plat_probe32, . - plat_probe32
 
 trap_sync_sp0:
         SAVE_FRAME
@@ -257,6 +292,7 @@ kernel_main:
         mov     sp, x0
         mov     x29, #0
         bl      cpu_init
+        bl      power_init
         mov     w0, #BOOT_PLATFORM
         bl      boot_mark
         bl      plat_main                       // main.s, does not return
@@ -475,6 +511,7 @@ s_no_mem:       .asciz "no memory for the platform stack"
 g_el2:          .quad 0
 g_sysregs:      .skip 48
 g_trap_hook:    .quad 0
+g_probe_fix:    .quad 0                         // plat_probe32: where a fault resumes
         .global g_mmu_fw
 g_mmu_fw:       .quad 0                         // 1: still on the firmware's page tables
 g_psci_hvc:     .quad 0

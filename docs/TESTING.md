@@ -38,6 +38,7 @@ Needs `qemu-system-aarch64`, AArch64 UEFI firmware (`qemu-efi-aarch64`), `mtools
 | `test-baremetal-server-a64` | the image's HTTP API against `server/` driving the Linux binary, request by request; then the HTTP server alone (large and split bodies, parallel clients, a client that goes away, bearer token, boot figures) |
 | `test-baremetal-models-a64` | Q4_K, Q4_0 and Qwen3.5 models on the image: console output, and the HTTP comparison on the Qwen3.5 model |
 | `test-baremetal-echo-a64` | the model-free engine: platform, HTTP and the parallel-for pool without a model; answers larger than the TCP send buffer |
+| `test-baremetal-power-a64` | the stop request: QEMU's power button (QMP `system_powerdown`) on the ACPI event register and on a PL061 event pin, EL1 / EL2, GICv2 / GICv3, idle, at the console prompt, in the middle of an answer (cut after `stop_ms`) and with a stalled client; `POST /v1/internal/poweroff`; the `power=` overrides |
 | `test-baremetal-big-a64` | a synthetic model of Qwen3-0.6B's shape and size (644 MB) on the image |
 | `test-ena-a64` | the ENA driver linked against a device model (`aarch64/baremetal/tests/ena_mock.s`): admin commands, descriptors and rings checked against the reference layouts; runs under `qemu-aarch64` or natively |
 | `test-baremetal-a64` | all of the above except the 644 MB model |

@@ -242,8 +242,9 @@ con_readline:
         mov     x21, #0
 1:      bl      con_getc
         tbz     x0, #63, 2f
-        isb
-        b       1b
+        bl      power_poll
+        cbz     x0, 1b
+        bl      power_off
 2:      cmp     w0, #'\r'
         b.eq    8f
         cmp     w0, #'\n'

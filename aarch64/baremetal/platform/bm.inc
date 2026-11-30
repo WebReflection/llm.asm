@@ -97,7 +97,9 @@
 .equ    CFG_MAXTOK,     96
 .equ    CFG_TRACE,      104             // 1: print every step of device bring-up
 .equ    CFG_UART,       112             // console override, see console.s
-.equ    CFG_COUNT,      15
+.equ    CFG_POWER,      120             // stop signal source, see power.s
+.equ    CFG_STOP_MS,    128             // grace for a request in flight at a stop
+.equ    CFG_COUNT,      17
 .equ    CFG_BUF_SIZE,   4096
 
 // --- boot milestones (boot.s): milliseconds since entry ---

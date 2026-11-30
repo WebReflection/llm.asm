@@ -76,13 +76,15 @@ exists even if the platform's own console does not come up.
 | `engine` | | passed to the engine untouched (asmllm: extra CLI words, e.g. `--kernel il16sdot`) |
 | `ip`, `gw` | DHCP | static `a.b.c.d/len` and gateway |
 | `onexit` | `poweroff` | `poweroff`, `reboot` or `halt` when the engine exits or faults |
+| `power` | from the ACPI tables | stop signal source: `off`, `ged:ADDR` or `pl061:ADDR,PIN` (see [Stop request](#stop-request)) |
+| `stop_ms` | 2000 | how long a request in flight may keep running after a stop request |
 | `trace` | 0 | 1: list the PCI devices and print every step of network bring-up (registers, admin commands in full, DHCP messages) |
 | `uart` | from the SPCR | console override: `pl011:ADDR`, `8250:ADDR` (byte registers), `8250w:ADDR` (32-bit registers), `pciserial:IOBASE` (16550 PCI card; QEMU test) |
 
 HTTP routes: `GET /healthz`, `GET /readyz`, `GET /v1/models`,
 `POST /v1/chat/completions` (JSON or `"stream": true` server-sent events;
-same request fields and answers as `server/`), `GET /v1/internal/boot`.
-Nothing else listens; ICMP echo is answered.
+same request fields and answers as `server/`), `GET /v1/internal/boot`,
+`POST /v1/internal/poweroff`. Nothing else listens; ICMP echo is answered.
 
 ### Boot timings and memory
 
@@ -106,6 +108,46 @@ The model is read with the firmware's file protocol in 8 MiB pieces. If that
 read dominates a boot, the options are larger pieces, the Block I/O protocol,
 or reading after ExitBootServices with an NVMe driver of the image's own;
 none of these is built.
+
+### Stop request
+
+A cloud stop or QEMU's `system_powerdown` reaches the guest as an ACPI
+power-button event. `platform/power.s` finds its source by scanning the DSDT
+and the SSDTs for fixed byte patterns (there is no AML interpreter) and
+prints what it found:
+
+| source | found by | read as |
+|---|---|---|
+| Generic Event Device (`ACPI0013`) as QEMU `virt` builds it | the first SystemMemory OperationRegion after the `_HID` | 32-bit event register; a read returns and clears the pending events, bit 1 is power-down |
+| PL061 GPIO block (`ARMH0061`) with an `_AEI` event pin (QEMU `virt-4.1` and older) | `Memory32Fixed` base and `GpioInt` pin after the `_HID`; of several pins, the one whose `_Exx` / `_Lxx` method does `Notify(.., 0x80)` | the pin latches either edge in the raw interrupt status; its interrupt stays masked |
+
+`power=ged:ADDR` or `power=pl061:ADDR,PIN` names the source instead of the
+scan; `power=off` ignores the signal. The address is probed first: where
+nothing answers, or something that is not a PL061, the image says so and
+runs on without a stop signal.
+
+No interrupt is taken. The source is read at most every 5 ms from the loops
+that poll the network card and the console. After a stop request:
+
+1. New connections are refused (RST); connections with no answer yet are
+   reset.
+2. A request in flight keeps running for `stop_ms`. If it is still
+   generating then, it ends there with `finish_reason` `"length"` and a
+   complete HTTP answer. A send that still waits for its client 1 s later
+   is given up.
+3. Answered connections get up to 500 ms to close, then PSCI `SYSTEM_OFF`,
+   whatever `onexit` says.
+
+At the console prompt the machine powers off at once; a console answer in
+flight is cut after `stop_ms`.
+
+`POST /v1/internal/poweroff` does the same from the network. It needs
+`token=` in `LLM.CFG` and the bearer token; without a configured token it
+answers 403.
+
+The console shows `power: ...` (the source) at boot, then
+`power: stop requested` or `power: off requested over HTTP`, and
+`power: off`.
 
 ## Engine interface
 
@@ -258,11 +300,14 @@ for helper instances). Ids of what exists are kept in `.state/`, results in
   build the image natively, run the ENA model test, record what the Linux
   binary prints for `PROMPT` / `MAX_TOKENS` with the same model
   (`expected.txt`), build `disk.img`, `dd` it to the volume the script
-  attaches.
+  attaches. The helper also packs its own ACPI tables and the ACPI lines of
+  its kernel log into `out/acpi-tables.tgz` (the DSDT shows where the stop
+  signal of that instance type comes from).
 - `5-http-test.sh` passes only if the completion's content equals
   `expected.txt` byte for byte.
 - The image has no SSH and no key pair. A power-off inside the instance
-  terminates it (`--instance-initiated-shutdown-behavior terminate`).
+  (also `POST /v1/internal/poweroff`) terminates an instance started by
+  `3-launch.sh` (`--instance-initiated-shutdown-behavior terminate`).
   `6-cleanup.sh --keep-ami` keeps the AMI for another `3-launch.sh`.
 
 Measurements (written; not yet run on AWS):
@@ -275,9 +320,12 @@ Measurements (written; not yet run on AWS):
   to the first completed chat completion (polled every 150 ms; the time to
   `running` is a column of its own, so provisioning is not counted as boot).
   Then N stop / start cycles of one instance, timed the same way from
-  `start-instances`. The image does not handle the ACPI power button, so the
-  stop is forced. Then N requests of 256 generated tokens, and the image's
-  own figures from `/v1/internal/boot`.
+  `start-instances`. Each stop is a plain `stop-instances`, timed until
+  state `stopped`; an instance not stopped after `STOP_TIMEOUT` seconds
+  (default 120) is stopped with `--force`. The row records the time and
+  which it was (`stop_s`, `stop_kind`), and the serial console after each
+  stop goes to `out/stop-console-<type>.txt`. Then N requests of 256
+  generated tokens, and the image's own figures from `/v1/internal/boot`.
 - `8-linux-baseline.sh`: a helper instance installs the Go server, the
   Linux engine and the model as a systemd service enabled at boot
   (`linux-userdata.sh`); an AMI is made from it, so the measured boots
@@ -356,6 +404,10 @@ measures speed.
 | ENA driver against a device model (`make test-ena-a64`): every admin command, TX / RX / LLQ descriptor and ring step decoded with layouts transcribed from the Linux headers; the model refuses malformed queue creations and drives each rung of the TX queue ladder | pass in 4 modes |
 | IORT lookup of the SMMU in front of a PCI function (`-M virt,iommu=smmuv3`) | finds it; SMMU disabled there, so no bypass is written |
 | Console fallback without a network card, prompt loop with typed input | works |
+| Stop request (`make test-baremetal-power-a64`): `system_powerdown` over QMP with the server idle, on the event register (`virt`: GICv2 / GICv3, EL1 / EL2) and on the PL061 pin (`virt-4.1`: GICv2 / GICv3, EL2); at the console prompt; `power=off`, `power=ged:`, `power=pl061:`, wrong addresses | powers off within 0.1 s of the request; ignored with `power=off`; a wrong address is reported and the image runs on |
+| Stop in the middle of an answer, real engine, plain and streamed, EL1 and EL2: `stop_ms` 60000, 300, 0 | the answer runs to its end, or is cut `stop_ms` after the request with fewer tokens, `finish_reason` `"length"` and a complete body; power-off follows at once; a new connection in between is refused |
+| Stop while the client of a 1.7 MB event stream has stopped reading (`stop_ms` 500) | off after 0.6 s |
+| `POST /v1/internal/poweroff`: no `token=` configured, wrong token, `GET`, right token (with `onexit=halt`) | 403, 401, 405, 200 and power-off |
 | Linux build: engine sources untouched; `build/a64/exact` and `fast` binaries identical to a build of the parent commit; `test-e2e-a64` (381 cases), `test-fast-e2e-a64` (380 cases) | pass |
 | Sources assemble with clang | yes |
 
@@ -383,7 +435,14 @@ measures speed.
   pool).
 - Page tables are one identity map, read/write/execute for RAM: no W^X, no
   guard pages. Memory the engine gives back is reused only in stack order.
-- The ACPI power button is not handled: an EC2 stop has to be forced.
+- The stop request has not run on EC2. FreeBSD's `_AEI` support (2024)
+  describes the stop and reboot requests of Graviton instances as an event
+  pin of a PL061; the image's PL061 path has run on QEMU `virt-4.1` only,
+  and the address, pin and AML layout of a Graviton DSDT have not been seen
+  here. A reboot request arriving the same way powers the machine off. The
+  choice among several event pins is untested (QEMU has one). A stop request
+  raised before the image starts polling is seen only if the source still
+  holds it.
 - Differences from `server/`: no `/metrics`, no queue-full answer; the error
   `param` for a bad content part names the message, not the part; invalid
   UTF-8 inside a JSON string is passed through.

@@ -300,6 +300,8 @@ tcp_input:
         and     w9, w25, w9
         cmp     w9, #F_SYN
         b.ne    .Lti_refuse
+        LDG     x9, g_power_at                  // stopping: no new connections
+        cbnz    x9, .Lti_refuse
         ldrh    w9, [x22, #2]
         LDG     w10, g_tcp_port
         cmp     w9, w10
@@ -706,7 +708,8 @@ tcp_write:
         .size tcp_write, . - tcp_write
 
 // tcp_send_all(x0 = tcb, x1 = data, x2 = length) -> x0 = 0, or 1 if the
-// connection died. Polls the network while the send buffer is full.
+// connection died or a stop request is overdue (power.s). Polls the network
+// while the send buffer is full.
         .type tcp_send_all, %function
 tcp_send_all:
         stp     x29, x30, [sp, #-48]!
@@ -727,7 +730,9 @@ tcp_send_all:
         sub     x21, x21, x0
         cbz     x21, 7f
         bl      net_poll
-        b       1b
+        bl      power_late                      // stopping and the client stalls
+        cbz     x0, 1b
+        b       8f
 7:      mov     x0, #0
         b       9f
 8:      mov     x0, #1
