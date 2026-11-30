@@ -1,0 +1,60 @@
+# config.sh -- settings shared by the Azure bare-metal test scripts (sourced).
+# Override any of these in the environment. Nothing here talks to Azure.
+#
+# Order of use (docs/BAREMETAL.md, "Azure scripts"):
+#   0-check.sh        1-make-vhd.sh   2-upload.sh   3-launch.sh [SIZE]
+#   4-console.sh      5-http-test.sh  6-cleanup.sh
+# Stop and restart requests: 7-stop-test.sh
+#
+# Everything the scripts create lives in one resource group ($RG), which
+# 6-cleanup.sh deletes.
+set -eu
+
+# Account settings (AZURE_CONFIG_DIR, SUBSCRIPTION) come from the environment
+# or from config.local.sh beside this file, which is not in the repository.
+[ -f "$(dirname "$0")/config.local.sh" ] && . "$(dirname "$0")/config.local.sh"
+: "${AZURE_CONFIG_DIR:=$HOME/.azure}"
+: "${SUBSCRIPTION:?set SUBSCRIPTION: the Azure subscription id (environment or config.local.sh)}"
+: "${LOCATION:=westus2}"
+: "${RG:=llm-asm-baremetal}"
+: "${VM_SIZE:=Standard_D2pls_v6}"               # smallest Cobalt 100 size: 2 vCPU, 4 GiB
+: "${SECURITY_TYPE:=Standard}"                  # not Trusted Launch: the image is not signed for Secure Boot
+: "${HTTP_PORT:=8080}"
+: "${ENGINE:=asmllm}"                           # asmllm (needs MODEL=file.asmbin) or echo (no model)
+: "${MODEL:=}"
+: "${PROMPT:=Explain how a CPU cache works in 3 concise sentences.}"
+: "${MAX_TOKENS:=48}"
+: "${DOCKER_IMAGE:=debian:bookworm-slim}"       # for BUILD=docker in 1-make-vhd.sh
+if [ "$ENGINE" = echo ]; then : "${MODEL_NAME:=echo}"; else : "${MODEL_NAME:=qwen3-0.6b}"; fi
+export AZURE_CONFIG_DIR
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+REPO=$(cd "$HERE/../../.." && pwd)
+STATE="$HERE/.state"                            # names of what was created, one file each
+OUT="$HERE/out"
+mkdir -p "$STATE" "$OUT"
+TAG="purpose=llm-asm-baremetal"                 # marks the resource group as this rig's
+
+if [ -f "$STATE/run" ]; then RUN=$(cat "$STATE/run"); else RUN=""; fi
+
+put() { printf '%s\n' "$2" > "${STATE:?}/${1:?}"; }
+get() { cat "${STATE:?}/${1:?}" 2>/dev/null || true; }
+del() { rm -f "${STATE:?}/${1:?}"; }
+need() { [ -n "$(get "$1")" ] || { echo "missing $STATE/$1: run $2 first" >&2; exit 1; }; }
+
+# every call names the subscription: the profile's default is never changed
+az() { command az "$@" --subscription "$SUBSCRIPTION" --only-show-errors; }
+
+# rg_ours: 0 if $RG exists and carries this rig's tag, 1 if it does not exist,
+# 2 if it exists and is somebody else's
+rg_ours() {
+	[ "$(az group exists --name "$RG")" = true ] || return 1
+	[ "$(az group show --name "$RG" --query tags.purpose -o tsv)" = llm-asm-baremetal ] || return 2
+}
+
+# storage_env: the storage account's name and key for the az storage commands
+storage_env() {
+	AZURE_STORAGE_ACCOUNT=$(get storage)
+	AZURE_STORAGE_KEY=$(az storage account keys list -g "$RG" -n "$AZURE_STORAGE_ACCOUNT" --query '[0].value' -o tsv)
+	export AZURE_STORAGE_ACCOUNT AZURE_STORAGE_KEY
+}
