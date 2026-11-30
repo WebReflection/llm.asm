@@ -8,6 +8,8 @@ script builds DSDTs as AML bytes and checks what the scan finds in them:
 
   * QEMU virt's Generic Event Device (event register in an OperationRegion)
   * QEMU virt-4.1's PL061 with one event pin
+  * the layout of a Google Cloud C4A DSDT (seen on c4a-standard-1): the same
+    Generic Event Device at the same address, with a power and a sleep button
   * the layout of an AWS Graviton3 DSDT (seen on c7g.large): a PL061 with two
     GpioInt pins, 3 and 4, whose methods _E03 / _E04 notify a power button
     (PNP0C0C) and a sleep button (PNP0C0E), and a Generic Event Device with
@@ -113,6 +115,18 @@ def ged_qemu(addr):
                   b"\x5b\x81" + pkg(b"EREG\x03ESEL\x20") + method(b"_EVT", notify(b"PWRB")))
 
 
+def ged_google(addr):
+    """The device of a Google Cloud C4A DSDT: the interrupt comes out of a _CRS
+    method, constants are named before _EVT, which notifies two buttons."""
+    return device(b"GED0", name(b"_HID", string(b"ACPI0013")) + name(b"_UID", string(b"GED")) +
+                  name(b"CRES", buffer(interrupt(0) + END)) + name(b"GINT", b"\x0c" + struct.pack("<I", 0x32)) +
+                  method(b"_CRS", b"\xa4CRES") +
+                  b"\x5b\x80EREG\x00\x0c" + struct.pack("<I", addr) + b"\x0a\x04" +
+                  b"\x5b\x81" + pkg(b"EREG\x03ESEL\x20") +
+                  name(b"FPWR", b"\x0a\x02") + name(b"FSLP", b"\x0a\x04") + name(b"FHED", b"\x0a\x08") +
+                  method(b"_EVT", notify(b"PWRB") + notify(b"SLPB")))
+
+
 def uart():
     return device(b"COM0", name(b"_HID", string(b"ARMH0011")) + name(b"_UID", b"\x00") +
                   name(b"_CRS", buffer(mem32(0x9000000) + interrupt(0x21) + END)))
@@ -131,6 +145,8 @@ E3P, E4S = method(b"_E03", notify(b"PWRB")), method(b"_E04", notify(b"SLPB"))
 CASES = [
     ("QEMU virt: Generic Event Device with an event register",
      table(uart(), ged_qemu(0x09080000), PWRB), (GED, 0x09080000, -1, -1)),
+    ("Google Cloud C4A layout: event register, power and sleep button devices, no PL061",
+     table(ged_google(0x09080000), PWRB, SLPB, uart(), uart()), (GED, 0x09080000, -1, -1)),
     ("QEMU virt-4.1: PL061, one event pin",
      table(uart(), pl061(0x09030000, [3], [E3P]), PWRB), (PL061, 0x09030000, 3, -1)),
     ("Graviton3 layout: pins 3 (power) and 4 (sleep), GED without a register",

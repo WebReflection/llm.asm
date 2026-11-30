@@ -9,7 +9,8 @@
 //   GED    Generic Event Device "ACPI0013" as QEMU builds it: the first
 //          SystemMemory OperationRegion after the _HID is a 32-bit event
 //          register; reading it returns and clears the pending events, bit 1
-//          is "power down".
+//          is "power down". Google Cloud's Arm DSDT has the same device at
+//          the same address with the same bit for its power button.
 //   PL061  ARM GPIO block "ARMH0061" with _AEI event pins: the base comes
 //          from the Memory32Fixed descriptor after the _HID, the pins from
 //          the GpioInt descriptors. Each pin's _Exx / _Lxx method is looked
@@ -603,8 +604,21 @@ power_poll:
 7:      cmp     x9, #KIND_GED
         b.ne    1f
         ldr     w11, [x10]                      // read clears
-        tbz     w11, #1, 3f
-        b       2f
+        tbnz    w11, #1, 2f
+        cbz     w11, 3f
+        // other events (Google's table: bit 2 the sleep button, bit 3 a
+        // hardware error; QEMU's: memory and NVDIMM hot-plug): said, not acted on
+        LDG     x9, g_power_other
+        cmp     x9, #8
+        b.hs    3f
+        add     x9, x9, #1
+        STG     x9, g_power_other
+        str     x11, [sp, #-16]!
+        KPUTS   "power: event register read "
+        ldr     x0, [sp], #16
+        bl      kputx
+        KPUTS   ": not the power button, ignored\n"
+        b       3f
 1:      ldr     w11, [x10, #GPIORIS]
         LDG     x12, g_power_mask
         LDG     x14, g_sleep_mask
@@ -844,6 +858,7 @@ g_sleep_reset:  .quad 0                         // 1: the sleep button reboots
 g_power_why:    .quad 0                         // WHY_* of the request
 g_power_reset:  .quad 0                         // 1: reset instead of power off
 g_power_last:   .quad 0
+g_power_other:  .quad 0                         // event register reads without the power bit, counted
 g_power_grace:  .quad 0
 g_power_at:     .quad 0                         // when the stop was requested (0: not)
 g_power_cut:    .quad 0                         // 1: the stop cut a generation short
