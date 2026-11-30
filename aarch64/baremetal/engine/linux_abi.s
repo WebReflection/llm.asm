@@ -3,7 +3,7 @@
 //
 // This is the engine-side half of the syscall seam: the inference engine in
 // aarch64/*.s is a Linux program (argv on the stack, raw `svc #0`), and its
-// objects are linked into the bare-metal image unchanged. The guest runs on
+// objects are linked into the bare-metal image. The guest runs on
 // its own stacks with SPSel = 0; every `svc` traps to la_trap, which serves
 // the system calls the engine uses on top of the platform (plat_* services):
 //
@@ -32,6 +32,41 @@
 
         .text
         .global la_start, la_resume, la_add_file, g_la_exit_code
+        .global la_hwcap2, la_midr
+
+// la_hwcap2() -> x0 = the guest's AT_HWCAP2: i8mm. Leaf; clobbers x9.
+la_hwcap2:
+        mov     x0, #0
+        mrs     x9, id_aa64isar1_el1
+        ubfx    x9, x9, #52, #4
+        cbz     x9, 1f
+        orr     x0, x0, #(1 << 13)
+1:      ret
+
+// la_midr() -> x0 = MIDR_EL1 as the text of the /sys file the engine reads
+// ("0x" + 16 hex digits + newline, NUL-terminated). Leaf; clobbers x9-x13.
+la_midr:
+        ADRL    x0, g_la_midr
+        mov     w9, #'0'
+        strb    w9, [x0]
+        mov     w9, #'x'
+        strb    w9, [x0, #1]
+        mrs     x10, midr_el1
+        mov     w11, #60
+        add     x12, x0, #2
+1:      lsr     x9, x10, x11
+        and     w9, w9, #15
+        cmp     w9, #10
+        add     w13, w9, #'0'
+        add     w9, w9, #'a' - 10
+        csel    w9, w13, w9, lo
+        strb    w9, [x12], #1
+        subs    w11, w11, #4
+        b.pl    1b
+        mov     w9, #'\n'
+        strb    w9, [x12]
+        strb    wzr, [x12, #1]
+        ret
 
 // la_add_file(x0 = name, x1 = data, x2 = length): the guest can open it by name
 la_add_file:
@@ -57,27 +92,9 @@ la_start:
         mov     x19, x0
         mov     x20, x1
         // /sys file the engine reads the CPU model from
-        ADRL    x21, g_la_midr
-        mov     w9, #'0'
-        strb    w9, [x21]
-        mov     w9, #'x'
-        strb    w9, [x21, #1]
-        mrs     x10, midr_el1
-        mov     w11, #60
-        add     x12, x21, #2
-1:      lsr     x9, x10, x11
-        and     w9, w9, #15
-        cmp     w9, #10
-        add     w13, w9, #'0'
-        add     w9, w9, #'a' - 10
-        csel    w9, w13, w9, lo
-        strb    w9, [x12], #1
-        subs    w11, w11, #4
-        b.pl    1b
-        mov     w9, #'\n'
-        strb    w9, [x12]
+        bl      la_midr
+        mov     x1, x0
         ADRL    x0, s_midr_path
-        mov     x1, x21
         mov     x2, #19
         bl      la_add_file
 
@@ -116,13 +133,11 @@ la_start:
         orr     x12, x12, #(1 << 20)
 5:      mov     x14, #16
         stp     x14, x12, [x10], #16
-        mov     x12, #0
-        mrs     x13, id_aa64isar1_el1
-        ubfx    x14, x13, #52, #4
-        cbz     x14, 6f
-        orr     x12, x12, #(1 << 13)
-6:      mov     x14, #26
-        stp     x14, x12, [x10], #16
+        mov     x15, x10
+        bl      la_hwcap2
+        mov     x10, x15
+        mov     x14, #26
+        stp     x14, x0, [x10], #16
         mov     x14, #6                         // AT_PAGESZ
         mov     x12, #4096
         stp     x14, x12, [x10], #16

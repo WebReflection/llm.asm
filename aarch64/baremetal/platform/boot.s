@@ -76,8 +76,24 @@ boot_print:
         bl      boot_rate
         lsr     x0, x0, #20
         bl      kputu
-        KPUTS   " MiB/s through the firmware\nmemory bytes: payload "
+        KPUTS   " MiB/s through the firmware, "
+        ADRL    x25, g_load
+        ldr     x0, [x25, #LOAD_READ]
+        bl      kputu
+        KPUTS   " of "
+        ldr     x0, [x25, #LOAD_FILE]
+        bl      kputu
+        KPUTS   " bytes in "
+        bl      boot_read_ms
+        bl      kputu
+        KPUTS   " ms, load step "
+        bl      boot_load_ms
+        bl      kputu
+        KPUTS   " ms\nmemory bytes: payload "
         LDG     x0, g_payload_len
+        bl      kputu
+        KPUTS   ", loaded "
+        ldr     x0, [x25, #LOAD_MEM]
         bl      kputu
         ADRL    x24, g_boot_mem
         KPUTS   ", page tables "
@@ -88,7 +104,7 @@ boot_print:
         ldr     x9, [x24, #MEM_ENGINE0 * 8]
         sub     x0, x0, x9
         bl      kputu
-        KPUTS   ", in use besides the payload "
+        KPUTS   ", in use besides payload and loaded "
         LDG     x0, g_mem_used
         bl      kputu
         KPUTS   ", free "
@@ -112,19 +128,43 @@ boot_print:
 9:      LEAVE
         .size boot_print, . - boot_print
 
-// boot_rate() -> x0 = bytes per second of the payload read (0 if unknown)
+// boot_rate() -> x0 = bytes per second of the firmware's reads of the payload
+// file (time inside the read calls only; 0 if unknown)
 boot_rate:
-        ADRL    x9, g_boot_ms
-        ldr     x10, [x9, #BOOT_MODEL * 8]
-        LDG     x11, g_boot_load_ms
-        subs    x10, x10, x11
+        ADRL    x9, g_load
+        ldr     x10, [x9, #LOAD_TICKS]
         mov     x0, #0
-        b.ls    1f
-        LDG     x0, g_payload_len
-        mov     x11, #1000
+        cbz     x10, 1f
+        ldr     x0, [x9, #LOAD_READ]
+        mrs     x11, cntfrq_el0
+        umulh   x12, x0, x11                    // (the product can pass 64 bits)
+        cbnz    x12, 2f
         mul     x0, x0, x11
         udiv    x0, x0, x10
 1:      ret
+2:      udiv    x0, x0, x10
+        mul     x0, x0, x11
+        ret
+
+// boot_read_ms() -> x0 = milliseconds inside the firmware's read calls
+boot_read_ms:
+        ADRL    x9, g_load
+        ldr     x0, [x9, #LOAD_TICKS]
+        mov     x10, #1000
+        mul     x0, x0, x10
+        mrs     x10, cntfrq_el0
+        udiv    x0, x0, x10
+        ret
+
+// boot_load_ms() -> x0 = milliseconds of the whole load step: the reads and
+// what the engine did with the bytes (0 if there was no file)
+boot_load_ms:
+        ADRL    x9, g_boot_ms
+        ldr     x0, [x9, #BOOT_MODEL * 8]
+        LDG     x10, g_boot_load_ms
+        subs    x0, x0, x10
+        csel    x0, xzr, x0, lo
+        ret
 
 // boot_json(): append the figures to the HTTP body buffer (ob_* of http.s)
         .type boot_json, %function
@@ -157,10 +197,31 @@ boot_json:
         bl      ob_s
         bl      boot_rate
         bl      ob_u
+        ADRL    x25, g_load
+        ADRL    x0, s_j_file
+        bl      ob_s
+        ldr     x0, [x25, #LOAD_FILE]
+        bl      ob_u
+        ADRL    x0, s_j_read
+        bl      ob_s
+        ldr     x0, [x25, #LOAD_READ]
+        bl      ob_u
+        ADRL    x0, s_j_readms
+        bl      ob_s
+        bl      boot_read_ms
+        bl      ob_u
+        ADRL    x0, s_j_loadms
+        bl      ob_s
+        bl      boot_load_ms
+        bl      ob_u
         ADRL    x24, g_boot_mem
         ADRL    x0, s_j_mem
         bl      ob_s
         LDG     x0, g_payload_len
+        bl      ob_u
+        ADRL    x0, s_j_loaded
+        bl      ob_s
+        ldr     x0, [x25, #LOAD_MEM]
         bl      ob_u
         ADRL    x0, s_j_pt
         bl      ob_s
@@ -217,7 +278,12 @@ s_j_boot:       .asciz "{\"boot_ms\":{"
 s_j_colon:      .asciz "\":"
 s_j_up:         .asciz "},\"uptime_ms\":"
 s_j_rate:       .asciz ",\"model_read_bytes_per_s\":"
+s_j_file:       .asciz ",\"model_file_bytes\":"
+s_j_read:       .asciz ",\"model_read_bytes\":"
+s_j_readms:     .asciz ",\"model_read_ms\":"
+s_j_loadms:     .asciz ",\"model_load_ms\":"
 s_j_mem:        .asciz ",\"memory_bytes\":{\"payload\":"
+s_j_loaded:     .asciz ",\"loaded\":"
 s_j_pt:         .asciz ",\"page_tables\":"
 s_j_engine:     .asciz ",\"engine\":"
 s_j_used:       .asciz ",\"in_use_besides_payload\":"

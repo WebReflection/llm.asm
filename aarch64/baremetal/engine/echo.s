@@ -16,7 +16,15 @@
         .equ    CHECK_N,        1000
 
         .text
-        .global engine_init, engine_info, engine_generate
+        .global engine_load, engine_init, engine_info, engine_generate
+
+// engine_load(x0 = plat_env) -> LOAD_WHOLE: no model here; a payload file, if
+// there is one, arrives whole in ENV_PAYLOAD as before.
+        .type engine_load, %function
+engine_load:
+        mov     x0, #LOAD_WHOLE
+        ret
+        .size engine_load, . - engine_load
 
 // engine_init(x0 = plat_env) -> 0. Checks the pool: CHECK_N indices, each
 // adding its number to one sum, must give CHECK_N * (CHECK_N - 1) / 2.

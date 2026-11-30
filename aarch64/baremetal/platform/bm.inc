@@ -120,6 +120,13 @@
 .equ    MEM_ENGINE0,    1               // before / after engine_init
 .equ    MEM_ENGINE1,    2
 .equ    MEM_COUNT,      3
+// the load step (efi.s), g_load: 8 bytes each
+.equ    LOAD_FILE,      0               // bytes of the payload file
+.equ    LOAD_READ,      8               // bytes read from it
+.equ    LOAD_TICKS,     16              // timer ticks inside the firmware's read calls
+.equ    LOAD_MEM,       24              // bytes the engine's load step allocated and kept
+.equ    LOAD_FAILED,    32              // engine_load returned an error
+.equ    LOAD_SIZE,      40
 
 // --- UART kinds (g_uart_type) ---
 .equ    UART_NONE,      0
@@ -128,14 +135,23 @@
 .equ    UART_8250_32,   3               // 16550, 32-bit registers (stride 4)
 
 // --- engine interface (docs/BAREMETAL.md) ---
-// struct plat_env, argument of engine_init
-.equ    ENV_PAYLOAD,    0               // payload file in memory
+// struct plat_env, argument of engine_load and engine_init
+.equ    ENV_PAYLOAD,    0               // payload file in memory (0, 0 after engine_load took the file)
 .equ    ENV_PAYLOAD_LEN, 8
 .equ    ENV_NAME,       16              // its file name
 .equ    ENV_THREADS,    24              // 0 = engine default
 .equ    ENV_CTX,        32              // 0 = engine default
 .equ    ENV_OPTIONS,    40              // LLM.CFG engine= string, or 0
-.equ    ENV_SIZE,       48
+.equ    ENV_FILE_SIZE,  48              // bytes of the payload file (0: absent)
+// the next three may be called during engine_load only
+.equ    ENV_READ,       56              // read(offset, length, dst) -> 0, or nonzero
+.equ    ENV_ALLOC,      64              // alloc(bytes, flags) -> memory kept for good (contents undefined), or 0
+.equ    ENV_FREE,       72              // free(block, bytes): give an alloc back
+.equ    ENV_ERRMSG,     80              // out, engine_load: one line of text for a negative result, or 0
+.equ    ENV_SIZE,       96
+// engine_load results
+.equ    LOAD_DONE,      0               // the engine has what it needs of the file
+.equ    LOAD_WHOLE,     1               // the engine wants the whole file in memory (ENV_PAYLOAD)
 // struct engine_info, filled by engine_info
 .equ    EI_NAME,        0               // model id, NUL-terminated
 .equ    EI_CTX,         8

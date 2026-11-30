@@ -1,8 +1,11 @@
 // ============================================================================
 // asmllm.s -- engine interface (docs/BAREMETAL.md) for the asm-llm inference engine.
 //
-// The engine objects of aarch64/*.s are linked in unchanged and run as a
-// guest program (linux_abi.s) in worker mode: `asm-llm -m FILE --worker`.
+// The engine objects of aarch64/*.s are linked in and run as a guest program
+// (linux_abi.s) in worker mode: `asm-llm -m FILE --worker`. Before that, and
+// before the platform leaves the firmware, engine_load calls the engine's
+// loader directly (aarch64/loader.s), so the model file is read once, into
+// the layouts of the kernels the guest will run.
 // This file is the other end of the worker protocol (aarch64/DESIGN.md,
 // "Worker mode"): engine_generate renders the chat template into a GENERATE
 // frame, resumes the guest and turns its TOKEN / DONE / ERROR frames into the
@@ -55,19 +58,19 @@
         .equ    TOK_ASSISTANT,  77091
 
         .text
-        .global engine_init, engine_info, engine_generate
+        .global engine_load, engine_init, engine_info, engine_generate
         .global guest_stdin, guest_stdout, guest_poll
 
 // ----------------------------------------------------------------------------
-// engine_init(x0 = plat_env) -> x0 = 0, or negative
+// build_argv(x0 = plat_env): the engine's command line, once:
+// asm-llm -m NAME [-t N] [-c N] --worker [engine= words]. g_argc = its length.
 // ----------------------------------------------------------------------------
-        .type engine_init, %function
-engine_init:
+        .type build_argv, %function
+build_argv:
         ENTER
         mov     x19, x0
-        ldr     x0, [x19, #ENV_NAME]
-        ldp     x1, x2, [x19, #ENV_PAYLOAD]
-        bl      la_add_file
+        LDG     x9, g_argc
+        cbnz    x9, 6f
         ADRL    x20, g_argv
         mov     x21, #0
 .macro  ARG reg
@@ -107,7 +110,7 @@ engine_init:
         b.ne    31f
         add     x22, x22, #1
         b       3b
-31:     cmp     x21, #MAX_ARGS - 1
+31:     cmp     x21, #MAX_ARGS - 5              // room for the kernel names of engine_init
         b.hs    5f
         ARG     x22
 4:      ldrb    w9, [x22]
@@ -118,6 +121,131 @@ engine_init:
         b       4b
 41:     strb    wzr, [x22], #1
         b       3b
+5:      STG     x21, g_argc
+6:      LEAVE
+        .size build_argv, . - build_argv
+
+// ----------------------------------------------------------------------------
+// engine_load(x0 = plat_env) -> LOAD_DONE, LOAD_WHOLE, or negative with
+// ENV_ERRMSG. Runs before the platform leaves the firmware, on the boot core,
+// as plain calls: nothing here or below it makes a system call.
+//
+// The model goes straight from the file into the layouts of the kernels the
+// engine will run (aarch64/loader.s), so they are chosen here, the way
+// main.s does: --kernel / --q4-kernel among the engine= words, or the
+// selection table for this CPU and thread count. engine_init then names the
+// same kernels on the engine's command line. Whatever the engine itself must
+// refuse (an unknown kernel name, a kernel this CPU cannot run) is left to
+// it: LOAD_WHOLE, and the engine says so when it starts.
+// ----------------------------------------------------------------------------
+        .type engine_load, %function
+engine_load:
+        ENTER
+        mov     x19, x0
+        ldr     x9, [x19, #ENV_FILE_SIZE]
+        cbz     x9, .Lel_whole
+        bl      build_argv
+        ADRL    x20, g_argv
+        LDG     x21, g_argc
+        mov     x22, #0                         // --kernel value
+        mov     x23, #0                         // --q4-kernel value
+        mov     x24, #1
+1:      add     x9, x24, #1
+        cmp     x9, x21
+        b.hs    3f
+        ldr     x0, [x20, x24, lsl #3]
+        ADRL    x1, s_kernel
+        bl      str_eq
+        cbz     x0, 2f
+        add     x9, x24, #1
+        ldr     x22, [x20, x9, lsl #3]
+2:      ldr     x0, [x20, x24, lsl #3]
+        ADRL    x1, s_q4kernel
+        bl      str_eq
+        cbz     x0, 21f
+        add     x9, x24, #1
+        ldr     x23, [x20, x9, lsl #3]
+21:     add     x24, x24, #1
+        b       1b
+3:      mov     x25, #-1
+        mov     x26, #-1
+        cbz     x22, 4f
+        mov     x0, x22
+        bl      q8_kernel_lookup
+        tbnz    x0, #63, .Lel_whole
+        mov     x25, x0
+4:      cbz     x23, 5f
+        mov     x0, x23
+        bl      q4_kernel_lookup
+        tbnz    x0, #63, .Lel_whole
+        mov     x26, x0
+5:      ldr     x24, [x19, #ENV_THREADS]        // threads=, or the engine's rule:
+        cbnz    x24, 6f                         // usable cores minus one, 1 to 32
+        bl      plat_ncpus
+        subs    x24, x0, #1
+        mov     x9, #1
+        csel    x24, x9, x24, ls
+        mov     x9, #32
+        cmp     x24, x9
+        csel    x24, x9, x24, hi
+6:      mov     x9, #64
+        cmp     x24, x9
+        csel    x24, x9, x24, hi
+        bl      la_midr
+        mov     x27, x0
+        bl      la_hwcap2
+        mov     x1, x24
+        mov     x2, x25
+        mov     x3, x27
+        mov     x4, x26
+        bl      q8_rt_init
+        cbnz    x0, .Lel_whole
+        add     x0, x19, #ENV_READ              // read, alloc, free: the loader's three
+        ldr     x1, [x19, #ENV_FILE_SIZE]
+        bl      model_load
+        cbz     x0, 8f
+        ADRL    x9, s_load_err
+        cmn     x0, #5                          // -5: the loader's own line
+        b.ne    7f
+        LDG     x9, g_model_err
+7:      str     x9, [x19, #ENV_ERRMSG]
+        mov     x0, #-1
+        b       9f
+8:      mov     w9, #1
+        STG     w9, g_preloaded
+        mov     x0, #LOAD_DONE
+        b       9f
+.Lel_whole:
+        mov     x0, #LOAD_WHOLE
+9:      LEAVE
+        .size engine_load, . - engine_load
+
+// ----------------------------------------------------------------------------
+// engine_init(x0 = plat_env) -> x0 = 0, or negative
+// ----------------------------------------------------------------------------
+        .type engine_init, %function
+engine_init:
+        ENTER
+        mov     x19, x0
+        ldp     x1, x2, [x19, #ENV_PAYLOAD]
+        cbz     x1, 1f                          // engine_load took the file
+        ldr     x0, [x19, #ENV_NAME]
+        bl      la_add_file
+1:      mov     x0, x19
+        bl      build_argv
+        ADRL    x20, g_argv
+        LDG     x21, g_argc
+        LDG     w9, g_preloaded                 // the kernels the model was laid out for
+        cbz     w9, 5f
+        bl      q8_kernel_name
+        cbz     x0, 5f                          // a build without kernel selection
+        ADRL    x9, s_kernel
+        ARG     x9
+        ARG     x0
+        bl      q4_kernel_name
+        ADRL    x9, s_q4kernel
+        ARG     x9
+        ARG     x0
 5:      mov     x0, x21
         mov     x1, x20
         bl      la_start
@@ -556,6 +684,9 @@ s_m:            .asciz "-m"
 s_t:            .asciz "-t"
 s_c:            .asciz "-c"
 s_worker:       .asciz "--worker"
+s_kernel:       .asciz "--kernel"
+s_q4kernel:     .asciz "--q4-kernel"
+s_load_err:     .asciz "error: failed to load .asmbin model\n"
 s_model_id:     .asciz "qwen3"
 s_model_id_v3:  .asciz "qwen3.5"
         .balign 4
@@ -565,6 +696,8 @@ qwen3_tmpl:     .long TOK_IM_START, TOK_IM_END, TOK_THINK_START, TOK_THINK_END
         .bss
         .balign 16
 g_argv:         .skip 8 * MAX_ARGS
+g_argc:         .quad 0
+g_preloaded:    .quad 0                         // engine_load loaded the model
 g_num_t:        .skip 24
 g_num_c:        .skip 24
 g_ready:        .skip 80

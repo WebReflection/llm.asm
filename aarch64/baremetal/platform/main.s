@@ -10,7 +10,7 @@
         .equ    LINE_MAX,       4096
 
         .text
-        .global plat_main, g_engine_info
+        .global plat_main, g_engine_info, env_fill
 
         .type plat_main, %function
 plat_main:
@@ -29,26 +29,32 @@ plat_main:
         KPUTS   " MiB free, payload "
         LDG     x0, g_payload_len
         bl      kputu
+        KPUTS   " bytes, loaded "
+        ADRL    x9, g_load
+        ldr     x0, [x9, #LOAD_MEM]
+        bl      kputu
         KPUTS   " bytes\n"
         LDG     x9, g_mmu_fw
         cbz     x9, 0f
         KPUTS   "warning: no memory for page tables, using the firmware's\n"
 0:
         ADRL    x19, g_cfg
-        ADRL    x20, g_env
+        ADRL    x20, g_env                      // filled before engine_load (env_fill)
         LDG     x9, g_payload
         LDG     x10, g_payload_len
         stp     x9, x10, [x20, #ENV_PAYLOAD]
-        ldr     x9, [x19, #CFG_MODEL]
-        str     x9, [x20, #ENV_NAME]
-        ldr     x0, [x19, #CFG_THREADS]
-        bl      cfg_num
-        str     x0, [x20, #ENV_THREADS]
-        ldr     x0, [x19, #CFG_CTX]
-        bl      cfg_num
-        str     x0, [x20, #ENV_CTX]
-        ldr     x9, [x19, #CFG_ENGINE]
-        str     x9, [x20, #ENV_OPTIONS]
+        stp     xzr, xzr, [x20, #ENV_READ]      // the load step is over
+        str     xzr, [x20, #ENV_FREE]
+        ADRL    x9, g_load
+        ldr     x9, [x9, #LOAD_FAILED]
+        cbz     x9, 0f
+        ldr     x0, [x20, #ENV_ERRMSG]          // said on the firmware's console already
+        cbz     x0, 01f
+        bl      kputs
+01:     KPUTS   "engine_load failed\n"
+        mov     x0, #2
+        bl      plat_exit
+0:
         mov     w0, #MEM_ENGINE0
         bl      boot_mem_mark
         mov     x0, x20
@@ -210,6 +216,31 @@ emit_text:
         mov     x0, #0
         ldp     x29, x30, [sp], #16
         ret
+
+// env_fill() -> x0 = g_env with what LLM.CFG says (name, threads, context,
+// engine options). Called by efi.s before engine_load.
+        .type env_fill, %function
+env_fill:
+        stp     x29, x30, [sp, #-32]!
+        mov     x29, sp
+        stp     x19, x20, [sp, #16]
+        ADRL    x19, g_cfg
+        ADRL    x20, g_env
+        ldr     x9, [x19, #CFG_MODEL]
+        str     x9, [x20, #ENV_NAME]
+        ldr     x0, [x19, #CFG_THREADS]
+        bl      cfg_num
+        str     x0, [x20, #ENV_THREADS]
+        ldr     x0, [x19, #CFG_CTX]
+        bl      cfg_num
+        str     x0, [x20, #ENV_CTX]
+        ldr     x9, [x19, #CFG_ENGINE]
+        str     x9, [x20, #ENV_OPTIONS]
+        mov     x0, x20
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #32
+        ret
+        .size env_fill, . - env_fill
 
 // cfg_num(x0 = decimal string or 0) -> x0 = value (0 if absent)
         .global cfg_num

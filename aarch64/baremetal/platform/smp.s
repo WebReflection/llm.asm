@@ -19,13 +19,28 @@
         .include "bm.inc"
 
         .text
-        .global cpu_init, plat_ncpus, plat_cpu_start, plat_cpu_park
+        .global cpu_init, cpu_discover, plat_ncpus, plat_cpu_start, plat_cpu_park
         .global plat_event_seq, plat_event_wait, plat_event_wake
         .global plat_parallel_for, plat_cpu_self
 
-// cpu_init(): fill g_cpus from the MADT, pick the PSCI conduit from the FADT.
+// cpu_init(): the boot core's record becomes its per-CPU pointer; the cores
+// are counted (again: the tables have not changed).
         .type cpu_init, %function
 cpu_init:
+        stp     x29, x30, [sp, #-16]!
+        mov     x29, sp
+        bl      cpu_discover
+        ADRL    x9, g_cpus
+        msr     tpidr_el1, x9
+        ldp     x29, x30, [sp], #16
+        ret
+        .size cpu_init, . - cpu_init
+
+// cpu_discover(): fill g_cpus from the MADT, pick the PSCI conduit from the
+// FADT. Reads tables and writes globals only, so efi.s can call it before
+// ExitBootServices (plat_ncpus for the engine's load step).
+        .type cpu_discover, %function
+cpu_discover:
         stp     x29, x30, [sp, #-32]!
         mov     x29, sp
         stp     x19, x20, [sp, #16]
@@ -36,7 +51,6 @@ cpu_init:
         str     x20, [x19, #CPU_MPIDR]
         mov     w9, #CPU_RUN
         str     w9, [x19, #CPU_STATE]
-        msr     tpidr_el1, x19
         mov     x9, #1
         STG     x9, g_ncpus
 
@@ -85,7 +99,7 @@ cpu_init:
 9:      ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #32
         ret
-        .size cpu_init, . - cpu_init
+        .size cpu_discover, . - cpu_discover
         .ltorg
 
 plat_ncpus:

@@ -3,11 +3,15 @@
 //
 // efi_entry(ImageHandle, SystemTable):
 //   1. apply the image's own R_AARCH64_RELATIVE relocations
-//   2. read \LLM.CFG and the payload file it names from the boot volume
-//      (Loaded Image -> Simple File System), so no disk driver is needed
-//   3. note the wall-clock time and the ACPI RSDP
-//   4. GetMemoryMap + ExitBootServices, then jump to kernel_main
-// Nothing here knows what the payload file contains.
+//   2. read \LLM.CFG from the boot volume (Loaded Image -> Simple File
+//      System), so no disk driver is needed
+//   3. find the ACPI RSDP and count the cores
+//   4. the payload file LLM.CFG names: engine_load reads the byte ranges it
+//      asks for (efi_file_read) into memory it asks for (efi_load_alloc);
+//      if the engine leaves the file alone, read all of it into memory
+//   5. note the wall-clock time
+//   6. GetMemoryMap + ExitBootServices, then jump to kernel_main
+// Nothing here knows what the payload file contains: byte ranges only.
 // ============================================================================
 
         .include "bm.inc"
@@ -20,6 +24,7 @@
         .equ    ST_TABLES,      112
         // EFI_BOOT_SERVICES
         .equ    BS_ALLOC_PAGES, 40
+        .equ    BS_FREE_PAGES,  48
         .equ    BS_GET_MMAP,    56
         .equ    BS_HANDLE_PROT, 152
         .equ    BS_EXIT_BS,     232
@@ -117,30 +122,44 @@ efi_entry:
 .Lcfg_done:
         bl      cfg_defaults
 
-        // ---- payload file ----
+        // ---- ACPI RSDP from the configuration tables ----
+        ldr     x9, [x19, #ST_NTABLES]
+        ldr     x10, [x19, #ST_TABLES]
+        ADRL    x11, guid_acpi20
+        ldp     x12, x13, [x11]
+7:      cbz     x9, 8f
+        ldp     x14, x15, [x10]
+        cmp     x14, x12
+        ccmp    x15, x13, #0, eq
+        b.eq    71f
+        add     x10, x10, #24
+        sub     x9, x9, #1
+        b       7b
+71:     ldr     x14, [x10, #16]
+        STG     x14, g_rsdp
+8:
+        bl      cpu_discover                    // core count, for the engine's load step
+
+        // ---- payload file: the engine's load step reads what it needs
+        // through efi_file_read; an engine that does not gets the whole file
+        // in memory ----
         ADRL    x9, g_cfg
         ldr     x22, [x9, #CFG_MODEL]
         ADRL    x0, s_loading
         bl      efi_puts
         mov     x0, x22
         bl      efi_puts
+        ADRL    x26, g_load
+        mov     x24, #0                         // size
         mov     x0, x22
         bl      efi_open
+        mov     x23, x0                         // file
+        STG     x23, g_efi_model
         cbnz    x0, 30f
         ADRL    x0, s_no_payload                // the engine decides if it needs one
         bl      efi_puts
-        b       50f
-30:     mov     x23, x0                         // file
-        ADRL    x9, g_boot_t0
-        mrs     x10, cntvct_el0
-        ldr     x9, [x9]
-        sub     x10, x10, x9
-        mov     x9, #1000
-        mul     x10, x10, x9
-        mrs     x9, cntfrq_el0
-        udiv    x10, x10, x9
-        STG     x10, g_boot_load_ms
-        // size: seek to the end, read the position, seek back
+        b       31f
+30:     // size: seek to the end, read the position, seek back
         mov     x1, #-1
         ldr     x9, [x23, #F_SETPOS]
         blr     x9
@@ -154,6 +173,37 @@ efi_entry:
         ldr     x9, [x23, #F_SETPOS]
         blr     x9
         cbz     x24, .Lno_model
+31:     str     x24, [x26, #LOAD_FILE]
+        ADRL    x9, g_boot_t0
+        mrs     x10, cntvct_el0
+        ldr     x9, [x9]
+        sub     x10, x10, x9
+        mov     x9, #1000
+        mul     x10, x10, x9
+        mrs     x9, cntfrq_el0
+        udiv    x10, x10, x9
+        STG     x10, g_boot_load_ms
+        bl      env_fill                        // main.s: what LLM.CFG says
+        mov     x25, x0
+        str     x24, [x25, #ENV_FILE_SIZE]
+        ADRL    x9, efi_file_read
+        ADRL    x10, efi_load_alloc
+        stp     x9, x10, [x25, #ENV_READ]
+        ADRL    x9, efi_load_free
+        stp     x9, xzr, [x25, #ENV_FREE]       // and no message yet
+        mov     x0, x25
+        bl      engine_load
+        cbz     x0, 34f
+        tbz     x0, #63, 32f
+        mov     w9, #1                          // reported again on the platform's console
+        str     x9, [x26, #LOAD_FAILED]
+        ADRL    x0, s_nl
+        bl      efi_puts
+        ldr     x0, [x25, #ENV_ERRMSG]
+        cbz     x0, 34f
+        bl      efi_puts
+        b       35f
+32:     cbz     x23, 50f                        // no file: nothing to read
         mov     x0, #0                          // AllocateAnyPages
         mov     x1, #2                          // EfiLoaderData
         add     x2, x24, #0xFFF
@@ -162,36 +212,23 @@ efi_entry:
         ldr     x9, [x20, #BS_ALLOC_PAGES]
         blr     x9
         tbnz    x0, #63, .Lno_mem
-        ldr     x25, [x29, #104]                // base
-        mov     x26, #0                         // done
-4:      cmp     x26, x24
-        b.hs    5f
-        sub     x9, x24, x26
-        mov     x10, #READ_CHUNK
-        cmp     x9, x10
-        csel    x9, x9, x10, lo
-        str     x9, [x29, #96]
-        mov     x0, x23
-        add     x1, x29, #96
-        add     x2, x25, x26
-        ldr     x9, [x23, #F_READ]
-        blr     x9
-        tbnz    x0, #63, .Lno_model
-        ldr     x9, [x29, #96]
-        cbz     x9, .Lno_model                  // short file
-        add     x26, x26, x9
-        ADRL    x0, s_dot
+        mov     x0, #0
+        mov     x1, x24
+        ldr     x2, [x29, #104]
+        bl      efi_file_read
+        cbnz    x0, .Lno_model
+        ldr     x9, [x29, #104]
+        STG     x9, g_payload
+        STG     x24, g_payload_len
+34:     ADRL    x0, s_nl
         bl      efi_puts
-        b       4b
-5:      mov     x0, x23
+35:     cbz     x23, 36f
+        mov     x0, x23
         ldr     x9, [x23, #F_CLOSE]
         blr     x9
-        STG     x25, g_payload
-        STG     x24, g_payload_len
-        mov     w0, #BOOT_MODEL
+        STG     xzr, g_efi_model
+36:     mov     w0, #BOOT_MODEL
         bl      boot_mark
-        ADRL    x0, s_nl
-        bl      efi_puts
 50:
 
         // ---- does the firmware offer a network stack? (reported only) ----
@@ -219,22 +256,6 @@ efi_entry:
         mrs     x9, cntvct_el0
         STG     x9, g_epoch_cnt
 6:
-        // ---- ACPI RSDP from the configuration tables ----
-        ldr     x9, [x19, #ST_NTABLES]
-        ldr     x10, [x19, #ST_TABLES]
-        ADRL    x11, guid_acpi20
-        ldp     x12, x13, [x11]
-7:      cbz     x9, 8f
-        ldp     x14, x15, [x10]
-        cmp     x14, x12
-        ccmp    x15, x13, #0, eq
-        b.eq    71f
-        add     x10, x10, #24
-        sub     x9, x9, #1
-        b       7b
-71:     ldr     x14, [x10, #16]
-        STG     x14, g_rsdp
-8:
         // ---- what the ACPI tables say, printed while the firmware console
         // still works (the platform's own console depends on the SPCR) ----
         movz    w0, #0x5053
@@ -322,6 +343,115 @@ efi_entry:
         orr     x0, x0, #(1 << 63)              // EFI_LOAD_ERROR
         LEAVE   32
         .size efi_entry, . - efi_entry
+
+// ----------------------------------------------------------------------------
+// The platform's side of the engine's load step (ENV_READ, ENV_ALLOC,
+// ENV_FREE): byte ranges of the payload file through the firmware's file
+// protocol, and memory that stays the engine's after ExitBootServices
+// (EfiLoaderData: the allocator of kernel.s hands out conventional memory
+// only). Valid until the file is closed, i.e. during engine_load.
+//
+// efi_file_read(x0 = offset, x1 = length, x2 = destination) -> 0, or -1
+// ----------------------------------------------------------------------------
+        .global efi_file_read, efi_load_alloc, efi_load_free
+        .type efi_file_read, %function
+efi_file_read:
+        ENTER   16
+        mov     x19, x0
+        mov     x20, x1
+        mov     x21, x2
+        ADRL    x23, g_load
+        mrs     x24, cntvct_el0
+        LDG     x22, g_efi_model
+        cbz     x22, 8f
+        mov     x0, x22
+        mov     x1, x19
+        ldr     x9, [x22, #F_SETPOS]
+        blr     x9
+        tbnz    x0, #63, 8f
+1:      cbz     x20, 7f
+        mov     x9, #READ_CHUNK
+        cmp     x20, x9
+        csel    x9, x20, x9, lo
+        str     x9, [x29, #96]
+        mov     x0, x22
+        add     x1, x29, #96
+        mov     x2, x21
+        ldr     x9, [x22, #F_READ]
+        blr     x9
+        tbnz    x0, #63, 8f
+        ldr     x9, [x29, #96]
+        cbz     x9, 8f                          // the file ends early
+        add     x21, x21, x9
+        sub     x20, x20, x9
+        ldr     x10, [x23, #LOAD_READ]
+        add     x11, x10, x9
+        str     x11, [x23, #LOAD_READ]
+        eor     x10, x10, x11                   // a dot per READ_CHUNK bytes read
+        lsr     x10, x10, #23
+        cbz     x10, 1b
+        ADRL    x0, s_dot
+        bl      efi_puts
+        b       1b
+7:      mov     x19, #0
+        b       9f
+8:      mov     x19, #-1
+9:      mrs     x9, cntvct_el0
+        sub     x9, x9, x24
+        ldr     x10, [x23, #LOAD_TICKS]
+        add     x10, x10, x9
+        str     x10, [x23, #LOAD_TICKS]
+        mov     x0, x19
+        LEAVE   16
+        .size efi_file_read, . - efi_file_read
+
+// efi_load_alloc(x0 = bytes, x1 = flags, unused) -> memory or 0. Not zeroed.
+        .type efi_load_alloc, %function
+efi_load_alloc:
+        stp     x29, x30, [sp, #-32]!
+        mov     x29, sp
+        str     x19, [sp, #16]
+        add     x19, x0, #0xFFF
+        lsr     x19, x19, #12                   // pages
+        mov     x0, #0                          // AllocateAnyPages
+        mov     x1, #2                          // EfiLoaderData
+        mov     x2, x19
+        add     x3, x29, #24
+        LDG     x9, g_efi_systab
+        ldr     x9, [x9, #ST_BOOT]
+        ldr     x9, [x9, #BS_ALLOC_PAGES]
+        blr     x9
+        tbz     x0, #63, 1f
+        mov     x0, #0
+        b       2f
+1:      ADRL    x9, g_load
+        ldr     x10, [x9, #LOAD_MEM]
+        add     x10, x10, x19, lsl #12
+        str     x10, [x9, #LOAD_MEM]
+        ldr     x0, [x29, #24]
+2:      ldr     x19, [sp, #16]
+        ldp     x29, x30, [sp], #32
+        ret
+        .size efi_load_alloc, . - efi_load_alloc
+
+// efi_load_free(x0 = block, x1 = bytes)
+        .type efi_load_free, %function
+efi_load_free:
+        stp     x29, x30, [sp, #-16]!
+        mov     x29, sp
+        add     x1, x1, #0xFFF
+        lsr     x1, x1, #12
+        ADRL    x9, g_load
+        ldr     x10, [x9, #LOAD_MEM]
+        sub     x10, x10, x1, lsl #12
+        str     x10, [x9, #LOAD_MEM]
+        LDG     x9, g_efi_systab
+        ldr     x9, [x9, #ST_BOOT]
+        ldr     x9, [x9, #BS_FREE_PAGES]
+        blr     x9
+        ldp     x29, x30, [sp], #16
+        ret
+        .size efi_load_free, . - efi_load_free
 
 // ----------------------------------------------------------------------------
 // efi_puts(x0 = NUL-terminated ASCII): ConOut->OutputString, "\n" as CR LF.
@@ -542,12 +672,15 @@ s_err_map:      .asciz "error: ExitBootServices failed\n"
         .global g_efi_image, g_efi_systab, g_efi_root, g_rsdp
         .global g_payload, g_payload_len, g_epoch_base, g_epoch_cnt
         .global g_mmap_buf, g_mmap_size, g_mmap_desc_size, g_cfg_buf
+        .global g_load
 g_efi_image:    .quad 0
 g_efi_systab:   .quad 0
 g_efi_root:     .quad 0
 g_rsdp:         .quad 0
 g_payload:      .quad 0
 g_payload_len:  .quad 0
+g_efi_model:    .quad 0                         // payload file, while it is open
+g_load:         .skip LOAD_SIZE                 // the load step's figures (bm.inc)
 g_epoch_base:   .quad 0
 g_epoch_cnt:    .quad 0
 g_mmap_size:    .quad 0
