@@ -1546,6 +1546,7 @@ clean:
 #   make baremetal-run-a64 MODEL=x.asmbin               boot it under QEMU, serial on stdio
 #   make test-baremetal-a64                             QEMU boots compared with the Linux binary
 #   make test-ena-a64 / test-baremetal-big-a64          ENA driver against a device model / 644 MB model
+#   make test-hyperv-a64                                VMBus, netvsc, shutdown channel against a host model
 BM_DIR      := $(A64_DIR)/baremetal
 BM_BUILD    := $(A64_BUILD)/bm
 BM_ENGINE   ?= asmllm
@@ -1572,7 +1573,7 @@ BM_TEST_PY  := $(BM_DIR)/tests/bm_test.py
 
 .PHONY: baremetal-a64 baremetal-image-a64 baremetal-run-a64 test-baremetal-a64 \
         test-baremetal-console-a64 test-baremetal-server-a64 test-baremetal-echo-a64 test-ena-a64 test-baremetal-big-a64 test-baremetal-models-a64 \
-        test-baremetal-power-a64 test-power-scan-a64 test-baremetal-big-q4k-a64
+        test-baremetal-power-a64 test-power-scan-a64 test-baremetal-big-q4k-a64 test-hyperv-a64
 baremetal-a64: $(BM_EFI)
 
 $(BM_BUILD)/platform/%.o: $(BM_DIR)/platform/%.s $(BM_DIR)/platform/bm.inc $(BM_DIR)/platform/hv.inc
@@ -1705,5 +1706,5 @@ test-baremetal-big-q4k-a64: $(BM_BUILD)/asmllm-fast/BOOTAA64.EFI $(A64_FAST_TARG
 	$(PYTHON) $(BM_TEST_PY) console --efi $(BM_BUILD)/asmllm-fast/BOOTAA64.EFI --linux $(A64_FAST_TARGET) \
 		--run "$(A64_RUN)" --model $(BUILD)/bm-big/q06-q4k.asmbin --smp 2 --mem 3G --timeout 600 --prompts 1
 
-test-baremetal-a64: test-ena-a64 test-baremetal-console-a64 test-baremetal-server-a64 test-baremetal-models-a64 \
+test-baremetal-a64: test-ena-a64 test-hyperv-a64 test-baremetal-console-a64 test-baremetal-server-a64 test-baremetal-models-a64 \
                     test-baremetal-echo-a64 test-baremetal-power-a64
