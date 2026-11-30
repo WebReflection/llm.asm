@@ -722,10 +722,10 @@ that host and the only one some newer machine types offer, so it is the
 one more likely to stay. Forced with `gvnic=dqo-rda` it comes up on C4A,
 with an address 1 ms after the card (so the MSI-X arrangement below does
 its work on Arm) and 380 ms sooner than GQI-QPL, whose bring-up registers
-page lists. One of five test requests then got no answer, through an IAP
-tunnel, with nothing on the image's HTTP log; whether the card, the image
-or the tunnel lost it is not known. GQI-QPL stays first until DQO-RDA has
-carried a few hundred requests without loss (`9-soak.sh`).
+page lists. One of five test requests got no answer on its first boot,
+through an IAP tunnel, with nothing on the image's HTTP log; a later boot
+carried 305 requests without loss ([Google Cloud C4A](#google-cloud-c4a)).
+GQI-QPL stays first for now.
 
 In DQO a transmit buffer is named to the device by a tag made of its number
 and a count of its uses. A buffer whose packet got a "miss" completion and
@@ -874,8 +874,26 @@ unseen for want of a connection to see it.
 | `5-http-test.sh`: `/healthz`; `/v1/models` 401 without the token, 200 with it; chat completion; streamed completion ending in `[DONE]` | pass | 4 of 5: the authorised `GET /v1/models` got no answer in 20 s and is not in the image's HTTP log; the requests before and after it were answered |
 | Stop request (`7-stop.sh`) | seen: the image answered the waiting connection `"request":"power button","action":"poweroff"`, source the event register at 0x09080000; `TERMINATED` 17 s after the stop request; `/healthz` 26 s after the start request, through the tunnel | not run |
 
-Not run there: the inference engine and a model; a soak; a timed cold
-start (the tunnel's delay is in every figure taken from outside).
+Later the same day, the driver as it is in commit 5b4e6b2 (transmit
+buffers taken back, counters), images built by `1-prebuilt.sh` in a
+container on the workstation, us-central1-b:
+
+| | GQI-QPL, model-free | DQO-RDA, model-free | GQI-QPL, Qwen3-0.6B Q8_0 (643 MB, real weights) |
+|---|---|---|---|
+| Listening, ms after the image's entry | 487 | 103 | 4774 and 4851 (two boots), of which 4.2 s is the firmware reading the model (147 MiB/s) |
+| `5-http-test.sh` | pass | pass | chat completion equal to the Linux binary's answer in 7 of 7 rounds. 3 requests of the 35 got no answer, all in the first round after a tunnel was opened (2 boots), none in rounds 2 to 6; none of the three is in the image's HTTP log |
+| `9-soak.sh`, one connection per request | 300 of 300, none slower than 2 s | 300 of 300, none slower than 2 s | 100 of 100 |
+| Counters after the soak (`nic` in `/v1/internal/boot`) | 310 connections accepted, no frame dropped, no bad checksum, nothing refused | the same; no stale or miss completion, no buffer taken back | 109 accepted, no drop |
+| Stop request | not rerun | seen (power button), `TERMINATED` after 19 s | seen, 18 s |
+| Engine | | | 4 cores, 3 threads; payload 613 MiB + 1066 MiB in use |
+
+Whether the request DQO-RDA lost on its first boot was the driver's or the
+tunnel's is still not known: it has not come back in 305 requests, and the
+requests lost with a model were lost in GQI-QPL as well, each time among
+the first through a new tunnel.
+
+Not run there: a timed cold start (the tunnel's delay is in every figure
+taken from outside) and an instance with an external address.
 
 ### AWS
 ### AWS
@@ -1062,13 +1080,11 @@ measures speed.
 - Azure: one size (Standard_D2pls_v5), three runs, one of them with a real
   model; no Cobalt size, no timing against Linux there.
   The list is in [Azure](#not-tested-on-azure-and-limits).
-- Google Cloud: the model-free engine on c4a-standard-4 only. Not run
-  there: the inference engine and a model read from a Hyperdisk; N4A and
-  T2A; a live migration; an instance with an external address; cold-start
-  timing; sustained load in either queue format. DQO-RDA lost one request
-  in five on its only boot, cause unknown, and has had no stop test; the
-  transmit-buffer timeouts and the counters added since have not run
-  there. The sleep button bit of Google's event register (a suspend
+- Google Cloud: c4a-standard-4 only, through an IAP tunnel. Not run
+  there: N4A and T2A; a live migration; an instance with an external
+  address; cold-start timing; a soak longer than 300 requests. Requests
+  lost among the first through a new tunnel (3 of 35 with a model, 1 of 5
+  on DQO-RDA's first boot) are not explained. The sleep button bit of Google's event register (a suspend
   request, presumably) is reported on the console and not acted on. Of the
   scripts, the helper path (`2-make-image.sh`), the container build, the
   soak and the external-address mode have only met a stand-in for `gcloud`.
