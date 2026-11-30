@@ -191,6 +191,9 @@ boot_json:
         ADRL    x9, g_engine_info
         ldr     x0, [x9, #EI_THREADS]
         bl      ob_u
+        ADRL    x0, s_j_power
+        bl      ob_s
+        bl      power_json
         ADRL    x0, s_j_end
         bl      ob_s
         LEAVE
@@ -218,6 +221,7 @@ s_j_used:       .asciz ",\"in_use_besides_payload\":"
 s_j_free:       .asciz ",\"free\":"
 s_j_cpus:       .asciz "},\"cpus\":"
 s_j_threads:    .asciz ",\"threads\":"
+s_j_power:      .asciz ",\"power\":"
 s_j_end:        .asciz "}\n"
 
         .section .data

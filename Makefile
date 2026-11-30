@@ -1571,7 +1571,7 @@ BM_TEST_PY  := $(BM_DIR)/tests/bm_test.py
 
 .PHONY: baremetal-a64 baremetal-image-a64 baremetal-run-a64 test-baremetal-a64 \
         test-baremetal-console-a64 test-baremetal-server-a64 test-baremetal-echo-a64 test-ena-a64 test-baremetal-big-a64 test-baremetal-models-a64 \
-        test-baremetal-power-a64
+        test-baremetal-power-a64 test-power-scan-a64 test-baremetal-big-q4k-a64
 baremetal-a64: $(BM_EFI)
 
 $(BM_BUILD)/platform/%.o: $(BM_DIR)/platform/%.s $(BM_DIR)/platform/bm.inc
@@ -1645,7 +1645,7 @@ test-baremetal-echo-a64: $(BM_BUILD)/echo/BOOTAA64.EFI
 	$(PYTHON) $(BM_TEST_PY) echo --efi $(BM_BUILD)/echo/BOOTAA64.EFI --smp $(BM_TEST_SMP)
 
 # the stop request (power button over QMP, HTTP route) on the GED and PL061 machines
-test-baremetal-power-a64: $(BM_BUILD)/echo/BOOTAA64.EFI $(BM_BUILD)/asmllm-fast/BOOTAA64.EFI
+test-baremetal-power-a64: $(BM_BUILD)/echo/BOOTAA64.EFI $(BM_BUILD)/asmllm-fast/BOOTAA64.EFI test-power-scan-a64
 	$(PYTHON) $(BM_TEST_PY) power --efi $(BM_BUILD)/echo/BOOTAA64.EFI \
 		--model-efi $(BM_BUILD)/asmllm-fast/BOOTAA64.EFI --model $(firstword $(BM_TEST_MODELS))
 
@@ -1661,6 +1661,16 @@ $(BM_BUILD)/ena_mock: $(BM_BUILD)/ena_mock.o $(BM_BUILD)/platform/ena.o $(BM_BUI
 test-ena-a64: $(BM_BUILD)/ena_mock
 	$(PYTHON) $(BM_DIR)/tests/ena_test.py --bin $(BM_BUILD)/ena_mock --run "$(A64_RUN)"
 
+# power.s's scan of the ACPI tables on tables built by the test (QEMU's and an
+# AWS Graviton's layout), as a Linux program
+$(BM_BUILD)/power_scan.o: $(BM_DIR)/tests/power_scan.s $(BM_DIR)/platform/bm.inc
+	@mkdir -p $(dir $@)
+	$(A64_AS) -march=armv8.2-a+lse -I$(BM_DIR)/platform $< -o $@
+$(BM_BUILD)/power_scan: $(BM_BUILD)/power_scan.o $(BM_BUILD)/platform/power.o $(BM_BUILD)/platform/util.o
+	$(A64_LD) -static $^ -o $@
+test-power-scan-a64: $(BM_BUILD)/power_scan
+	$(PYTHON) $(BM_DIR)/tests/power_test.py --bin $(BM_BUILD)/power_scan --run "$(A64_RUN)"
+
 # A synthetic model with the shape and size of Qwen3-0.6B (644 MB): FAT32 image,
 # UEFI load and memory at the real scale, output equal to the Linux binary's.
 $(BUILD)/bm-big/q06.asmbin: $(BM_DIR)/tests/big_model.py $(SYNTH_PY)
@@ -1670,6 +1680,15 @@ $(BUILD)/bm-big/q06.asmbin: $(BM_DIR)/tests/big_model.py $(SYNTH_PY)
 test-baremetal-big-a64: $(BM_BUILD)/asmllm-fast/BOOTAA64.EFI $(A64_FAST_TARGET) $(BUILD)/bm-big/q06.asmbin
 	$(PYTHON) $(BM_TEST_PY) console --efi $(BM_BUILD)/asmllm-fast/BOOTAA64.EFI --linux $(A64_FAST_TARGET) \
 		--run "$(A64_RUN)" --model $(BUILD)/bm-big/q06.asmbin --smp 2 --mem 3G --timeout 600 --prompts 1
+
+# The same shape with Q4_K projections (424 MB), as the exporter writes for --quant q4_k
+$(BUILD)/bm-big/q06-q4k.asmbin: $(BM_DIR)/tests/big_model.py $(SYNTH_PY)
+	@mkdir -p $(dir $@)
+	$(PYTHON) $(BM_DIR)/tests/big_model.py $@ q4k
+
+test-baremetal-big-q4k-a64: $(BM_BUILD)/asmllm-fast/BOOTAA64.EFI $(A64_FAST_TARGET) $(BUILD)/bm-big/q06-q4k.asmbin
+	$(PYTHON) $(BM_TEST_PY) console --efi $(BM_BUILD)/asmllm-fast/BOOTAA64.EFI --linux $(A64_FAST_TARGET) \
+		--run "$(A64_RUN)" --model $(BUILD)/bm-big/q06-q4k.asmbin --smp 2 --mem 3G --timeout 600 --prompts 1
 
 test-baremetal-a64: test-ena-a64 test-baremetal-console-a64 test-baremetal-server-a64 test-baremetal-models-a64 \
                     test-baremetal-echo-a64 test-baremetal-power-a64

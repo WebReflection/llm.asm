@@ -6,7 +6,9 @@ scales): about 600 MB of random weights. For checking that the bare-metal
 image copes with a model of the real size (FAT32 image, UEFI read, memory)
 when the real weights are not at hand. Uses aarch64/tests/gen_synth_model.py.
 
-Usage: big_model.py OUT.asmbin
+Usage: big_model.py OUT.asmbin [q4k]
+  q4k   the same shape as a .asmbin v3 with Q4_K projections and a Q8_0
+        embedding (what the exporter writes for --quant q4_k): 424 MB
 """
 import os
 import sys
@@ -21,5 +23,9 @@ g.ALL_SHAPES["q06"] = dict(dim=1024, hidden=3072, layers=28, heads=16, kv_heads=
 out = sys.argv[1]
 seed = 20261128
 tok_blob, _ = g.build_tokenizer(np.random.default_rng(seed))
-info = g.write_model(out, "q06", True, tok_blob, seed)
+if sys.argv[2:] == ["q4k"]:
+    g.Q4_MODELS["q06-q4k"] = ("q06", 2, 0x7F, False)
+    info = g.write_q4_model(out, "q06-q4k", tok_blob, seed)
+else:
+    info = g.write_model(out, "q06", True, tok_blob, seed)
 print("wrote %s (%d bytes)" % (out, info["bytes"]))

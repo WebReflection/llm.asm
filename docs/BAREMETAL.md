@@ -76,7 +76,8 @@ exists even if the platform's own console does not come up.
 | `engine` | | passed to the engine untouched (asmllm: extra CLI words, e.g. `--kernel il16sdot`) |
 | `ip`, `gw` | DHCP | static `a.b.c.d/len` and gateway |
 | `onexit` | `poweroff` | `poweroff`, `reboot` or `halt` when the engine exits or faults |
-| `power` | from the ACPI tables | stop signal source: `off`, `ged:ADDR` or `pl061:ADDR,PIN` (see [Stop request](#stop-request)) |
+| `power` | from the ACPI tables | stop signal source: `off`, `ged:ADDR` or `pl061:ADDR,PIN[,SLEEPPIN]` (see [Stop and reboot requests](#stop-and-reboot-requests)) |
+| `sleep_button` | `off` | what the sleep button does: `off` (power off), `reboot` or `ignore` |
 | `stop_ms` | 2000 | how long a request in flight may keep running after a stop request |
 | `trace` | 0 | 1: list the PCI devices and print every step of network bring-up (registers, admin commands in full, DHCP messages) |
 | `uart` | from the SPCR | console override: `pl011:ADDR`, `8250:ADDR` (byte registers), `8250w:ADDR` (32-bit registers), `pciserial:IOBASE` (16550 PCI card; QEMU test) |
@@ -84,7 +85,8 @@ exists even if the platform's own console does not come up.
 HTTP routes: `GET /healthz`, `GET /readyz`, `GET /v1/models`,
 `POST /v1/chat/completions` (JSON or `"stream": true` server-sent events;
 same request fields and answers as `server/`), `GET /v1/internal/boot`,
-`POST /v1/internal/poweroff`. Nothing else listens; ICMP echo is answered.
+and the [power routes](#stop-and-reboot-requests). Nothing else listens;
+ICMP echo is answered.
 
 ### Boot timings and memory
 
@@ -109,25 +111,39 @@ read dominates a boot, the options are larger pieces, the Block I/O protocol,
 or reading after ExitBootServices with an NVMe driver of the image's own;
 none of these is built.
 
-### Stop request
+### Stop and reboot requests
 
 A cloud stop or QEMU's `system_powerdown` reaches the guest as an ACPI
-power-button event. `platform/power.s` finds its source by scanning the DSDT
-and the SSDTs for fixed byte patterns (there is no AML interpreter) and
-prints what it found:
+button event. `platform/power.s` finds its source by scanning the DSDT and
+the SSDTs for fixed byte patterns (there is no AML interpreter) and prints
+what it found:
 
 | source | found by | read as |
 |---|---|---|
 | Generic Event Device (`ACPI0013`) as QEMU `virt` builds it | the first SystemMemory OperationRegion after the `_HID` | 32-bit event register; a read returns and clears the pending events, bit 1 is power-down |
-| PL061 GPIO block (`ARMH0061`) with an `_AEI` event pin (QEMU `virt-4.1` and older) | `Memory32Fixed` base and `GpioInt` pin after the `_HID`; of several pins, the one whose `_Exx` / `_Lxx` method does `Notify(.., 0x80)` | the pin latches either edge in the raw interrupt status; its interrupt stays masked |
+| PL061 GPIO block (`ARMH0061`) with `_AEI` event pins (AWS Graviton; QEMU `virt-4.1` and older) | `Memory32Fixed` base and `GpioInt` pins after the `_HID` | each pin latches either edge in the raw interrupt status; the interrupts stay masked |
 
-`power=ged:ADDR` or `power=pl061:ADDR,PIN` names the source instead of the
-scan; `power=off` ignores the signal. The address is probed first: where
-nothing answers, or something that is not a PL061, the image says so and
-runs on without a stop signal.
+What a PL061 pin is follows from its `_Exx` / `_Lxx` method: the device it
+notifies with 0x80 is the power button if its `_HID` is `PNP0C0C` and the
+sleep button if it is `PNP0C0E`. Without such a device the first pin whose
+method notifies, or a single pin, is the power button. A Graviton DSDT has
+both: pin 3 the power button, pin 4 the sleep button, and a Generic Event
+Device without an event register, which the scan passes over.
+
+`power=ged:ADDR` or `power=pl061:ADDR,PIN[,SLEEPPIN]` names the source
+instead of the scan; `power=off` ignores the signal. The address is probed
+first: where nothing answers, or something that is not a PL061, the image
+says so and runs on without a stop signal.
+
+The power button asks for a power-off. So does the sleep button, unless
+`sleep_button=reboot` (PSCI `SYSTEM_RESET`) or `sleep_button=ignore`. The
+image cannot tell an EC2 stop from an EC2 reboot: FreeBSD's EC2 notes
+describe both as the same power button, the instance powering off and EC2
+starting it again for a reboot; the sleep button is EC2's hibernate signal
+on other platforms. Neither has been observed here on a reboot.
 
 No interrupt is taken. The source is read at most every 5 ms from the loops
-that poll the network card and the console. After a stop request:
+that poll the network card and the console. After a request:
 
 1. New connections are refused (RST); connections with no answer yet are
    reset.
@@ -135,19 +151,24 @@ that poll the network card and the console. After a stop request:
    generating then, it ends there with `finish_reason` `"length"` and a
    complete HTTP answer. A send that still waits for its client 1 s later
    is given up.
-3. Answered connections get up to 500 ms to close, then PSCI `SYSTEM_OFF`,
-   whatever `onexit` says.
+3. Connections waiting on `/v1/internal/power/event` are answered, answered
+   connections get up to 500 ms to close, then PSCI `SYSTEM_OFF` or
+   `SYSTEM_RESET`, whatever `onexit` says.
 
 At the console prompt the machine powers off at once; a console answer in
 flight is cut after `stop_ms`.
 
-`POST /v1/internal/poweroff` does the same from the network. It needs
-`token=` in `LLM.CFG` and the bearer token; without a configured token it
-answers 403.
+Routes (all need the bearer token):
 
-The console shows `power: ...` (the source) at boot, then
-`power: stop requested` or `power: off requested over HTTP`, and
-`power: off`.
+| | |
+|---|---|
+| `GET /v1/internal/power` | the source and what has been requested: `{"source":"pl061","address":151191552,"power_button_pin":3,"sleep_button_pin":4,"stop_ms":2000,"request":"none","action":"none"}`; also the `power` member of `/v1/internal/boot` |
+| `GET /v1/internal/power/event` | held open (2 connections at most) and answered with the same object when a request arrives: `request` is `power button`, `sleep button` or `HTTP`, `action` is `poweroff` or `reset` |
+| `POST /v1/internal/poweroff`, `POST /v1/internal/reboot` | the same as a button from the network; 403 unless `token=` is configured |
+
+The console shows `power: ...` (the source and pins) at boot, then
+`power: power button: stop requested` (or `sleep button`, `HTTP`;
+`reboot requested`), and `power: off` or `power: reset`.
 
 ## Engine interface
 
@@ -283,11 +304,19 @@ bypass entry.
 Run from a workstation with the AWS CLI; defaults in `config.sh` (profile,
 region, bucket, `MODEL_KEY` of the `.asmbin` in the bucket, `LAUNCH` script
 for helper instances). Ids of what exists are kept in `.state/`, results in
-`out/`.
+`out/`. `MODEL_KEY` is given to `1-upload-source.sh`, which records it and
+the model id the API reports (the file name without `.asmbin`, or
+`MODEL_NAME`); the later steps read them from the state. `RIG=<name>` keeps
+a second set (`.state-<name>/`, `out-<name>/`) for another model beside the
+first:
+
+    RIG=q4k MODEL_KEY=in/<q4_k model>.asmbin ./1-upload-source.sh
+    RIG=q4k ./2-make-ami.sh && RIG=q4k ./3-launch.sh c7g.xlarge && RIG=q4k ./5-http-test.sh
+    RIG=q4k ./7-coldstart.sh c7g.xlarge 3 && RIG=q4k ./6-cleanup.sh
 
     cd scripts/baremetal
     MODEL_KEY=in/<model>.asmbin ./1-upload-source.sh   # git archive HEAD + LLM.CFG (trace=1, random token) to S3
-    MODEL_KEY=in/<model>.asmbin ./2-make-ami.sh        # helper builds, writes an EBS volume; snapshot; AMI
+    ./2-make-ami.sh                                    # helper builds, writes an EBS volume; snapshot; AMI
     ./3-launch.sh c7g.xlarge                           # instance from the AMI, port 8080 open to this address only
     ./4-console.sh 10                                  # poll the serial console into out/console-<id>.txt
     ./5-http-test.sh                                   # /healthz, /v1/models, chat (plain and streamed)
@@ -323,9 +352,18 @@ Measurements (written; not yet run on AWS):
   `start-instances`. Each stop is a plain `stop-instances`, timed until
   state `stopped`; an instance not stopped after `STOP_TIMEOUT` seconds
   (default 120) is stopped with `--force`. The row records the time and
-  which it was (`stop_s`, `stop_kind`), and the serial console after each
-  stop goes to `out/stop-console-<type>.txt`. Then N requests of 256
-  generated tokens, and the image's own figures from `/v1/internal/boot`.
+  which it was (`stop_s`, `stop_kind`). Then `REBOOTS` (default N)
+  `reboot-instances` calls on the same instance: seconds until it stops
+  answering, until `/healthz` answers from a new boot, and to a completion
+  (rows of kind `reboot`; `result` says whether it rebooted, was left
+  stopped and had to be started, or never went away). Around every stop and
+  reboot a connection waits on `/v1/internal/power/event`: the image's
+  answer is the row's `event` column (`power button -> poweroff`), its
+  source the `power_source` column. The serial console is polled while the
+  instance runs (a stopped instance returns none); its `power:` lines go to
+  `console_power_lines`, the text to `out/stop-console-<type>.txt`. Then N
+  requests of 256 generated tokens, and the image's own figures from
+  `/v1/internal/boot`.
 - `8-linux-baseline.sh`: a helper instance installs the Go server, the
   Linux engine and the model as a systemd service enabled at boot
   (`linux-userdata.sh`); an AMI is made from it, so the measured boots
@@ -410,8 +448,7 @@ without `--force` reached `stopped` in 15.1, 10.2 and 8.7 s, and the
 instance did not power off by itself between them. The console output of
 the stopped instances came back empty, so the image's `power:` lines were
 not seen. The DSDT of the c7g.large helper has a PL061 at 0x09030000 with
-two event pins: 3 notifies the power button, 4 the sleep button. The scan
-takes the first pin whose method notifies, which is pin 3 there. A reboot
+two event pins: 3 notifies the power button, 4 the sleep button. A reboot
 request (`reboot-instances`) has not been tried.
 
 A first boot of an earlier commit (61477ab) on c7g.xlarge reached the engine
@@ -442,6 +479,11 @@ measures speed.
 | Stop in the middle of an answer, real engine, plain and streamed, EL1 and EL2: `stop_ms` 60000, 300, 0 | the answer runs to its end, or is cut `stop_ms` after the request with fewer tokens, `finish_reason` `"length"` and a complete body; power-off follows at once; a new connection in between is refused |
 | Stop while the client of a 1.7 MB event stream has stopped reading (`stop_ms` 500) | off after 0.6 s |
 | `POST /v1/internal/poweroff`: no `token=` configured, wrong token, `GET`, right token (with `onexit=halt`) | 403, 401, 405, 200 and power-off |
+| The table scan as a Linux program (`make test-power-scan-a64`) on 15 tables built by the test: QEMU's two layouts, the Graviton3 layout (pins 3 and 4, power and sleep button, a Generic Event Device with interrupts only), the buttons, pins and methods in other orders, EisaId `_HID`s, `_Lxx` methods, scoped Notify targets, tables with nothing usable; and on the DSDT of a c7g.large | the pin of the `PNP0C0C` device is the power button in every order; c7g.large: PL061 at 0x09030000, power button pin 3, sleep button pin 4 |
+| Sleep button (QEMU's button wired to the sleep pin by `power=pl061:0x9030000,5,3`): default, `sleep_button=reboot`, `sleep_button=ignore`; `POST /v1/internal/reboot` | power-off; reset and listening again; nothing; reset and listening again |
+| `GET /v1/internal/power`, the `power` member of `/v1/internal/boot`, and a client waiting on `/v1/internal/power/event` through each of the above; a third waiter; no token | source and pins as configured; the waiter gets the request and the action before the machine goes; 503; 401 |
+| `scripts/baremetal/coldstart.py restart --reboots` against a stand-in `aws` command that drives a QEMU guest: plain stop, forced stop, a reboot that powers the guest off, a hard reset, a reboot that is not seen | each recorded as what it was, with the image's event where there was one |
+| Synthetic model of Qwen3-0.6B's shape with Q4_K projections (424 MB, `make test-baremetal-big-q4k-a64`) | identical to the Linux binary |
 | Linux build: engine sources untouched; `build/a64/exact` and `fast` binaries identical to a build of the parent commit; `test-e2e-a64` (381 cases), `test-fast-e2e-a64` (380 cases) | pass |
 | Sources assemble with clang | yes |
 
@@ -470,12 +512,11 @@ measures speed.
 - Page tables are one identity map, read/write/execute for RAM: no W^X, no
   guard pages. Memory the engine gives back is reused only in stack order.
 - The stop request on EC2: three stops on c7g.xlarge, without the console
-  lines to confirm the source. With several event pins the scan takes the
-  first whose method notifies and does not check that it is the power
-  button. A reboot request has not been tried; if it arrives on the power
-  button's pin the machine powers off, and on another pin it is not seen.
-  A stop request raised before the image starts polling is seen only if the
-  source still holds it.
+  lines or the event answer to confirm the source. A reboot request has not
+  been tried: on the power button's pin the machine powers off and it is
+  EC2 that has to start it again; on the sleep button's pin it powers off
+  too unless `sleep_button=reboot`. A stop request raised before the image
+  starts polling is seen only if the source still holds it.
 - Differences from `server/`: no `/metrics`, no queue-full answer; the error
   `param` for a bad content part names the message, not the part; invalid
   UTF-8 inside a JSON string is passed through.

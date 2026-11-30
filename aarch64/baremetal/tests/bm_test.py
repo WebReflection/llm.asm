@@ -590,6 +590,99 @@ def stays_up(name, m, seconds):
     return 0 if up else 1
 
 
+def wait_event(port, token, out):
+    """GET /v1/internal/power/event: answered when the image is asked to stop or reboot."""
+    try:
+        out["r"] = post(port, "/v1/internal/power/event", None, headers={"Authorization": "Bearer " + token},
+                        method="GET", timeout=60)
+    except Exception as e:      # noqa: BLE001
+        out["e"] = e
+
+
+def power_events(args, base):
+    """What the image reports about its stop signal, the event a waiting client gets, and
+    the reboot paths: the sleep button (QEMU's button wired to the sleep pin) and the route."""
+    fails = 0
+    tok = {"Authorization": "Bearer tok"}
+    # (machine, power=, button pressed or route, expected source fields, request, action, boots)
+    cases = [("virt", None, "button", {"source": "ged", "address": 0x9080000}, "power button", "poweroff"),
+             ("virt-4.1", None, "button", {"source": "pl061", "address": 0x9030000, "power_button_pin": 3},
+              "power button", "poweroff"),
+             ("virt-4.1", "pl061:0x9030000,5,3\n", "button",
+              {"source": "pl061", "power_button_pin": 5, "sleep_button_pin": 3}, "sleep button", "poweroff"),
+             ("virt-4.1", "pl061:0x9030000,5,3\nsleep_button=reboot\n", "button",
+              {"source": "pl061", "sleep_button_pin": 3}, "sleep button", "reset"),
+             ("virt", None, "/v1/internal/reboot", {"source": "ged"}, "HTTP", "reset"),
+             ("virt", None, "/v1/internal/poweroff", {"source": "ged"}, "HTTP", "poweroff")]
+    for mach, opt, how, src, request, action in cases:
+        port = free_port()
+        cfg = base + "token=tok\n" + ("power=" + opt if opt else "")
+        m = Machine(args, cfg, 1, None, mach, net_port=port, qmp=True)
+        name = "%s%s, %s" % (mach, " power=" + opt.replace("\n", " ").strip() if opt else "", how)
+        try:
+            m.wait_for(b"http: listening")
+            st, _, data = post(port, "/v1/internal/power", None, headers=tok, method="GET")
+            j = json.loads(data)
+            st2, _, data2 = post(port, "/v1/internal/boot", None, headers=tok, method="GET")
+            ok = st == 200 and all(j.get(k) == v for k, v in src.items()) and j["request"] == "none" and \
+                j["action"] == "none" and json.loads(data2)["power"] == j
+            print("%s %s: /v1/internal/power %s" % ("ok  " if ok else "FAIL", name, data.decode().strip()))
+            fails += not ok
+            ev = {}
+            th = threading.Thread(target=wait_event, args=(port, "tok", ev))
+            th.start()
+            time.sleep(1)
+            ok = "r" not in ev and "e" not in ev
+            if how == "button":
+                m.powerdown()
+            else:
+                ok = ok and post(port, how, {}, headers=tok)[0] == 200
+                m.asked = time.time()
+            th.join(30)
+            e = json.loads(ev["r"][2]) if "r" in ev and ev["r"][0] == 200 else {}
+            ok = ok and e.get("request") == request and e.get("action") == action
+            print("%s %s: the waiting client is told %r" % ("ok  " if ok else "FAIL", name, e or ev))
+            fails += not ok
+            if action == "poweroff":
+                fails += power_check(name, m, 20)
+            else:               # the machine resets and comes up a second time
+                end = time.time() + 120
+                while time.time() < end and m.serial().count(b"http: listening") < 2:
+                    time.sleep(0.2)
+                s = m.serial()
+                up = s.count(b"http: listening") == 2 and b"power: reset" in s and m.proc.poll() is None
+                st = post(port, "/healthz", None, method="GET")[0] if up else 0
+                print("%s %s: reset, listening again %.1f s after the request" %
+                      ("ok  " if up and st == 200 else "FAIL", name, time.time() - m.asked))
+                fails += not (up and st == 200)
+        finally:
+            m.close()
+    # sleep_button=ignore: the pin is not watched;  a third waiter is turned away
+    port = free_port()
+    m = Machine(args, base + "token=tok\npower=pl061:0x9030000,5,3\nsleep_button=ignore\n", 1, None, "virt-4.1",
+                net_port=port, qmp=True)
+    try:
+        m.wait_for(b"http: listening")
+        evs = [{}, {}]
+        for ev in evs:
+            threading.Thread(target=wait_event, args=(port, "tok", ev), daemon=True).start()
+        time.sleep(1)
+        st = post(port, "/v1/internal/power/event", None, headers=tok, method="GET")[0]
+        print("%s a third connection waiting for the event -> %d" % ("ok  " if st == 503 else "FAIL", st))
+        fails += st != 503
+        st = post(port, "/v1/internal/power/event", None, method="GET")[0]
+        print("%s the event route without the token -> %d" % ("ok  " if st == 401 else "FAIL", st))
+        fails += st != 401
+        m.powerdown()
+        fails += stays_up("sleep_button=ignore: the sleep pin does nothing", m, 4)
+        ok = post(port, "/healthz", None, method="GET")[0] == 200 and not any(evs)
+        print("%s still serving, the waiters still wait" % ("ok  " if ok else "FAIL"))
+        fails += not ok
+    finally:
+        m.close()
+    return fails
+
+
 def cmd_power(args):
     """--efi is the echo image; --model-efi with --model adds the cut of a real answer."""
     fails = 0
@@ -631,6 +724,7 @@ def cmd_power(args):
         fails += power_check("POST /v1/internal/poweroff (onexit=halt)", m, 20)
     finally:
         m.close()
+    fails += power_events(args, base)
     # a stop while the client of a large answer has stopped reading
     port = free_port()
     m = Machine(args, base + "stop_ms=500\n", 1, None, "virt-4.1", net_port=port, qmp=True)

@@ -8,7 +8,9 @@
 //   GET  /v1/models            the one model
 //   POST /v1/chat/completions  api.s (JSON or server-sent events)
 //   GET  /v1/internal/boot     boot timings and memory use (boot.s)
-//   POST /v1/internal/poweroff power off (only with token= configured)
+//   GET  /v1/internal/power    the stop signal source and the request, if any
+//   GET  /v1/internal/power/event   answered when a stop or reboot is requested
+//   POST /v1/internal/poweroff, /v1/internal/reboot   (only with token= configured)
 //
 // With token= in LLM.CFG every /v1/ request needs "Authorization: Bearer".
 // Requests are handled one at a time on the boot core: a request that arrives
@@ -19,7 +21,9 @@
         .arch   armv8.2-a
         .include "bm.inc"
 
-        .equ    H_STATE,        T_APP + 0       // 1 = "100 Continue" sent
+        .equ    H_STATE,        T_APP + 0       // 1 = "100 Continue" sent, 2 = waits
+                                                // for the power event
+        .equ    MAX_WAITERS,    2
         .equ    HDR_MAX,        16384
         .equ    READ_TIMEOUT_S, 30
         .equ    DRAIN_MS,       500
@@ -97,9 +101,34 @@ http_serve:
         mov     x24, #0
 5:      ldr     w9, [x23, #T_STATE]
         cbz     w9, 6f
-        ldr     w9, [x23, #T_FLAGS]
-        tbnz    w9, #5, 6f
-        mov     x0, x23
+        ldr     w10, [x23, #T_FLAGS]
+        tbnz    w10, #5, 6f
+        cmp     w9, #TS_OPEN
+        b.ne    51f
+        ldr     x9, [x23, #H_STATE]
+        cmp     x9, #2
+        b.ne    51f
+        mov     x19, x23                        // a waiter: tell it what happens
+        ADRL    x0, g_http_method
+        ADRL    x1, s_get
+        mov     x2, #4
+        bl      k_memcpy
+        ADRL    x0, g_http_path
+        ADRL    x1, s_p_event
+        mov     x2, #(s_p_event_end - s_p_event)
+        bl      k_memcpy
+        bl      ob_reset
+        bl      power_json
+        ADRL    x0, s_nl
+        bl      ob_s
+        mov     w0, #200
+        ADRL    x1, s_ct_json
+        mov     x2, #0
+        bl      http_reply
+        mov     x0, x19
+        bl      tcp_close
+        b       6f
+51:     mov     x0, x23
         bl      tcp_abort
 6:      add     x23, x23, #T_SIZE
         add     x24, x24, #1
@@ -139,7 +168,12 @@ http_conn:
         mov     x19, x0
         ldr     w9, [x19, #T_FLAGS]
         tbnz    w9, #4, .Lhc_close              // reset by the peer
-        ldr     x20, [x19, #T_RX]
+        ldr     x10, [x19, #H_STATE]
+        cmp     x10, #2
+        b.ne    1f
+        tbnz    w9, #0, .Lhc_close              // a waiter that went away
+        b       .Lhc_ret
+1:      ldr     x20, [x19, #T_RX]
         ldr     x21, [x19, #T_RX_LEN]
         // end of the header block
         mov     x22, #0
@@ -346,10 +380,63 @@ http_conn:
         bl      http_reply
         b       .Lhc_close
 171:    mov     x0, x26
+        ADRL    x1, s_p_power
+        bl      k_streq
+        cbz     x0, 1711f
+        bl      is_get
+        cbz     x0, .Lhc_405get
+        bl      ob_reset
+        bl      power_json
+        ADRL    x0, s_nl
+        bl      ob_s
+        mov     w0, #200
+        ADRL    x1, s_ct_json
+        mov     x2, #0
+        bl      http_reply
+        b       .Lhc_close
+1711:   mov     x0, x26
+        ADRL    x1, s_p_event
+        bl      k_streq
+        cbz     x0, 1713f
+        bl      is_get
+        cbz     x0, .Lhc_405get
+        ADRL    x9, g_tcbs                      // a few connections may wait
+        mov     x10, #0
+        mov     x11, #0
+1712:   ldr     w12, [x9, #T_STATE]
+        cmp     w12, #TS_OPEN
+        b.ne    1714f
+        ldr     x12, [x9, #H_STATE]
+        cmp     x12, #2
+        cinc    x11, x11, eq
+1714:   add     x9, x9, #T_SIZE
+        add     x10, x10, #1
+        cmp     x10, #TCP_MAX_CONN
+        b.lo    1712b
+        cmp     x11, #MAX_WAITERS
+        b.hs    1715f
+        mov     x9, #2
+        str     x9, [x19, #H_STATE]
+        b       .Lhc_ret
+1715:   bl      ob_reset
+        mov     w0, #503
+        ADRL    x1, s_t_invalid
+        ADRL    x2, s_c_busy
+        mov     x3, #0
+        ADRL    x4, s_m_waiters
+        bl      http_error
+        b       .Lhc_close
+1713:   mov     x28, #0
+        mov     x0, x26
         ADRL    x1, s_p_off
         bl      k_streq
+        cbnz    x0, 1716f
+        mov     x28, #1
+        mov     x0, x26
+        ADRL    x1, s_p_reboot
+        bl      k_streq
         cbz     x0, 173f
-        ADRL    x0, g_http_method
+1716:   ADRL    x0, g_http_method
         ADRL    x1, s_post
         bl      k_streq
         cbnz    x0, 172f
@@ -374,11 +461,15 @@ http_conn:
         b       .Lhc_close
 1721:   bl      ob_reset
         ADRL    x0, s_off
+        ADRL    x1, s_reboot
+        cmp     x28, #0
+        csel    x0, x0, x1, eq
         bl      ob_s
         mov     w0, #200
         ADRL    x1, s_ct_json
         mov     x2, #0
         bl      http_reply
+        mov     x0, x28
         bl      power_request
         b       .Lhc_close
 173:    mov     x0, x26
@@ -986,9 +1077,16 @@ s_p_models:     .asciz "/v1/models"
 s_p_chat:       .asciz "/v1/chat/completions"
 s_p_boot:       .asciz "/v1/internal/boot"
 s_p_off:        .asciz "/v1/internal/poweroff"
+s_p_reboot:     .asciz "/v1/internal/reboot"
+s_p_power:      .asciz "/v1/internal/power"
+s_p_event:      .asciz "/v1/internal/power/event"
+s_p_event_end:
 s_off:          .asciz "{\"status\":\"powering off\"}\n"
+s_reboot:       .asciz "{\"status\":\"rebooting\"}\n"
+s_c_busy:       .asciz "busy"
+s_m_waiters:    .asciz "too many connections wait for the power event"
 s_c_forbidden:  .asciz "forbidden"
-s_m_off:        .asciz "poweroff needs token= in LLM.CFG"
+s_m_off:        .asciz "needs token= in LLM.CFG"
 s_ok:           .asciz "ok\n"
 s_ready:        .asciz "ready\n"
 s_nl:           .asciz "\n"
