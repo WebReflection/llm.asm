@@ -693,9 +693,9 @@ Not found in any source, so the image is built to report it:
   content is a FAT32 EFI system partition (the import page's partition
   rules are written for MBR boot loaders).
 
-The helper instance of the scripts below is an Arm Linux instance of the
-same cloud; it saves its own ACPI tables, `lspci` of the gVNIC function
-and the kernel's `gve` lines in `out/machine.tgz`.
+`8-facts.sh` of the scripts below starts an Arm Linux instance of the same
+cloud and saves its ACPI tables, the gVNIC function's configuration space
+and the kernel's `gve` lines.
 
 ### gVNIC driver (`platform/gvnic.s`)
 
@@ -730,44 +730,71 @@ one is tried. `gvnic=` in `LLM.CFG` names one format instead.
 
 Run from a workstation with `gcloud`; defaults in `config.sh`
 (`CLOUDSDK_CONFIG`, `PROJECT`, `ZONE`, `BUCKET`, `NETWORK`, `HELPER_TYPE`).
-Names of what exists are kept in `.state/`, results in `out/`. They have
-been run against a stand-in for `gcloud` only.
+Names of what exists are kept in `.state/`, results in `out/`. Apart from
+`0-check.sh` and `1-upload-source.sh`, which have run against the real
+project, they have been run against a stand-in for `gcloud` only.
 
     cd scripts/baremetal/gcp
-    ./0-check.sh c4a-standard-4                        # changes nothing: account, APIs, network, machine types, quota
-    MODEL=/path/<model>.asmbin ./1-upload-source.sh    # bucket (if absent), model, git archive HEAD, LLM.CFG (trace=1, random token)
-    ./2-make-image.sh                                  # helper builds disk.raw into the bucket; arm64 UEFI gVNIC image; helper deleted
-    ./3-launch.sh c4a-standard-4                       # instance from the image, port 8080 open to this address only
+    ./0-check.sh c4a-standard-4                        # changes nothing: account, APIs, network, machine type, quota
+    TOKEN=<token> ./1-prebuilt.sh /path/disk.img       # a disk image built elsewhere: packed, uploaded, arm64 UEFI gVNIC image
+    ./3-launch.sh c4a-standard-4                       # instance from the image, no external address
     ./4-console.sh 10                                  # poll the serial console into out/console-<name>.txt
-    ./5-http-test.sh                                   # /healthz, /v1/models, chat (plain and streamed)
+    ./5-http-test.sh                                   # through an IAP tunnel: /healthz, /v1/models, chat (plain and streamed)
     ./7-stop.sh                                        # stop (timed, console kept), start, wait for /healthz
     ./6-cleanup.sh                                     # instances, firewall rule, image, the run's objects, the bucket
+    ./8-facts.sh c4a-standard-1                        # separate: what an Arm Linux instance shows of its hardware
 
-- `1-upload-source.sh` keeps the run id until `6-cleanup.sh`; every name
-  is `llm-asm-bm-<run>...` and carries the label `rig=llm-asm-baremetal`.
-  `GVNIC=dqo-rda` (or another format) puts `gvnic=` into `LLM.CFG`.
-- `2-make-image.sh` starts an arm64 Debian 12 helper with
-  `helper-startup.sh` as its startup script, running as the project's
-  default Compute Engine service account, which the script lets read and
-  write the bucket. On the helper: build natively, run the ENA and gVNIC
-  model tests, record what the Linux binary prints for `PROMPT` /
-  `MAX_TOKENS` with the same model (`expected.txt`), build `disk.img`, pad
-  it to whole GiB as `disk.raw`, upload `image.tar.gz`.
-- `3-launch.sh` gives the instance no service account and no SSH key,
-  leaves Secure Boot off (the image is not signed) and picks the boot disk
-  type by series (Hyperdisk Balanced; Persistent Disk on T2A).
+- `1-prebuilt.sh` takes the `disk.img` of `make baremetal-image-a64` (any
+  engine). `pack.py` (python3 only, so it runs on macOS) pads it to whole
+  GiB, writes the backup GPT at the new end and packs it as `disk.raw` in a
+  GNU-format tar.gz; the result was checked with `sgdisk -v` and booted
+  under QEMU. `TOKEN=` is the `token=` of the image's `LLM.CFG`;
+  `EXPECTED=file` is what the Linux binary prints for `PROMPT` /
+  `MAX_TOKENS` with the same model. Without `EXPECTED` the HTTP test only
+  asks for an answer.
+- The run id is kept until `6-cleanup.sh`; every name is
+  `llm-asm-bm-<run>...` and carries the label `rig=llm-asm-baremetal`.
+- `3-launch.sh` gives the instance no external address (organisations may
+  forbid them), no service account and no SSH key, leaves Secure Boot off
+  (the image is not signed) and picks the boot disk type by series
+  (Hyperdisk Balanced; Persistent Disk on T2A). Its firewall rule admits
+  35.235.240.0/20, the range IAP TCP forwarding connects from, to the HTTP
+  port of the instance's network tag. `EXTERNAL_IP=1` gives an external
+  address instead and opens the port to the workstation's address only.
+- `5-http-test.sh` and `7-stop.sh` open `gcloud compute start-iap-tunnel`
+  to `localhost:18080` (`TUNNEL_PORT`) and close it again. The account
+  needs `iap.tunnelInstances.accessViaIAP` (in
+  `roles/iap.tunnelResourceAccessor`; believed to be in Owner too), and the
+  IAP API may have to be enabled; `0-check.sh` says whether it is. If the
+  tunnel does not open, gcloud's message is printed and the network lines
+  of the serial console are shown instead.
+- `8-facts.sh TYPE` starts a stock Debian 12 arm64 instance with no
+  external address and no service account whose startup script
+  (`facts-startup.sh`, nothing installed) prints to the serial console: the
+  kernel's console, ACPI and `gve` lines (the queue format Linux chose),
+  the PCI functions, the gVNIC function's configuration space, and the
+  SPCR, DSDT, SSDTs, MADT, IORT, MCFG and FADT as gzip + base64. The script
+  saves that as `out/facts-TYPE.txt`, decodes the tables into
+  `out/facts-TYPE/` and deletes the instance (which also deletes itself
+  after 30 minutes).
+- Building in the cloud instead: `MODEL=/path/x.asmbin ./1-upload-source.sh`
+  and `./2-make-image.sh` in place of `1-prebuilt.sh`. A Debian helper
+  (default Compute Engine service account, given access to the bucket)
+  builds natively, runs the driver tests, records `expected.txt` and packs
+  the image. It installs packages and so needs an external address; it was
+  refused by an organisation policy on the first try and has not run.
 - Each script skips what already exists, so a second run does no harm.
   Every instance is created with `--max-run-duration` (`MAX_RUN`, 2 h):
   Compute Engine deletes it then, whatever the workstation does.
-- `6-cleanup.sh` deletes by recorded name and by label, and the bucket only
-  if `1-upload-source.sh` created it. `--keep-bucket` keeps the bucket and
-  the model for the next run; `--keep-image` also keeps image and run id
+- `6-cleanup.sh` closes a tunnel left open, deletes by recorded name and by
+  label, and the bucket only if the rig created it. `--keep-bucket` keeps
+  the bucket for the next run; `--keep-image` also keeps image and run id
   for another `3-launch.sh`.
 
 Cost, from price lists on the web, not from a bill: c4a-standard-4 about
-$0.18/h, c4a-standard-2 (helper) about $0.09/h. One round (helper for 10
-minutes, a test instance for 20, 30 GB of disk for that time, 2 GB in the
-bucket and a 1 GB image until cleanup) stays under $0.15.
+$0.18/h, c4a-standard-1 about $0.045/h. One round (a test instance for 20
+minutes, 10 GB of disk for that time, the image and its archive until
+cleanup) stays under $0.10; `8-facts.sh` a cent or two.
 
 What the console shows, in order, and what a stop at each point means
 (the lines before `gvnic:` are those of [AWS](#aws)):
