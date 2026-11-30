@@ -1,6 +1,8 @@
 // ============================================================================
 // matmul.s -- NEON + dotprod Q8_0 matmul kernels (zero libc), AArch64 port of
 // shared/matmul.asm (FAST_Q8=1 path only). Bit-exact with the x86 original.
+// Q4_0 / Q4_K weights (.asmbin v3): q4.inc, and q4il.inc in the run-time
+// selection build.
 //
 // Weight layout (per-row split Q8_0, block size = 32):
 //   v2 (FP16 scales): row_stride = K + (K >> 4); K int8 weights then K/32 fp16
@@ -8,7 +10,9 @@
 //
 // Functions (AAPCS64; clobber only x0-x17 and v0-v7, v16-v31; never x18):
 //   matmul_set_fp16   : (x0 is_fp16)                      -> g_fp16_scales
-//   quantize_x_q8_0   : (x0 const float *x, x1 K)         -> q8_xq, q8_xs
+//   quantize_x_q8_0   : (x0 const float *x, x1 K)         -> q8_xq, q8_xs,
+//                                                            q8_xsum, q8_xi8
+//   matmul_set_wq4    : (x0 wtype: 0 Q8_0, 1 Q4_0, 2 Q4_K) -> q8_wtype (q4.inc)
 //   dequant_row_q8_0  : (x0 const void *row, x1 float *out, x2 K)
 //   matmul_q8_0_range : (x0 W, x1 x (unused, as x86), x2 float *out,
 //                        x3 K, x4 r0, x5 r1)   reads q8_xq / q8_xs
@@ -17,7 +21,8 @@
 //
 // Shared state (file-local symbols, as in x86 -- not exported):
 //   g_fp16_scales (u32), q8_xq (Q8_MAX_K int8, 64B aligned),
-//   q8_xs (Q8_MAX_K/32 f32, 64B aligned).
+//   q8_xs (Q8_MAX_K/32 f32, 64B aligned), q8_xsum (f32) and q8_xi8 (int32)
+//   per block (Q4 kernels), q8_wtype (u32).
 //
 // Bit-exactness notes:
 //  * x86 int8 dot = vpabsb(x) / vpsignb(w, x) / vpmaddubsw / vpmaddwd(ones):
@@ -146,6 +151,12 @@ dequant_row_q8_0:
 // x0 = x (f32), x1 = K (multiple of 32, <= Q8_MAX_K)
 //   q8_xq[0..K-1]  : int8 in [-127, 127]
 //   q8_xs[0..K/32] : float32 scale = max_abs * (1/127)
+//   q8_xsum[b]     : fl(float(sum of block b's int8 codes) * q8_xs[b]), as
+//                    x86 (Q4_K min term). No invalid operation can occur: an
+//                    infinite scale means a NaN product for every infinite
+//                    element, whose code is -127, so the sum is never 0.
+//   q8_xi8[b]      : int32 8 * (sum of block b's codes) (fast Q4_0 kernels)
+// Clobbers x4, x5, x9-x17, v0-v7, v16-v30.
 // ----------------------------------------------------------------------------
         .type quantize_x_q8_0, %function
 quantize_x_q8_0:
@@ -161,6 +172,10 @@ quantize_x_q8_0:
         movi    v27.16b, #0x81                  // int8 -127
         movi    v28.4s, #0x4F, lsl #24          // 2^31 = 0x4F000000
         movi    v29.4s, #0x80, lsl #24          // 0x80000000
+        adrp    x4, q8_xsum
+        add     x4, x4, :lo12:q8_xsum
+        adrp    x5, q8_xi8
+        add     x5, x5, :lo12:q8_xi8
         mov     x9, #0                          // b
 1:
         cmp     x9, x10
@@ -231,6 +246,17 @@ quantize_x_q8_0:
         smax    v5.16b, v5.16b, v27.16b
         add     x14, x11, x9, lsl #5
         stp     q4, q5, [x14]
+        saddlv  h0, v4.16b                      // block sum of the int8 codes
+        saddlv  h1, v5.16b
+        smov    w15, v0.h[0]
+        smov    w16, v1.h[0]
+        add     w15, w15, w16
+        lsl     w16, w15, #3
+        str     w16, [x5, x9, lsl #2]           // q8_xi8[b]
+        scvtf   s0, w15
+        ldr     s1, [x12, x9, lsl #2]           // scale_x
+        fmul    s0, s0, s1                      // q8_xsum[b] = float(sum) * scale_x
+        str     s0, [x4, x9, lsl #2]
         add     x9, x9, #1
         b       1b
 4:
@@ -291,6 +317,9 @@ quantize_x_q8_0:
 // ----------------------------------------------------------------------------
         .type matmul_q8_0_range, %function
 matmul_q8_0_range:
+        adrp    x16, q8_wtype
+        ldr     w16, [x16, :lo12:q8_wtype]
+        cbnz    w16, q4_plain_dispatch          // Q4_0 / Q4_K weights (q4.inc)
         subs    x6, x5, x4                      // rows_left
         b.le    9f
         add     x2, x2, x4, lsl #2              // out_ptr = out + r0*4
@@ -1339,6 +1368,9 @@ matmul_q8_0_range:
 // ----------------------------------------------------------------------------
         .type matmul_q8_0_range, %function
 matmul_q8_0_range:
+        adrp    x16, q8_wtype
+        ldr     w16, [x16, :lo12:q8_wtype]
+        cbnz    w16, q4_plain_dispatch          // Q4_0 / Q4_K weights (q4.inc)
         .if     Q8_REPACK
         // W registered by q8_register (model weights, q8_bench)? -> the
         // interleaved copy. Table written before any thread starts, then
@@ -1403,10 +1435,13 @@ q8k_r2pf512:
         .size q8k_r2pf512, . - q8k_r2pf512
 
         .include "q8il.inc"                     // (d) il16sdot, (e) il8mmla, repack, table
+        .include "q4il.inc"                     // Q4 interleaved copies and kernels
         .include "q8sel.inc"                    // selection table, dispatcher
         .endif  // Q8_RTSEL
 
         .endif  // A64_EXACT
+
+        .include "q4.inc"                       // Q4_0 / Q4_K plain kernels, dequant
 
         .if     !Q8_REPACK && !Q8_RTSEL
 // Stubs (every build except the repack and run-time selection builds): callers
@@ -1434,17 +1469,33 @@ q8_register:
         .global q8_rt_init
         .global q8_kernel_name
         .global q8_numa_init
+        .global q4_kernel_lookup
+        .global q4_kernel_name_of
+        .global q4_kernel_name
+        .global q4_kernel_set
         .type q8_kernel_lookup, %function
 q8_kernel_lookup:                               // -2: no run-time selection here
+        .type q4_kernel_lookup, %function
+q4_kernel_lookup:
+        .type q4_kernel_set, %function
+q4_kernel_set:
         mov     x0, #-2
         ret
+        .size q4_kernel_set, . - q4_kernel_set
+        .size q4_kernel_lookup, . - q4_kernel_lookup
         .size q8_kernel_lookup, . - q8_kernel_lookup
         .type q8_kernel_name_of, %function
 q8_kernel_name_of:
         .type q8_kernel_name, %function
 q8_kernel_name:                                 // no kernel name in the stats line
+        .type q4_kernel_name_of, %function
+q4_kernel_name_of:
+        .type q4_kernel_name, %function
+q4_kernel_name:
         mov     x0, #0
         ret
+        .size q4_kernel_name, . - q4_kernel_name
+        .size q4_kernel_name_of, . - q4_kernel_name_of
         .size q8_kernel_name, . - q8_kernel_name
         .size q8_kernel_name_of, . - q8_kernel_name_of
         .type q8_rt_init, %function
@@ -1577,3 +1628,12 @@ q8_xq:
         .balign 64
 q8_xs:
         .skip   (Q8_MAX_K / 32) * 4
+        .balign 64
+q8_xsum:
+        .skip   (Q8_MAX_K / 32) * 4
+        .balign 64
+q8_xi8:
+        .skip   (Q8_MAX_K / 32) * 4
+        .balign 64
+q8_wtype:                                       // 0 Q8_0, 1 Q4_0, 2 Q4_K (matmul_set_wq4)
+        .skip   4

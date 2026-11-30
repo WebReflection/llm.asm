@@ -13,8 +13,10 @@
 //     --cpus <n> (replaces U),
 //     --cgroup-root <dir> (quota files under dir instead of /sys/fs/cgroup)
 //     and --proc-cgroup <file> (instead of /proc/self/cgroup) are test hooks.
-//   - fast default build only: --kernel <name> forces a Q8 kernel and the
-//     decode statistics line ends with ", kernel=<name>" (q8sel.inc); other
+//   - fast default build only: --kernel <name> forces a Q8 kernel,
+//     --q4-kernel <name> the kernel for Q4_0 / Q4_K matrices, and the
+//     decode statistics line ends with ", kernel=<name>" (q8sel.inc), plus
+//     ", q4=<name>" when the model holds Q4 tensors; other
 //     builds reject --kernel and print no kernel name. --midr <hex> replaces
 //     the MIDR_EL1 value read from sysfs (test hook for the selection table).
 //     --numa-interleave=0|1 turns the interleaved weight copy off / on
@@ -258,6 +260,11 @@ _start:
         STQ     x0, opt_rng
         b       .Larg_next
 .Lchk_dump:
+        FLAG    flg_dump_all, .Lchk_dump1
+        NEXTARG
+        STQ     x0, opt_dump_all
+        b       .Larg_next
+.Lchk_dump1:
         FLAG    flg_dump, .Lchk_ptoks
         NEXTARG
         STQ     x0, opt_dump_logits
@@ -278,9 +285,14 @@ _start:
         STQ     w10, opt_worker
         b       .Larg_next
 .Lchk_kernel:
-        FLAG    flg_kernel, .Lchk_midr
+        FLAG    flg_kernel, .Lchk_q4kernel
         NEXTARG
         STQ     x0, opt_kernel
+        b       .Larg_next
+.Lchk_q4kernel:
+        FLAG    flg_q4kernel, .Lchk_midr
+        NEXTARG
+        STQ     x0, opt_q4_kernel
         b       .Larg_next
 .Lchk_midr:
         FLAG    flg_midr, .Lchk_numa0
@@ -367,6 +379,16 @@ _start:
         tbnz    x0, #63, .Lerr_kernel_name
         mov     x24, x0
 1:
+        mov     x0, #-1                         // Q4 kernel: forced (--q4-kernel) or from the table
+        STQ     x0, opt_q4_id
+        LDQ     x0, opt_q4_kernel
+        cbz     x0, 1f
+        bl      q4_kernel_lookup
+        cmn     x0, #2
+        b.eq    .Lerr_q4kernel_build
+        tbnz    x0, #63, .Lerr_q4kernel_name
+        STQ     x0, opt_q4_id
+1:
         LDQ     x1, opt_threads                 // clamp as tp_init (signed)
         cmp     x1, #1
         b.ge    2f
@@ -379,6 +401,7 @@ _start:
         LDQ     x0, g_hwcap2
         mov     x2, x24
         LDQ     x3, opt_midr
+        LDQ     x4, opt_q4_id
         bl      q8_rt_init
         cbnz    x0, .Lerr_kernel_cpu
         LDQ     x2, opt_threads                 // clamp as tp_init (signed)
@@ -639,6 +662,30 @@ _start:
         mov     x0, #1
         bl      sys_exit_group
 
+.Lerr_q4kernel_build:
+        PUTS    2, msg_err_q4build
+        mov     x0, #1
+        bl      sys_exit_group
+
+.Lerr_q4kernel_name:
+        PUTS    2, msg_err_q4name
+        mov     x19, #0
+1:
+        mov     x0, x19
+        bl      q4_kernel_name_of
+        cbz     x0, 2f
+        mov     x20, x0
+        PUTS    2, msg_space
+        mov     x0, #2
+        mov     x1, x20
+        bl      write_cstr
+        add     x19, x19, #1
+        b       1b
+2:
+        PUTS    2, msg_nl_z
+        mov     x0, #1
+        bl      sys_exit_group
+
 .Lerr_kernel_cpu:
         PUTS    2, msg_err_kcpu
         mov     x0, #EXIT_CPU
@@ -697,6 +744,14 @@ run_tokens:
         bl      sys_clock_ns
         STQ     x0, tm_prefill_start
 
+        // Optional: --dump-all-logits writes float32 logits of every prompt position
+        mov     x0, #-1
+        STQ     x0, dump_all_fd
+        LDQ     x0, opt_dump_all
+        cbz     x0, 31f
+        bl      sys_openat_wr
+        STQ     x0, dump_all_fd
+31:
         LDQ     x21, g_chat_pos                 // pos
         mov     x19, #0                         // i
         ldr     x22, [x24, #CTX_BUF_PROMPT]
@@ -713,7 +768,18 @@ run_tokens:
         add     x10, x19, #1
         cmp     x10, x20
         cset    x2, eq                          // compute_logits = (i == n_prompt - 1)
+        LDQ     x10, dump_all_fd
+        tbnz    x10, #63, 41f
+        mov     x2, #1                          // dump-all: logits at every position
+41:
         bl      transformer_forward
+        LDQ     x0, dump_all_fd
+        tbnz    x0, #63, 42f
+        ldr     x1, [x24, #CTX_BUF_LOGITS]
+        ldr     x2, [x24, #CTX_VOCAB_SIZE]
+        lsl     x2, x2, #2
+        bl      sys_write_all
+42:
         add     x19, x19, #1
         add     x21, x21, #1
         b       4b
@@ -936,6 +1002,15 @@ run_tokens:
         mov     x1, x0
         mov     x0, #2
         bl      write_cstr
+        ldr     w10, [x24, #CTX_Q4_LAYERS]      // files with Q4 tensors: the Q4 kernel too
+        ldr     w11, [x24, #CTX_Q4_EMBED]
+        orr     w10, w10, w11
+        cbz     w10, .Lno_kname
+        PUTS    2, msg_q4kernel_lbl
+        bl      q4_kernel_name
+        mov     x1, x0
+        mov     x0, #2
+        bl      write_cstr
 .Lno_kname:
 
         LDQ     w10, opt_chat
@@ -1105,6 +1180,7 @@ worker_main:
         STQ     w10, opt_chat
         STQ     wzr, opt_print_toks
         STQ     xzr, opt_dump_logits
+        STQ     xzr, opt_dump_all
         STQ     xzr, g_chat_pos
 
         // READY: {u32 version, vocab, max_seq, max_prompt, max_gen, eos1,
@@ -1649,6 +1725,8 @@ flg_ptoks:      .asciz "--print-tokens"
 flg_chat:       .asciz "--chat"
 flg_worker:     .asciz "--worker"
 flg_kernel:     .asciz "--kernel"
+flg_q4kernel:   .asciz "--q4-kernel"
+flg_dump_all:   .asciz "--dump-all-logits"
 flg_midr:       .asciz "--midr"
 flg_numa0:      .asciz "--numa-interleave=0"
 flg_numa1:      .asciz "--numa-interleave=1"
@@ -1692,6 +1770,9 @@ msg_think_off:  .asciz "[mode] think=0\n"
 msg_err_model:  .asciz "error: failed to load .asmbin model\n"
 msg_err_prompt: .asciz "error: empty prompt\n"
 msg_kernel_lbl: .asciz ", kernel="
+msg_q4kernel_lbl: .asciz ", q4="
+msg_err_q4build: .asciz "error: --q4-kernel needs the default fast build (run-time kernel selection)\n"
+msg_err_q4name: .asciz "error: unknown --q4-kernel name; one of:"
 msg_space:      .asciz " "
 msg_nl_z:       .asciz "\n"
 msg_err_kbuild: .asciz "error: --kernel needs the default fast build (run-time kernel selection)\n"
@@ -1727,6 +1808,10 @@ opt_ctx_len:      .skip 8
 opt_tokens_csv:   .skip 8
 opt_dump_logits:  .skip 8
 opt_kernel:       .skip 8
+opt_q4_kernel:    .skip 8
+opt_q4_id:        .skip 8
+opt_dump_all:     .skip 8
+dump_all_fd:      .skip 8
 opt_midr:         .skip 8
 opt_numa:         .skip 8
 opt_numa_online:  .skip 8

@@ -3,7 +3,8 @@
 // Qwen3 and Qwen3.5 transformer forward pass and .asmbin model loader
 // (v1 / v2: Qwen3; v3: Qwen3.5, x86 code under %ifdef QWEN35).
 //
-//   - Q8_0 tied embeddings + LM head
+//   - Q8_0 or Q4_0 tied embeddings + LM head; layer projections of a Qwen3
+//     file Q8_0, Q4_0 or Q4_K per group, selected per matmul with matmul_set_wq4
 //   - full-attention layer: RMSNorm -> fused Q/K/V (+ gate) matmul -> per-head
 //     QK-Norm -> split-half NeoX RoPE on the rotary dims -> head-major KV-cache
 //     -> GQA attention -> (sigmoid output gate) -> O-proj + residual
@@ -117,19 +118,80 @@ model_init:
 
         tbnz    x23, #63, .Lmi_err_mmap
 
-        // Verify header magic and version (v1 fp32 scales, v2 fp16 scales,
-        // v3: scales by the header flag, layers through the descriptor table)
+        // Verify header magic and version: v1 fp32 scales, v2 fp16 scales.
+        // Version 3 is two layouts, told apart by the layer stride:
+        //   stride == 0: Qwen3.5, layers through the descriptor table
+        //   stride != 0: Qwen3 with Q4 tensors (v2 header + HDR_FLAG_Q4_*,
+        //                same rules as shared/transformer.asm)
+        // x25 = layout (1, 2, 3; a Q4 file counts as 2), w26 = Q4C_* groups,
+        // w27 = Q4 embedding, w28 = Q4 type.
         ldr     w9, [x23, #HDR_MAGIC]
         movz    w10, #(ASMBIN_MAGIC & 0xFFFF)
         movk    w10, #(ASMBIN_MAGIC >> 16), lsl #16
         cmp     w9, w10
         b.ne    .Lmi_err_bad_hdr
-        ldr     w25, [x23, #HDR_VERSION]        // x25 = version
+        mov     w26, #0
+        mov     w27, #0
+        mov     w28, #0
+        ldr     w25, [x23, #HDR_VERSION]
         cmp     w25, #ASMBIN_VERSION
         b.lo    .Lmi_err_bad_hdr
         cmp     w25, #ASMBIN_VERSION_V3
         b.hi    .Lmi_err_bad_hdr
+        b.ne    1f
+        ldr     w10, [x23, #HDR_FLAGS]
+        ldr     x9, [x23, #HDR_LAYER_STRIDE]
+        cbnz    x9, 4f
+        // Qwen3.5 layout: no Q4 tensors
+        adr     x0, me_v3_q35q4
+        mov     w11, #(HDR_FLAG_Q4_LAYERS | HDR_FLAG_Q4_EMBED | HDR_FLAG_Q4K)
+        tst     w10, w11
+        b.ne    .Lmi_err_shape
+        b       1f
+4:
+        // Q4 layout: the 128-byte header, so no layer table behind it
+        adr     x0, me_v3_q4tab
+        ldr     x9, [x23, #HDR_OFF_TOKENIZER]
+        cmp     x9, #ASMBIN_V3_HEADER
+        b.hs    .Lmi_err_shape
+        mov     w25, #ASMBIN_VERSION_V2         // from here on a v2 file with Q4 info
+        tst     w10, #HDR_FLAG_FP16_SCALES
+        b.eq    .Lmi_err_bad_hdr                // Q4 always uses fp16 block scales
+        tst     w10, #HDR_FLAG_Q4_EMBED
+        cset    w27, ne
+        tst     w10, #HDR_FLAG_Q4K
+        mov     w28, #1                         // 1 = Q4_0, 2 = Q4_K
+        cinc    w28, w28, ne
+        tst     w10, #HDR_FLAG_Q4_LAYERS
+        b.eq    1f
+        ldr     w11, [x23, #HDR_Q4_MASK]        // bit i: q,k,v,o,gate,up,down
+        ands    w11, w11, #0x7F
+        mov     w12, #0x7F
+        csel    w11, w12, w11, eq               // 0 = all seven
+        ands    w12, w11, #0x07                 // q|k|v are one fused matmul: all or none
+        b.eq    5f
+        cmp     w12, #0x07
+        b.ne    .Lmi_err_bad_hdr
+        orr     w26, w26, #Q4C_QKV
+5:
+        tbz     w11, #3, 6f
+        orr     w26, w26, #Q4C_O
+6:
+        ands    w12, w11, #0x30                 // gate|up fused as well
+        b.eq    7f
+        cmp     w12, #0x30
+        b.ne    .Lmi_err_bad_hdr
+        orr     w26, w26, #Q4C_GU
+7:
+        tbz     w11, #6, 1f
+        orr     w26, w26, #Q4C_DOWN
+1:
+        str     w26, [x19, #CTX_Q4_LAYERS]
+        str     w27, [x19, #CTX_Q4_EMBED]
+        str     w28, [x19, #CTX_Q4_TYPE]
         // Shape / layout checks (same order and messages as shared/transformer.asm)
+        orr     w2, w26, w27, lsl #4
+        orr     w2, w2, w28, lsl #8             // Q4 info: groups | embed << 4 | type << 8
         mov     x0, x23
         mov     x1, x22
         cmp     w25, #ASMBIN_VERSION_V3
@@ -152,6 +214,8 @@ model_init:
         add     w10, w0, #3                     // 3 for fp32 (K>>3), 4 for fp16 (K>>4)
         str     w10, [x19, #CTX_SCALE_SHIFT]
         bl      matmul_set_fp16
+        mov     x0, #0
+        bl      matmul_set_wq4                  // until transformer_forward selects per tensor
 
         str     x23, [x19, #CTX_MMAP_BASE]
         str     x22, [x19, #CTX_MMAP_SIZE]
@@ -513,9 +577,20 @@ model_init:
 // columns of W_out. v1 / v2: the pointer walk over the uniform layer layout of
 // export_weights.py (in_norm, q_norm, k_norm, post_norm, then q / k / v / o /
 // gate / up / down, each matrix 64-byte aligned); every layer is type 0 and
-// its q, k, v matrices follow each other like the rows of a v3 W_proj.
+// its q, k, v matrices follow each other like the rows of a v3 W_proj; a
+// Q4 projection group has the shorter Q4 row stride.
 // v3: base + the descriptor's file offsets. Leaf; clobbers x1-x3, x9-x17.
 // ----------------------------------------------------------------------------
+// dst = row_stride(k) of projection group bit: (k >> q4) + (k >> scale shift),
+// q4 = 1 for a Q4 group (w3 = CTX_Q4_LAYERS, x17 = scale shift). Clobbers x2.
+.macro  LT_RS dst, k, bit
+        lsr     \dst, \k, x17
+        tst     w3, #\bit
+        lsr     x2, \k, #1
+        csel    x2, x2, \k, ne
+        add     \dst, \dst, x2
+.endm
+
         .type model_layer_table, %function
 model_layer_table:
         ldr     x9, [x0, #CTX_LAYER_TAB]        // entry
@@ -530,8 +605,7 @@ model_layer_table:
         ldr     x15, [x0, #CTX_LAYERS_PTR]      // layer start
         ldr     x16, [x0, #CTX_DIM]
         ldr     w17, [x0, #CTX_SCALE_SHIFT]
-        lsr     x11, x16, x17
-        add     x11, x11, x16                   // x11 = row_stride(dim)
+        ldr     w3, [x0, #CTX_Q4_LAYERS]
 1:
         str     xzr, [x9, #LT_TYPE]
         str     x14, [x9, #LT_PROJ_M]
@@ -548,6 +622,7 @@ model_layer_table:
         add     x1, x1, x16, lsl #2
         ALIGN64 x1
         str     x1, [x9, #LT_SLOT + 2*8]        // q_proj [q_dim, dim]
+        LT_RS   x11, x16, Q4C_QKV               // row_stride(dim) of q|k|v
         madd    x1, x12, x11, x1
         ALIGN64 x1                              // k_proj [kv_dim, dim]
         mul     x2, x13, x11
@@ -556,11 +631,11 @@ model_layer_table:
         add     x1, x1, x2
         ALIGN64 x1
         str     x1, [x9, #LT_SLOT + 3*8]        // o_proj [dim, q_dim]
-        lsr     x2, x12, x17
-        add     x2, x2, x12                     // row_stride(q_dim)
-        madd    x1, x2, x16, x1
+        LT_RS   x11, x12, Q4C_O                 // row_stride(q_dim)
+        madd    x1, x11, x16, x1
         ALIGN64 x1
         str     x1, [x9, #LT_SLOT + 4*8]        // gate_proj [hidden_dim, dim]
+        LT_RS   x11, x16, Q4C_GU                // row_stride(dim) of gate|up
         ldr     x2, [x0, #CTX_HIDDEN_DIM]
         mul     x2, x2, x11
         add     x1, x1, x2
@@ -859,15 +934,26 @@ model_check_v3:
         .size model_check_v3, . - model_check_v3
 
 // ----------------------------------------------------------------------------
-// const char *model_check(x0 base, x1 size): 0 if the header's shape is
-// supported and every tensor lies inside the file, else a NUL-terminated
-// "error: ...\n" line (model_init returns -5, main prints it). Same checks,
-// order and text as shared/transformer.asm model_check. 64-bit arithmetic.
+// const char *model_check(x0 base, x1 size, x2 q4): 0 if the header's shape
+// is supported and every tensor lies inside the file, else a NUL-terminated
+// "error: ...\n" line (model_init returns -5, main prints it). x2 = Q4 info
+// from the header: bits 0-3 Q4C_* groups, bit 4 embedding is Q4_0, bits 8-9
+// type of the Q4 groups (1 Q4_0, 2 Q4_K). Same checks, order and text as
+// shared/transformer.asm model_check. 64-bit arithmetic.
 // Leaf; clobbers x0-x17.
 // ----------------------------------------------------------------------------
 .macro  MC_FAIL cond, msg
         adr     x0, \msg
         b.\cond .Lmc_ret
+.endm
+
+// dst = row_stride(k) for the Q4 info bit(s) in w5; x6 = scale shift. Clobbers x17.
+.macro  MC_STRIDE dst, k, bits
+        lsr     \dst, \k, x6
+        tst     w5, #\bits
+        lsr     x17, \k, #1
+        csel    x17, x17, \k, ne
+        add     \dst, \dst, x17
 .endm
 
 // fail unless off <= size && len <= size - off (x14 = size)
@@ -883,6 +969,7 @@ model_check_v3:
 model_check:
         mov     x15, x0                         // base
         mov     x14, x1                         // file size
+        mov     x5, x2                          // Q4 info
         ldr     x9, [x15, #HDR_FILE_SIZE]
         cmp     x9, x14
         MC_FAIL hi, me_trunc
@@ -944,20 +1031,44 @@ model_check:
         cmp     w8, w17
         MC_FAIL hs, me_vocab
 
-        // scale shift: v2 or the fp16 flag -> 4, else 3 (as model_init)
+        // Q4 rows: 64-weight groups (Q4_0) or 256-weight super-blocks (Q4_K)
+        mov     x3, #63
+        mov     x4, #255
+        lsr     w8, w5, #8
+        cmp     w8, #2
+        csel    x3, x4, x3, eq
+        mov     w8, #(Q4C_QKV | Q4C_GU)
+        tst     w5, w8
+        b.eq    4f
+        tst     x9, x3
+        MC_FAIL ne, me_q4k
+4:
+        tbz     w5, #1, 5f                      // Q4C_O
+        tst     x13, x3
+        MC_FAIL ne, me_q4k
+5:
+        tbz     w5, #3, 6f                      // Q4C_DOWN
+        tst     x10, x3
+        MC_FAIL ne, me_q4k
+6:
+        tbz     w5, #4, 7f                      // embedding (Q4_0)
+        tst     x9, #63
+        MC_FAIL ne, me_q4k
+7:
+
+        // scale shift: v2, v3 or the fp16 flag -> 4, else 3 (as model_init)
         ldr     w8, [x15, #HDR_VERSION]
         ldr     w7, [x15, #HDR_FLAGS]
         mov     x6, #3
         cmp     w8, #ASMBIN_VERSION_V2
-        b.eq    2f
+        b.hs    2f
         tst     w7, #HDR_FLAG_FP16_SCALES
         b.eq    3f
 2:
         mov     x6, #4
 3:
         // one layer, same pointer walk as transformer_forward
-        lsr     x8, x9, x6
-        add     x8, x8, x9                      // x8 = row_stride(dim)
+        MC_STRIDE x8, x9, Q4C_QKV               // x8 = row_stride(dim) of q|k|v
         add     x0, x9, x11
         lsl     x0, x0, #3                      // 4 norms: (2*dim + 2*head_dim) * 4
         ALIGN64 x0
@@ -968,18 +1079,18 @@ model_check:
         ALIGN64 x0
         add     x0, x0, x7                      // v_proj
         ALIGN64 x0
-        lsr     x7, x13, x6
-        add     x7, x7, x13
+        MC_STRIDE x7, x13, Q4C_O
         madd    x0, x7, x9, x0                  // o_proj [dim, q_dim]
         ALIGN64 x0
+        MC_STRIDE x8, x9, Q4C_GU
         mul     x7, x10, x8
         add     x0, x0, x7                      // gate_proj
         ALIGN64 x0
         add     x0, x0, x7                      // up_proj
         ALIGN64 x0
-        lsr     x7, x10, x6
-        add     x7, x7, x10
+        MC_STRIDE x7, x10, Q4C_DOWN
         madd    x0, x7, x9, x0                  // down_proj [dim, hidden_dim]
+        MC_STRIDE x8, x9, 16                    // x8 = row_stride(dim) of the embedding
         ldr     x1, [x15, #HDR_LAYER_STRIDE]
         cmp     x0, x1
         MC_FAIL hi, me_stride
@@ -1020,12 +1131,15 @@ me_hd:     .asciz "error: head_dim must be a multiple of 32\n"
 me_gqa:    .asciz "error: n_heads must be a multiple of n_kv_heads\n"
 me_maxk:   .asciz "error: dim, hidden_dim and n_heads*head_dim must be at most 16384\n"
 me_vocab:  .asciz "error: vocab_size is too small for the Qwen3 special tokens\n"
+me_q4k:    .asciz "error: Q4 weights need row lengths that are multiples of 64 (Q4_0) or 256 (Q4_K)\n"
 me_stride: .asciz "error: layer_stride is smaller than one layer's tensors\n"
 me_range:  .asciz "error: a tensor in the model header lies outside the file\n"
 // model_check_v3 only
 me_rot:    .asciz "error: rotary dims per head must be a multiple of 16 and at most head_dim\n"
 me_tokid:  .asciz "error: a token id or the sampling limit in the model header is outside the vocabulary\n"
 me_ltype:  .asciz "error: unknown layer type in the layer table\n"
+me_v3_q35q4: .asciz "error: Qwen3.5 model file with Q4 flags, which is not supported\n"
+me_v3_q4tab: .asciz "error: .asmbin v3 with a uniform layer stride and a 256-byte header: neither a Q4 nor a Qwen3.5 file\n"
 me_lin:    .asciz "error: unsupported Gated DeltaNet shape (needs equal key and value heads, 1 to 32 heads, head dim 128, conv kernel 4)\n"
 me_slot:   .asciz "error: a layer tensor is missing from the layer table\n"
         .balign 4
@@ -1076,6 +1190,15 @@ model_free:
         .equ    TF_KVB,    144          // layer_kv_base_bytes
         .equ    TF_FRAME,  160
 
+// Weight type of the next matmul: Q8_0, or the Q4 type if group bit is Q4.
+.macro  SET_WQ4 bit
+        ldr     w9, [x19, #CTX_Q4_LAYERS]
+        ldr     w0, [x19, #CTX_Q4_TYPE]
+        tst     w9, #\bit
+        csel    w0, w0, wzr, ne
+        bl      matmul_set_wq4
+.endm
+
         .type transformer_forward, %function
 transformer_forward:
         stp     x29, x30, [sp, #-TF_FRAME]!
@@ -1122,12 +1245,19 @@ transformer_forward:
         ldr     x9, [x19, #CTX_DIM]
         ldr     w10, [x19, #CTX_SCALE_SHIFT]
         lsr     x11, x9, x10
-        add     x11, x11, x9                    // emb_row_stride = dim + (dim >> shift)
+        ldr     w13, [x19, #CTX_Q4_EMBED]
+        lsr     x14, x9, x13
+        add     x11, x11, x14                   // emb_row_stride = (dim >> q4_embed) + (dim >> shift)
         ldr     x12, [x19, #CTX_EMB_PTR]
         madd    x0, x20, x11, x12
         ldr     x1, [x19, #CTX_BUF_X]
         mov     x2, x9
+        cbz     w13, 1f
+        bl      dequant_row_q4_0
+        b       2f
+1:
         bl      dequant_row_q8_0
+2:
 
         // 2. RoPE cos/sin tables once for this position (rotary dims only)
         ldr     x0, [x19, #CTX_BUF_COS]
@@ -1170,6 +1300,7 @@ transformer_forward:
 
 .Ltf_full_attn:
         // 3b. Fused Q + K + V (+ output gate) projection
+        SET_WQ4 Q4C_QKV
         ldr     x0, [x27, #LT_SLOT + 2*8]       // W_proj rows [q | k | v | gate]
         ldr     x1, [x19, #CTX_BUF_XB]
         ldr     x2, [x19, #CTX_BUF_Q]           // buf_q | buf_k | buf_v | gate
@@ -1285,6 +1416,7 @@ transformer_forward:
         bl      sigmoid_mul_avx2
 6:
         // 3g. Output projection: buf_xb = o_proj @ buf_att_out
+        SET_WQ4 Q4C_O
         ldr     x0, [x27, #LT_SLOT + 3*8]
         ldr     x1, [x19, #CTX_BUF_ATT_OUT]
         ldr     x2, [x19, #CTX_BUF_XB]
@@ -1306,6 +1438,7 @@ transformer_forward:
         ldr     s0, [x19, #CTX_RMS_EPS]
         bl      rmsnorm_avx2
 
+        SET_WQ4 Q4C_GU
         ldr     x0, [x27, #LT_SLOT + 4*8]       // gate_proj rows, then up_proj rows
         ldr     x1, [x19, #CTX_BUF_XB]
         ldr     x2, [x19, #CTX_BUF_GATE]        // buf_gate (contiguous with buf_up)
@@ -1319,6 +1452,7 @@ transformer_forward:
         ldr     x2, [x19, #CTX_HIDDEN_DIM]
         bl      silu_mul_avx2
 
+        SET_WQ4 Q4C_DOWN
         ldr     x0, [x27, #LT_SLOT + 5*8]       // down_proj
         ldr     x1, [x19, #CTX_BUF_GATE]
         ldr     x2, [x19, #CTX_BUF_XB]
@@ -1349,6 +1483,8 @@ transformer_forward:
         ldr     s0, [x19, #CTX_RMS_EPS]
         bl      rmsnorm_avx2
 
+        ldr     w0, [x19, #CTX_Q4_EMBED]        // LM head uses the embedding weight type
+        bl      matmul_set_wq4
         ldr     x0, [x19, #CTX_EMB_PTR]
         ldr     x1, [x19, #CTX_BUF_X]
         ldr     x2, [x19, #CTX_BUF_LOGITS]

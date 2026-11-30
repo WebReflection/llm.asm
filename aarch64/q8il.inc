@@ -330,58 +330,89 @@ q8_repack_rows\sfx:
         Q8IL_FUNCS _t
         .endif
 
-// group stride of K in x0 -> x0 (uses g_fp16_scales; clobbers x9)
-.macro  QGSTRIDE k
+// ----------------------------------------------------------------------------
+// q8_row_stride(x0 K, x1 wtype) -> x0: bytes per row in the file. wtype 0:
+// Q8_0 (K + K/8 or K + K/16 by g_fp16_scales); 1 / 2: Q4_0 / Q4_K
+// (K/2 + K/16). Leaf; clobbers x9.
+// q8_group_stride(x0 K, x1 wtype) -> x0: bytes per 4-row group of the
+// interleaved copy: 4 * row stride, Q4_K: K/256 * 592 (q4il.inc).
+// ----------------------------------------------------------------------------
+        .type q8_row_stride, %function
+q8_row_stride:
+        cbnz    x1, 2f
         adrp    x9, g_fp16_scales
         ldr     w9, [x9, :lo12:g_fp16_scales]
         cbnz    w9, 1f
-        add     x0, \k, \k, lsr #3
-        b       2f
+        add     x0, x0, x0, lsr #3
+        ret
 1:
-        add     x0, \k, \k, lsr #4
+        add     x0, x0, x0, lsr #4
+        ret
 2:
+        lsr     x9, x0, #1
+        add     x0, x9, x0, lsr #4
+        ret
+        .size q8_row_stride, . - q8_row_stride
+
+        .type q8_group_stride, %function
+q8_group_stride:
+        cmp     x1, #2
+        b.eq    1f
+        mov     x10, x30
+        bl      q8_row_stride
         lsl     x0, x0, #2
-.endm
+        ret     x10
+1:
+        add     x9, x0, x0, lsl #2
+        add     x9, x9, x0, lsl #5
+        lsr     x0, x9, #4                      // K * 37 / 16
+        ret
+        .size q8_group_stride, . - q8_group_stride
 
 // ----------------------------------------------------------------------------
-// void *q8_register(x0 W, x1 M, x2 K): interleaved copy of W (anonymous mmap,
-// MADV_HUGEPAGE when Q8T_THP=1 and always in the Q8_RTSEL build), entered in
-// the lookup table. In the Q8_RTSEL build with a plain kernel selected (no
-// repack function: the NUMA copy) it is a plain byte copy of the matrix
-// instead, without madvise. Returns the copy or 0 (no memory / table full:
-// matmul then uses W directly, same bytes). The table is kept sorted by W.
+// void *q8_register(x0 W, x1 M, x2 K, x3 wtype): interleaved copy of W
+// (anonymous mmap, MADV_HUGEPAGE when Q8T_THP=1 and always in the Q8_RTSEL
+// build), entered in the lookup table. wtype: 0 Q8_0, 1 Q4_0, 2 Q4_K (the
+// tunable repack build knows Q8_0 only). In the Q8_RTSEL build, when the
+// kernel selected for that weight type has no repack function (a plain
+// kernel: the NUMA copy) it is a plain byte copy of the matrix instead,
+// without madvise. Returns the copy or 0 (no memory / table full: matmul
+// then uses W directly, same bytes). The table is kept sorted by W.
 // Must run before any thread calls matmul_q8_0_range (single-threaded).
 // ----------------------------------------------------------------------------
         .type q8_register, %function
 q8_register:
-        stp     x29, x30, [sp, #-64]!
+        stp     x29, x30, [sp, #-80]!
         mov     x29, sp
         stp     x19, x20, [sp, #16]
         stp     x21, x22, [sp, #32]
         stp     x23, x24, [sp, #48]
+        stp     x25, x26, [sp, #64]
         mov     x19, x0                         // W
         mov     x20, x1                         // M
         mov     x21, x2                         // K
+        mov     x25, x3                         // wtype
         adrp    x9, q8_tab_n
         ldr     x9, [x9, :lo12:q8_tab_n]
         cmp     x9, #Q8_TAB_MAX
         b.hs    8f
         .if     Q8_RTSEL
         adrp    x9, q8_rp_fn
-        ldr     x24, [x9, :lo12:q8_rp_fn]       // 0: plain copy
+        add     x9, x9, :lo12:q8_rp_fn
+        ldr     x24, [x9, x25, lsl #3]          // 0: plain copy
         cbnz    x24, 30f
-        adrp    x9, g_fp16_scales
-        ldr     w9, [x9, :lo12:g_fp16_scales]
-        cmp     w9, #0
-        lsr     x10, x21, #3
-        lsr     x11, x21, #4
-        csel    x10, x11, x10, ne
-        add     x10, x10, x21                   // row stride
-        mul     x22, x10, x20                   // size
+        mov     x0, x21
+        mov     x1, x25
+        bl      q8_row_stride
+        mul     x22, x0, x20                    // size
         b       31f
 30:
+        .else
+        cbnz    x25, 8f                         // Q8_0 only
         .endif
-        QGSTRIDE x21
+        mov     x0, x21
+        mov     x1, x25
+        bl      q8_group_stride
         add     x1, x20, #3
         lsr     x1, x1, #2
         mul     x22, x0, x1                     // size
@@ -411,6 +442,7 @@ q8_register:
         blr     x24                             // the selected kernel's layout
         b       34f
 33:
+        mov     x1, x22
         bl      q8_copy_plain
 34:
         .else
@@ -440,28 +472,22 @@ q8_register:
 8:
         mov     x0, #0
 9:
+        ldp     x25, x26, [sp, #64]
         ldp     x23, x24, [sp, #48]
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
-        ldp     x29, x30, [sp], #64
+        ldp     x29, x30, [sp], #80
         ret
         .size q8_register, . - q8_register
 
         .if     Q8_RTSEL
 // ----------------------------------------------------------------------------
-// q8_copy_plain(x0 W, x1 -, x2 M, x3 K, x4 dst): copy the M rows of W as they
-// are (same layout, same row stride). Leaf; clobbers x0, x4, x9-x11, v0-v3.
+// q8_copy_plain(x0 W, x1 bytes, x4 dst): copy the matrix as it is (same
+// layout, same row stride). Leaf; clobbers x0, x4, x10, x11, v0-v3.
 // ----------------------------------------------------------------------------
         .type q8_copy_plain, %function
 q8_copy_plain:
-        adrp    x9, g_fp16_scales
-        ldr     w9, [x9, :lo12:g_fp16_scales]
-        cmp     w9, #0
-        lsr     x10, x3, #3
-        lsr     x11, x3, #4
-        csel    x10, x11, x10, ne
-        add     x10, x10, x3
-        mul     x10, x10, x2                    // bytes
+        mov     x10, x1                         // bytes
 1:
         cmp     x10, #64
         b.lo    2f
@@ -485,7 +511,7 @@ q8_copy_plain:
         .endif
 
 // ----------------------------------------------------------------------------
-// q8_release_src(x0 W, x1 M, x2 K): after W was copied, drop the file-mapping
+// q8_release_src(x0 W, x1 M, x2 K, x3 wtype): after W was copied, drop the file-mapping
 // pages that lie wholly inside W's M rows (madvise MADV_DONTNEED on the
 // page-aligned interior), so the original and the copy are not both
 // resident. Pages shared with anything else (norm weights next to the
@@ -493,23 +519,22 @@ q8_copy_plain:
 // written: a later read would fault the same file bytes back in. The page
 // size is not known here: 4 KiB alignment first, then 16 and 64 KiB while
 // madvise says EINVAL. Nothing happens after q8_set_keep_source(1).
-// Leaf; clobbers x0-x5, x8-x11.
+// Clobbers x0-x5, x8-x12.
 // ----------------------------------------------------------------------------
         .type q8_release_src, %function
 q8_release_src:
         adrp    x9, q8_keep_src
         ldr     x9, [x9, :lo12:q8_keep_src]
         cbnz    x9, 9f
-        adrp    x9, g_fp16_scales
-        ldr     w9, [x9, :lo12:g_fp16_scales]
-        cmp     w9, #0
-        lsr     x10, x2, #3
-        lsr     x11, x2, #4
-        csel    x10, x11, x10, ne
-        add     x10, x10, x2                    // row stride
-        mul     x10, x10, x1
-        add     x4, x0, x10                     // end of the matrix
         mov     x5, x0                          // start
+        mov     x11, x1
+        mov     x12, x30
+        mov     x0, x2
+        mov     x1, x3
+        bl      q8_row_stride
+        mov     x30, x12
+        mul     x10, x0, x11
+        add     x4, x5, x10                     // end of the matrix
         mov     x3, #4096                       // page size guess
 1:
         sub     x9, x3, #1
@@ -550,27 +575,52 @@ q8_set_keep_source:
 // (q8_release_src), so peak RSS is about one copy of the weights; the
 // embedding's are kept (token lookups read them).
 // ----------------------------------------------------------------------------
-.macro  QREG wreg, mreg, kreg
+// x3 = weight type of projection group bit (a Q4C_* bit; 0 = the tied
+// embedding). x19 = ctx, w28 = CTX_Q4_LAYERS.
+.macro  QTYPE3 bit
+        .if     \bit
+        ldr     w3, [x19, #CTX_Q4_TYPE]
+        tst     w28, #\bit
+        csel    w3, w3, wzr, ne
+        .else
+        ldr     w3, [x19, #CTX_Q4_EMBED]
+        .endif
+.endm
+
+// q8_register the matrix if a copy is wanted for its weight type (the NUMA
+// copy, or a kernel with a repack function); x0 = the copy or 0.
+.macro  QREG wreg, mreg, kreg, bit
+        QTYPE3  \bit
+        mov     x0, #0
+        .if     Q8_RTSEL
+        adrp    x9, q8_numa_on
+        ldr     x9, [x9, :lo12:q8_numa_on]
+        cbnz    x9, .Lqg\@
+        adrp    x9, q8_rp_fn
+        add     x9, x9, :lo12:q8_rp_fn
+        ldr     x9, [x9, x3, lsl #3]
+        cbz     x9, .Lqs\@
+        .else
+        cbnz    x3, .Lqs\@                      // tunable repack build: Q8_0 only
+        .endif
+.Lqg\@:
         mov     x0, \wreg
         mov     x1, \mreg
         mov     x2, \kreg
         bl      q8_register
+.Lqs\@:
 .endm
 
 // QREG, then release W's file pages if the copy was made
-.macro  QREGR wreg, mreg, kreg
-        QREG    \wreg, \mreg, \kreg
+.macro  QREGR wreg, mreg, kreg, bit
+        QREG    \wreg, \mreg, \kreg, \bit
         cbz     x0, .Lqr\@
+        QTYPE3  \bit
         mov     x0, \wreg
         mov     x1, \mreg
         mov     x2, \kreg
         bl      q8_release_src
 .Lqr\@:
-.endm
-
-.macro  QALIGN64 r
-        add     \r, \r, #63
-        and     \r, \r, #~63
 .endm
 
         .type q8_prepare_model, %function
@@ -590,37 +640,42 @@ q8_prepare_model:
         bl      q8_mempolicy
         b       5f
 4:
-        adrp    x9, q8_rp_fn                    // otherwise copies only for
-        ldr     x9, [x9, :lo12:q8_rp_fn]        // il16sdot / il8mmla
-        cbz     x9, 3f
+        adrp    x9, q8_rp_fn                    // otherwise copies only for the
+        add     x9, x9, :lo12:q8_rp_fn          // interleaved kernels
+        ldp     x10, x11, [x9]
+        ldr     x9, [x9, #16]
+        orr     x10, x10, x11
+        orr     x10, x10, x9
+        cbz     x10, 3f
 5:
         .endif
         mov     x20, #0                         // layer
         ldr     x21, [x19, #CTX_DIM]
         ldr     x22, [x19, #CTX_LAYER_TAB]      // entry (transformer.s model_layer_table)
         ldr     x24, [x19, #CTX_HIDDEN_DIM]
+        ldr     w28, [x19, #CTX_Q4_LAYERS]
 1:
         ldr     x9, [x19, #CTX_N_LAYERS]
         cmp     x20, x9
         b.hs    2f
         ldr     x23, [x22, #LT_SLOT + 2*8]      // W_proj: [q | k | v | gate] or [qkv | z]
         ldr     x26, [x22, #LT_PROJ_M]
-        QREGR   x23, x26, x21
+        QREGR   x23, x26, x21, Q4C_QKV
         ldr     x23, [x22, #LT_SLOT + 3*8]      // W_out [dim, q_dim or DeltaNet value width]
         ldr     x26, [x22, #LT_OUT_K]
-        QREGR   x23, x21, x26
+        QREGR   x23, x21, x26, Q4C_O
         ldr     x23, [x22, #LT_SLOT + 4*8]      // gate_proj rows, then up_proj rows
         lsl     x26, x24, #1
-        QREGR   x23, x26, x21
+        QREGR   x23, x26, x21, Q4C_GU
         ldr     x23, [x22, #LT_SLOT + 5*8]      // down_proj [dim, hidden]
-        QREGR   x23, x21, x24
+        QREGR   x23, x21, x24, Q4C_DOWN
         add     x22, x22, #LT_STRIDE
         add     x20, x20, #1
         b       1b
 2:
         ldr     x23, [x19, #CTX_EMB_PTR]
         ldr     x26, [x19, #CTX_VOCAB_SIZE]
-        QREG    x23, x26, x21
+        QREG    x23, x26, x21, 0
         .if     Q8_RTSEL
         mov     x0, #0                          // back to the default policy
         adrp    x9, q8_numa_on
@@ -643,23 +698,32 @@ q8_prepare_model:
 // q8i_scratch (test builds, and kernel-test drivers of the Q8_RTSEL build after
 // q8_kernel_test; single-threaded drivers only): matmul on an
 // unregistered W by repacking rows [r0, r1) into a temporary interleaved
-// buffer (other rows of the touched groups zero), then q8i_range on it.
+// buffer (other rows of the touched groups zero), then the interleaved kernel
+// of the current weight type (q8_wtype) on it.
 // Same arguments as matmul_q8_0_range, r0 < r1.
 // ----------------------------------------------------------------------------
         .type q8i_scratch, %function
 q8i_scratch:
-        stp     x29, x30, [sp, #-80]!
+        stp     x29, x30, [sp, #-96]!
         mov     x29, sp
         stp     x19, x20, [sp, #16]
         stp     x21, x22, [sp, #32]
         stp     x23, x24, [sp, #48]
         stp     x25, x26, [sp, #64]
+        stp     x27, x28, [sp, #80]
         mov     x19, x0                         // W
         mov     x20, x2                         // out
         mov     x21, x3                         // K
         mov     x22, x4                         // r0
         mov     x23, x5                         // r1
-        QGSTRIDE x21
+        mov     x27, #0                         // weight type
+        .if     Q8_RTSEL
+        adrp    x9, q8_wtype
+        ldr     w27, [x9, :lo12:q8_wtype]
+        .endif
+        mov     x0, x21
+        mov     x1, x27
+        bl      q8_group_stride
         mov     x24, x0                         // group stride
         lsr     x25, x22, #2                    // g0
         add     x9, x23, #3
@@ -678,7 +742,8 @@ q8i_scratch:
         mov     x5, x25
         .if     Q8_RTSEL
         adrp    x9, q8_rp_fn
-        ldr     x9, [x9, :lo12:q8_rp_fn]
+        add     x9, x9, :lo12:q8_rp_fn
+        ldr     x9, [x9, x27, lsl #3]
         blr     x9
         .else
         bl      q8_repack_rows_t
@@ -691,7 +756,8 @@ q8i_scratch:
         mov     x5, x23
         .if     Q8_RTSEL
         adrp    x9, q8_hit_fn
-        ldr     x9, [x9, :lo12:q8_hit_fn]
+        add     x9, x9, :lo12:q8_hit_fn
+        ldr     x9, [x9, x27, lsl #3]
         blr     x9
         .else
         bl      q8i_range_t
@@ -700,11 +766,12 @@ q8i_scratch:
         mov     x1, x26
         bl      sys_munmap
 9:
+        ldp     x27, x28, [sp, #80]
         ldp     x25, x26, [sp, #64]
         ldp     x23, x24, [sp, #48]
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
-        ldp     x29, x30, [sp], #80
+        ldp     x29, x30, [sp], #96
         ret
         .size q8i_scratch, . - q8i_scratch
         .endif

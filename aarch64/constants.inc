@@ -48,6 +48,9 @@
 .equ HDR_FLAG_TIED_EMB,     1
 .equ HDR_FLAG_QK_NORM,      2
 .equ HDR_FLAG_FP16_SCALES,  4
+.equ HDR_FLAG_Q4_LAYERS,    8           // v3: per-layer projections are Q4 (HDR_Q4_MASK)
+.equ HDR_FLAG_Q4_EMBED,     16          // v3: tied embedding / LM head is Q4_0
+.equ HDR_FLAG_Q4K,          32          // v3: the Q4 projections use the Q4_K layout
 
 .equ HDR_MAGIC,             0
 .equ HDR_VERSION,           4
@@ -71,11 +74,12 @@
 .equ HDR_LAYER_STRIDE,      88
 .equ HDR_OFF_FINAL_NORM,    96
 .equ HDR_FILE_SIZE,         104
+.equ HDR_Q4_MASK,           112         // v3 u32: bit i = projection i (q,k,v,o,gate,up,down) is Q4; 0 = all
 
 // --- .asmbin v3 (Qwen3.5; scripts/ASMBIN_V3.md): 256-byte header, same fields
 // up to 111, then the extension below; layers are found through a table of
 // per-layer descriptors instead of a uniform stride ---
-.equ ASMBIN_VERSION_V3,     3
+.equ ASMBIN_VERSION_V3,     3           // two layouts: layer stride 0 = Qwen3.5, else v2 + Q4 tensors
 .equ HDR_OFF_LAYER_TABLE,   128         // u64 file offset of the descriptor table
 .equ HDR_LAYER_TYPE_MASK,   136         // u64 bit l = 1 -> layer l is type 1 (info only)
 .equ HDR_N_LIN_K_HEADS,     144         // u32 Gated DeltaNet dims
@@ -234,7 +238,15 @@
 .equ CTX_TOK_NL,            560
 .equ CTX_TOK_NL2,           568
 .equ CTX_TPL_THINK_NL,      576         // 1: --think appends "<think>\n" (Qwen3.5), 0: nothing (Qwen3)
-.equ CTX_VERSION,           584         // .asmbin version (1, 2, 3)
+.equ CTX_VERSION,           584         // layout: 1, 2 (also a Q4 v3 file), 3 = layer table (Qwen3.5)
+// Q4 (uniform-stride v3): row_stride(K) = (K >> q4) + (K >> scale_shift), q4 = 1 for Q4_0 / Q4_K
+.equ CTX_Q4_LAYERS,         592         // uint32: Q4C_* mask of the Q4 projection groups
+.equ Q4C_QKV,               1           //   fused q|k|v
+.equ Q4C_O,                 2           //   o_proj
+.equ Q4C_GU,                4           //   fused gate|up
+.equ Q4C_DOWN,              8           //   down_proj
+.equ CTX_Q4_EMBED,          596         // uint32: 1 = tied embedding / LM head is Q4_0
+.equ CTX_Q4_TYPE,           600         // uint32: weight type of the Q4 projections (1 Q4_0, 2 Q4_K)
 .equ CTX_SIZE,              640
 
 // Layer table entry (built by model_init for every file version): absolute

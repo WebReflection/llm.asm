@@ -1,7 +1,9 @@
 // ============================================================================
-// q8sel.inc -- run-time Q8 kernel selection (included by matmul.s in the
+// q8sel.inc -- run-time kernel selection (included by matmul.s in the
 // Q8_RTSEL=1 build, the default fast build; see DESIGN.md "Run-time kernel
-// selection").
+// selection"). One kernel is selected per weight format: a Q8 kernel for
+// Q8_0 matrices and a Q4 kernel for Q4_0 / Q4_K matrices (a v3 file usually
+// holds both: Q4 layers and a Q8_0 embedding / LM head).
 //
 // The kernels (all A5, so all give V19's bytes):
 //   0 r1legacy  q8k_r1legacy      one row, x86-style prefetch (V2 walk)
@@ -9,6 +11,10 @@
 //   2 r2pf512   q8k_r2pf512       two rows, 512 B prefetch per row stream (V15 walk)
 //   3 il16sdot  q8i_range_il16    4-row interleaved copy made at load, sdot, IL 16
 //   4 il8mmla   q8i_range_il8m    same with smmla, IL 8; needs HWCAP2_I8MM
+// The Q4 kernels (both Q4-A5, identical bytes; q4.inc, q4il.inc):
+//   0 q4r1      matmul_q4_0_range / matmul_q4k_range   one row, file layout
+//   1 q4il      q4i_range_0 / q4i_range_k   4-row interleaved copy made at
+//               load, scales inline, sdot
 //
 // Startup (main.s, before model_init): q8_rt_init picks the kernel from the
 // MIDR_EL1 table below and the thread count, or takes the one forced with
@@ -31,6 +37,10 @@
         .equ    Q8K_IL8MMLA, 4
         .equ    Q8K_N, 5
         .equ    Q8K_DEFAULT, Q8K_R2PF512        // unknown CPU, MIDR unreadable
+        .equ    Q4K_R1, 0
+        .equ    Q4K_IL, 1
+        .equ    Q4K_N, 2
+        .equ    Q4K_DEFAULT, Q4K_R1             // unknown CPU: no copy, as for Q8
         .equ    Q8_HWCAP2_I8MM_BIT, 13          // arch/arm64/include/uapi/asm/hwcap.h
         .equ    Q8_SEL_ANY, 0xFFFF
         .equ    Q8_SYS_SET_MEMPOLICY, 237       // include/uapi/asm-generic/unistd.h
@@ -52,33 +62,43 @@
         .global q8_kernel_test
         .global q8_rt_init
         .global q8_numa_init
+        .global q4_kernel_lookup
+        .global q4_kernel_name_of
+        .global q4_kernel_name
+        .global q4_kernel_set
+        .global q4_kernel_test
 
 // ----------------------------------------------------------------------------
 // Selection table: THE place where the kernel choice per CPU lives.
 // Row: implementer (MIDR[31:24]), part number (MIDR[15:4], Q8_SEL_ANY = any
-// part), T, kernel when threads <= T, kernel when threads > T. First match
-// wins; no match -> Q8K_DEFAULT. "threads" is the -t value clamped to [1, 64]
-// (the pool size asked for). Each row comes from measurement: native decode
-// throughput (real Qwen3-0.6B, 1.7B and 4B weights) of these kernels forced
-// with --kernel, at 1 to 64 threads on AWS Graviton2 (N1), Graviton3 (V1),
-// Graviton4 (V2) and Graviton5 (V3) and at 1 to 12 threads in a Linux VM on
-// an Apple M5. Summary in DESIGN.md "Run-time kernel selection".
+// part), T, Q8 kernel when threads <= T, Q8 kernel when threads > T, Q4
+// kernel when threads <= T, Q4 kernel when threads > T. First match wins; no
+// match -> Q8K_DEFAULT, Q4K_DEFAULT. "threads" is the -t value clamped to
+// [1, 64] (the pool size asked for). The Q8 columns come from measurement:
+// native decode throughput (real Qwen3-0.6B, 1.7B and 4B weights) of these
+// kernels forced with --kernel, at 1 to 64 threads on AWS Graviton2 (N1),
+// Graviton3 (V1), Graviton4 (V2) and Graviton5 (V3) and at 1 to 12 threads in
+// a Linux VM on an Apple M5. Summary in DESIGN.md "Run-time kernel selection".
+// The Q4 columns are NOT measured: each follows the layout family of the Q8
+// kernel next to it (interleaved copy -> q4il, plain -> q4r1). Change them
+// after running scripts/bench_q4.sh on the hardware.
 // If il8mmla is chosen on a CPU without HWCAP2_I8MM, il16sdot is used.
 // ----------------------------------------------------------------------------
-.macro  Q8SEL impl, part, t, k_le, k_gt
+        .equ    Q8_SEL_ROW, 12
+.macro  Q8SEL impl, part, t, k_le, k_gt, q4_le, q4_gt
         .hword  \impl, \part
-        .byte   \t, \k_le, \k_gt, 0
+        .byte   \t, \k_le, \k_gt, \q4_le, \q4_gt, 0, 0, 0
 .endm
         .section .rodata
         .balign 8
 q8_sel_tab:
-        Q8SEL   0x41, 0xd0c, 16, Q8K_IL16SDOT, Q8K_R1LEGACY  // Neoverse N1 (Graviton2): il16sdot <= 16 threads
-        Q8SEL   0x41, 0xd40, 64, Q8K_IL16SDOT, Q8K_IL16SDOT  // Neoverse V1 (Graviton3): il16sdot
-        Q8SEL   0x41, 0xd4f,  8, Q8K_IL16SDOT, Q8K_IL8MMLA   // Neoverse V2 (Graviton4): il16sdot <= 8 threads
-        Q8SEL   0x41, 0xd84,  4, Q8K_IL16SDOT, Q8K_R1NONE    // Neoverse V3 (Graviton5): il16sdot <= 4 threads
-        Q8SEL   0x61, Q8_SEL_ANY, 64, Q8K_IL16SDOT, Q8K_IL16SDOT // Apple: il16sdot
+        Q8SEL   0x41, 0xd0c, 16, Q8K_IL16SDOT, Q8K_R1LEGACY, Q4K_IL, Q4K_R1  // Neoverse N1 (Graviton2): il16sdot <= 16 threads
+        Q8SEL   0x41, 0xd40, 64, Q8K_IL16SDOT, Q8K_IL16SDOT, Q4K_IL, Q4K_IL  // Neoverse V1 (Graviton3): il16sdot
+        Q8SEL   0x41, 0xd4f,  8, Q8K_IL16SDOT, Q8K_IL8MMLA, Q4K_IL, Q4K_IL   // Neoverse V2 (Graviton4): il16sdot <= 8 threads
+        Q8SEL   0x41, 0xd84,  4, Q8K_IL16SDOT, Q8K_R1NONE, Q4K_IL, Q4K_R1    // Neoverse V3 (Graviton5): il16sdot <= 4 threads
+        Q8SEL   0x61, Q8_SEL_ANY, 64, Q8K_IL16SDOT, Q8K_IL16SDOT, Q4K_IL, Q4K_IL // Apple: il16sdot
         .hword  0, 0                                         // end
-        .byte   0, 0, 0, 0
+        .byte   0, 0, 0, 0, 0, 0, 0, 0
 
 // Kernel descriptors: name, function for registered (copied) W, function for
 // any other W, repack function (0: no copy).
@@ -94,6 +114,17 @@ q8_kn1: .asciz  "r1none"
 q8_kn2: .asciz  "r2pf512"
 q8_kn3: .asciz  "il16sdot"
 q8_kn4: .asciz  "il8mmla"
+// Q4 kernel descriptors: name, then for Q4_0 and for Q4_K: function for a
+// registered (copied) W, function for any other W, repack function (0: none).
+        .balign 8
+q4_kdesc:
+        .quad   q4_kn0, matmul_q4_0_range, matmul_q4_0_range, 0
+        .quad           matmul_q4k_range, matmul_q4k_range, 0
+        .quad   q4_kn1, q4i_range_0, matmul_q4_0_range, q4_repack_rows_0
+        .quad           q4i_range_k, matmul_q4k_range, q4_repack_rows_k
+        .equ    Q4_KDESC, 56
+q4_kn0: .asciz  "q4r1"
+q4_kn1: .asciz  "q4il"
 q8_midr_path:
         .asciz  "/sys/devices/system/cpu/cpu0/regs/identification/midr_el1"
 q8_node_path:
@@ -101,10 +132,16 @@ q8_node_path:
 
         .data
         .balign 8
+// Indexed by weight type (q8_wtype: 0 Q8_0, 1 Q4_0, 2 Q4_K)
 q8_hit_fn:      .quad   q8k_r2pf512             // W found in q8_tab: x0 = the copy
+                .quad   matmul_q4_0_range
+                .quad   matmul_q4k_range
 q8_miss_fn:     .quad   q8k_r2pf512             // any other W
-q8_rp_fn:       .quad   0                       // repack for q8_register (0: none)
+                .quad   matmul_q4_0_range
+                .quad   matmul_q4k_range
+q8_rp_fn:       .quad   0, 0, 0                 // repack for q8_register (0: none)
 q8_sel_id:      .quad   Q8K_DEFAULT
+q4_sel_id:      .quad   Q4K_DEFAULT
 q8_hwcap2:      .quad   0
 q8_test_mode:   .quad   0                       // kernel-test drivers: repack misses on the fly
 q8_numa_on:     .quad   0                       // copy weights under an interleave policy
@@ -113,14 +150,16 @@ q8_numa_mask:   .quad   0                       // online nodes 0..63
 
 // ----------------------------------------------------------------------------
 // matmul_q8_0_range (x0 W, x1 x, x2 out, x3 K, x4 r0, x5 r1): W in the copy
-// table -> q8_hit_fn on the copy, otherwise q8_miss_fn on W. The table is
-// sorted by W (q8_register), so this is a binary search. Clobbers x1 (the
-// unused x argument), x6-x8, x16, x17 before the kernel runs.
+// table -> q8_hit_fn[q8_wtype] on the copy, otherwise q8_miss_fn[q8_wtype] on
+// W. The table is sorted by W (q8_register), so this is a binary search.
+// Clobbers x1 (the unused x argument), x6-x9, x16, x17 before the kernel runs.
 // ----------------------------------------------------------------------------
         .type matmul_q8_0_range, %function
 matmul_q8_0_range:
         subs    x6, x5, x4
         b.le    9f
+        adrp    x16, q8_wtype
+        ldr     w9, [x16, :lo12:q8_wtype]       // weight type
         adrp    x16, q8_tab_n
         ldr     x7, [x16, :lo12:q8_tab_n]       // hi
         cbz     x7, 91f
@@ -144,12 +183,14 @@ matmul_q8_0_range:
         b       90b
 91:
         adrp    x16, q8_miss_fn
-        ldr     x16, [x16, :lo12:q8_miss_fn]
+        add     x16, x16, :lo12:q8_miss_fn
+        ldr     x16, [x16, x9, lsl #3]
         br      x16
 92:
         ldr     x0, [x8, #8]
         adrp    x16, q8_hit_fn
-        ldr     x16, [x16, :lo12:q8_hit_fn]
+        add     x16, x16, :lo12:q8_hit_fn
+        ldr     x16, [x16, x9, lsl #3]
         br      x16
 9:
         ret
@@ -205,6 +246,112 @@ q8_kernel_lookup:
         ldp     x29, x30, [sp], #32
         ret
         .size q8_kernel_lookup, . - q8_kernel_lookup
+
+// ----------------------------------------------------------------------------
+// Q4 kernels: q4_kernel_name_of(x0 id) -> name or 0; q4_kernel_name() -> name
+// of the selected one; q4_kernel_lookup(x0 name) -> id or -1.
+// ----------------------------------------------------------------------------
+        .type q4_kernel_name, %function
+q4_kernel_name:
+        adrp    x0, q4_sel_id
+        ldr     x0, [x0, :lo12:q4_sel_id]
+        .type q4_kernel_name_of, %function
+q4_kernel_name_of:
+        cmp     x0, #Q4K_N
+        b.hs    1f
+        adrp    x9, q4_kdesc
+        add     x9, x9, :lo12:q4_kdesc
+        mov     x10, #Q4_KDESC
+        mul     x0, x0, x10
+        ldr     x0, [x9, x0]
+        ret
+1:
+        mov     x0, #0
+        ret
+        .size q4_kernel_name_of, . - q4_kernel_name_of
+        .size q4_kernel_name, . - q4_kernel_name
+
+        .type q4_kernel_lookup, %function
+q4_kernel_lookup:
+        stp     x29, x30, [sp, #-32]!
+        mov     x29, sp
+        stp     x19, x20, [sp, #16]
+        mov     x19, x0
+        mov     x20, #0
+1:
+        mov     x0, x20
+        bl      q4_kernel_name_of
+        cbz     x0, 2f
+        mov     x1, x19
+        bl      str_eq
+        cbnz    x0, 3f
+        add     x20, x20, #1
+        b       1b
+2:
+        mov     x20, #-1
+3:
+        mov     x0, x20
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #32
+        ret
+        .size q4_kernel_lookup, . - q4_kernel_lookup
+
+// ----------------------------------------------------------------------------
+// int64 q4_kernel_set(x0 id): make Q4 kernel id the selected one for Q4_0 and
+// Q4_K matrices. Returns 0, or -1 for an id out of range. Leaf. Must run
+// before q8_prepare_model and tp_init.
+// ----------------------------------------------------------------------------
+        .type q4_kernel_set, %function
+q4_kernel_set:
+        cmp     x0, #Q4K_N
+        b.hs    8f
+        adrp    x9, q4_kdesc
+        add     x9, x9, :lo12:q4_kdesc
+        mov     x10, #Q4_KDESC
+        madd    x9, x0, x10, x9
+        add     x9, x9, #8                      // {hit, miss, repack} x {Q4_0, Q4_K}
+        adrp    x13, q8_test_mode
+        ldr     x13, [x13, :lo12:q8_test_mode]
+        adrp    x14, q8_hit_fn
+        add     x14, x14, :lo12:q8_hit_fn
+        adrp    x15, q8_miss_fn
+        add     x15, x15, :lo12:q8_miss_fn
+        adrp    x16, q8_rp_fn
+        add     x16, x16, :lo12:q8_rp_fn
+        mov     x17, #1                         // weight type 1, then 2
+1:
+        ldp     x10, x11, [x9], #16             // hit, miss
+        ldr     x12, [x9], #8                   // repack
+        cbz     x12, 2f
+        cbz     x13, 2f
+        adrp    x11, q8i_scratch                // test drivers: unregistered W
+        add     x11, x11, :lo12:q8i_scratch     // repacked per call, same kernel
+2:
+        str     x10, [x14, x17, lsl #3]
+        str     x11, [x15, x17, lsl #3]
+        str     x12, [x16, x17, lsl #3]
+        add     x17, x17, #1
+        cmp     x17, #3
+        b.lo    1b
+        adrp    x9, q4_sel_id
+        str     x0, [x9, :lo12:q4_sel_id]
+        mov     x0, #0
+        ret
+8:
+        mov     x0, #-1
+        ret
+        .size q4_kernel_set, . - q4_kernel_set
+
+// int64 q4_kernel_test(x0 id): as q8_kernel_test for the Q4 kernel (the
+// interleaved kernel repacks unregistered matrices per call). Returns as
+// q4_kernel_set.
+        .type q4_kernel_test, %function
+q4_kernel_test:
+        mov     x9, #1
+        adrp    x10, q8_test_mode
+        str     x9, [x10, :lo12:q8_test_mode]
+        b       q4_kernel_set
+        .size q4_kernel_test, . - q4_kernel_test
 
 // ----------------------------------------------------------------------------
 // int64 q8_kernel_set(x0 id): make kernel id the selected one. Returns 0, or
@@ -310,27 +457,28 @@ q8_parse_hex:
 
 // ----------------------------------------------------------------------------
 // int64 q8_rt_init(x0 hwcap2, x1 threads (clamped to [1, 64]), x2 forced
-// kernel id or -1, x3 MIDR override string or 0): select the kernel.
-// Not forced: MIDR_EL1 from x3 (test hook --midr) or from sysfs (unreadable
-// -> 0, which matches no row), then q8_sel_tab. Returns 0, or 1 when the
-// forced kernel needs i8mm and the CPU lacks it (nothing selected).
+// Q8 kernel id or -1, x3 MIDR override string or 0, x4 forced Q4 kernel id
+// or -1): select the Q8 and the Q4 kernel. Each one that is not forced comes
+// from q8_sel_tab: MIDR_EL1 from x3 (test hook --midr) or from sysfs
+// (unreadable -> 0, which matches no row). Returns 0, or 1 when the forced
+// Q8 kernel needs i8mm and the CPU lacks it (nothing selected).
 // ----------------------------------------------------------------------------
         .type q8_rt_init, %function
 q8_rt_init:
-        stp     x29, x30, [sp, #-112]!
+        stp     x29, x30, [sp, #-128]!
         mov     x29, sp
         stp     x19, x20, [sp, #16]
-        stp     x21, x22, [sp, #32]             // buffer at sp+48 .. sp+111
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]             // buffer at sp+64 .. sp+127
         adrp    x9, q8_hwcap2
         str     x0, [x9, :lo12:q8_hwcap2]
         mov     x19, x0                         // hwcap2
         mov     x20, x1                         // threads
-        tbnz    x2, #63, 1f
-        mov     x0, x2
-        bl      q8_kernel_set
-        cmp     x0, #0
-        cset    x0, ne
-        b       9f
+        mov     x23, x2                         // forced Q8 kernel
+        mov     x24, x4                         // forced Q4 kernel
+        mov     x0, #0
+        tbnz    x23, #63, 1f                    // both forced: no MIDR needed
+        tbz     x24, #63, 4f
 1:
         cbz     x3, 2f
         mov     x0, x3
@@ -344,7 +492,7 @@ q8_rt_init:
         mov     x0, #0
         tbnz    x21, #63, 4f                    // unreadable: MIDR 0, no row
         mov     x0, x21
-        add     x1, sp, #48
+        add     x1, sp, #64
         mov     x2, #63
         mov     x8, #SYS_read
         svc     #0
@@ -353,17 +501,18 @@ q8_rt_init:
         bl      sys_close
         mov     x0, #0
         tbnz    x22, #63, 4f
-        add     x9, sp, #48
+        add     x9, sp, #64
         strb    wzr, [x9, x22]
         mov     x0, x9
         bl      q8_parse_hex
 4:
-        // table walk: x0 = MIDR
+        // table walk: x0 = MIDR -> x0 = Q8 kernel, x1 = Q4 kernel
         ubfx    x10, x0, #24, #8                // implementer
         ubfx    x11, x0, #4, #12                // part number
         adrp    x9, q8_sel_tab
         add     x9, x9, :lo12:q8_sel_tab
         mov     x0, #Q8K_DEFAULT
+        mov     x1, #Q4K_DEFAULT
 5:
         ldrh    w12, [x9]
         cbz     w12, 7f
@@ -377,13 +526,16 @@ q8_rt_init:
         b.ne    6f
 51:
         ldrb    w12, [x9, #4]                   // T
-        ldrb    w13, [x9, #5]                   // threads <= T
-        ldrb    w14, [x9, #6]                   // threads > T
+        ldrb    w13, [x9, #5]                   // Q8: threads <= T
+        ldrb    w14, [x9, #6]                   // Q8: threads > T
+        ldrb    w15, [x9, #7]                   // Q4: threads <= T
+        ldrb    w16, [x9, #8]                   // Q4: threads > T
         cmp     x20, x12
         csel    x0, x13, x14, ls
+        csel    x1, x15, x16, ls
         b       7f
 6:
-        add     x9, x9, #8
+        add     x9, x9, #Q8_SEL_ROW
         b       5b
 7:
         cmp     x0, #Q8K_IL8MMLA
@@ -391,12 +543,23 @@ q8_rt_init:
         tbnz    x19, #Q8_HWCAP2_I8MM_BIT, 8f
         mov     x0, #Q8K_IL16SDOT               // no i8mm: same layout family, sdot
 8:
+        tbnz    x24, #63, 81f
+        mov     x1, x24                         // forced Q4 kernel
+81:
+        mov     x21, x1
+        tbnz    x23, #63, 82f
+        mov     x0, x23                         // forced Q8 kernel
+82:
         bl      q8_kernel_set
-        mov     x0, #0
-9:
+        cmp     x0, #0
+        cset    x22, ne                         // only a forced il8mmla can fail
+        mov     x0, x21
+        bl      q4_kernel_set
+        mov     x0, x22
+        ldp     x23, x24, [sp, #48]
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
-        ldp     x29, x30, [sp], #112
+        ldp     x29, x30, [sp], #128
         ret
         .size q8_rt_init, . - q8_rt_init
 
