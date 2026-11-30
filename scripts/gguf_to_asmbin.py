@@ -4,14 +4,25 @@
   gguf_to_asmbin.py MODEL.gguf OUT.asmbin      write the .asmbin the loader's result amounts to
   gguf_to_asmbin.py MODEL.gguf --info          metadata keys, tensor types
 
-Reads a Qwen3 GGUF (container version 3; Q8_0 matrices, F32 norm vectors)
-with its own parser (python3 + numpy, no gguf package) and writes an .asmbin
-v2 with the same quantized weights (the int8 values and fp16 block scales of
-the file, moved from GGUF's 34-byte blocks to the .asmbin row layout: no
-arithmetic) and the tokenizer tables built from the file's tokens and merges
-the way export_weights.py builds them from tokenizer.json. An engine reading
-the GGUF must print the bytes it prints for this .asmbin; the tests compare
-the two.
+Reads a Qwen3 GGUF (container version 3; Q8_0, Q4_K and Q6_K matrices, F32
+norm vectors) with its own parser (python3 + numpy, no gguf package) and
+writes an .asmbin with the weights the engine runs for that file and the
+tokenizer tables built from the file's tokens and merges the way
+export_weights.py builds them from tokenizer.json. An engine reading the
+GGUF must print the bytes it prints for this .asmbin; the tests compare the
+two.
+
+  Q8_0   the int8 values and fp16 block scales, moved from GGUF's 34-byte
+         blocks to the .asmbin row layout: no arithmetic
+  Q4_K   the same 4-bit codes, 6-bit scales and mins, d and dmin, repacked
+         into the engine's Q4_K row: no arithmetic
+  Q6_K   requantized to Q8_0 (the engine has no 6-bit kernel), by the rule
+         of q6k_rows below: this changes the weights slightly
+
+An .asmbin has one weight type per projection group for all layers, so a
+file that mixes types from layer to layer (a Q4_K_M file) has no .asmbin
+form: the script says so. rows_for() still gives any tensor's engine rows,
+and dequant() the float weights the engine computes with (scripts/gguf_ref.py).
 """
 import struct
 import sys
@@ -22,7 +33,8 @@ MAGIC = b"ASML"
 HT_BITS, FIB_MULT = 19, 0x9E3779B97F4A7C15
 HT_SIZE, HT_MASK = 1 << HT_BITS, (1 << HT_BITS) - 1
 MAX_SEQ_LEN = 4096                      # export_weights.py's default
-T_F32, T_F16, T_Q8_0 = 0, 1, 8
+T_F32, T_F16, T_Q8_0, T_Q4_K, T_Q6_K = 0, 1, 8, 12, 14
+SRC_ROW = {T_Q8_0: lambda K: K // 32 * 34, T_Q4_K: lambda K: K // 256 * 144, T_Q6_K: lambda K: K // 256 * 210}
 TYPE_NAMES = {0: "F32", 1: "F16", 2: "Q4_0", 8: "Q8_0", 12: "Q4_K", 14: "Q6_K"}
 SCALARS = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 6: "<f", 7: "<?", 10: "<Q", 11: "<q", 12: "<d"}
 TOK_NORMAL, TOK_CONTROL, TOK_USER, TOK_UNUSED = 1, 3, 4, 5
@@ -130,20 +142,102 @@ def tokenizer_blob(g, vocab_size):
     return bytes(buf)
 
 
-def q8_rows(g, name, M, K):
-    """GGUF Q8_0 tensor [M rows of K] -> .asmbin rows: K int8, then K/32 fp16 scales."""
+def q8_rows(blk):
+    """[n, K/32, 34] GGUF Q8_0 blocks -> rows: K int8, then K/32 fp16 scales."""
+    n, nb, _ = blk.shape
+    return np.concatenate([blk[:, :, 2:].reshape(n, nb * 32), blk[:, :, :2].reshape(n, nb * 2)], axis=1)
+
+
+def q4k_fields(blk):
+    """[n, K/256, 144] GGUF Q4_K super-blocks -> d, dmin (uint16 bits), sc, mn [.., 8] (6 bit), codes [.., 128]."""
+    d = blk[:, :, 0:2].copy().view("<u2")[..., 0]
+    dmin = blk[:, :, 2:4].copy().view("<u2")[..., 0]
+    s12 = blk[:, :, 4:16].astype(np.uint32)
+    sc = np.empty(blk.shape[:2] + (8,), dtype=np.uint32)
+    mn = np.empty_like(sc)
+    sc[..., :4] = s12[..., 0:4] & 63
+    mn[..., :4] = s12[..., 4:8] & 63
+    sc[..., 4:] = (s12[..., 8:12] & 15) | ((s12[..., 0:4] >> 6) << 4)
+    mn[..., 4:] = (s12[..., 8:12] >> 4) | ((s12[..., 4:8] >> 6) << 4)
+    return d, dmin, sc, mn, blk[:, :, 16:]
+
+
+def q4k_rows(blk):
+    """-> the engine's Q4_K rows: all code bytes, then per super-block {d, dmin, 8 x (sc | mn << 4) low bits, u32 high bits}."""
+    n, nsb, _ = blk.shape
+    d, dmin, sc, mn, codes = q4k_fields(blk)
+    h = np.zeros((n, nsb, 16), dtype=np.uint8)
+    h[:, :, 0:2] = d[..., None].astype("<u2").view(np.uint8).reshape(n, nsb, 2)
+    h[:, :, 2:4] = dmin[..., None].astype("<u2").view(np.uint8).reshape(n, nsb, 2)
+    h[:, :, 4:12] = ((sc & 15) | ((mn & 15) << 4)).astype(np.uint8)
+    sh = np.arange(8, dtype=np.uint32) * 2
+    hb = (((sc >> 4) << sh) | ((mn >> 4) << (sh + 16))).sum(axis=-1).astype("<u4")
+    h[:, :, 12:16] = hb[..., None].view(np.uint8).reshape(n, nsb, 4)
+    return np.concatenate([codes.reshape(n, nsb * 128), h.reshape(n, nsb * 16)], axis=1)
+
+
+def q6k_ints(blk):
+    """[n, K/256, 210] GGUF Q6_K super-blocks -> v [n, K] int32 and d [n, K/256] uint16 bits: w = d * v."""
+    n, nsb, _ = blk.shape
+    ql = blk[:, :, 0:128].reshape(n, nsb, 2, 64).astype(np.int32)
+    qh = blk[:, :, 128:192].reshape(n, nsb, 2, 32).astype(np.int32)
+    sc = blk[:, :, 192:208].view(np.int8).reshape(n, nsb, 2, 8).astype(np.int32)
+    q = np.stack([(ql[..., :32] & 15) | ((qh & 3) << 4), (ql[..., 32:] & 15) | (((qh >> 2) & 3) << 4),
+                  (ql[..., :32] >> 4) | (((qh >> 4) & 3) << 4), (ql[..., 32:] >> 4) | ((qh >> 6) << 4)], axis=3) - 32
+    # strand s of a half covers weights 32 s .. 32 s + 31, sub-block scales 2 s (first 16) and 2 s + 1
+    scale = sc.reshape(n, nsb, 2, 4, 2)[..., None].repeat(16, axis=-1).reshape(n, nsb, 2, 4, 32)
+    v = (q * scale).reshape(n, nsb * 256)
+    return v, blk[:, :, 208:210].copy().view("<u2")[..., 0]
+
+
+def q6k_rows(blk):
+    """-> Q8_0 rows. Per 32 weights, m = max |v|: q8 = sign(v) * ((2 |v| 127 + m) // (2 m)),
+    scale = fp16(float32(d) * float32(m) / float32(127)); m = 0: zeros."""
+    v, dbits = q6k_ints(blk)
+    n, K = v.shape
+    vb = v.reshape(n, K // 32, 32)
+    m = np.abs(vb).max(axis=2)
+    mm = np.maximum(m, 1)[..., None]
+    q8 = (np.sign(vb) * ((2 * np.abs(vb) * 127 + mm) // (2 * mm))).astype(np.int8)
+    d = dbits.astype("<u2").view("<f2").astype(np.float32).repeat(8, axis=1)
+    sc = (d * m.astype(np.float32) / np.float32(127)).astype("<f2")
+    sc[m == 0] = 0
+    return np.concatenate([q8.reshape(n, K).view(np.uint8), sc.view(np.uint8).reshape(n, K // 16)], axis=1)
+
+
+ROWS = {T_Q8_0: q8_rows, T_Q4_K: q4k_rows, T_Q6_K: q6k_rows}
+
+
+def rows_for(g, name, M, K, r0=0, r1=None):
+    """Engine rows [r0, r1) of matrix `name` (M rows of K weights) and its engine type (0 Q8_0, 2 Q4_K)."""
     dims, t, _ = g.tensors[name]
-    if t != T_Q8_0 or dims != [K, M]:
-        raise SystemExit("%s: type %s dims %r, want Q8_0 [%d, %d]" % (name, TYPE_NAMES.get(t, t), dims, K, M))
-    out = bytearray()
-    step = max(1, (1 << 24) // (K // 32 * 34))
-    for r in range(0, M, step):
-        n = min(step, M - r)
-        off = g.data + g.tensors[name][2] + r * (K // 32 * 34)
-        blk = np.asarray(g.m[off:off + n * (K // 32 * 34)]).reshape(n, K // 32, 34)
-        rows = np.concatenate([blk[:, :, 2:].reshape(n, K), blk[:, :, :2].reshape(n, K // 16)], axis=1)
-        out += rows.tobytes()
-    return out
+    if t not in ROWS or dims != [K, M] or (t != T_Q8_0 and K % 256):
+        raise SystemExit("%s: type %s dims %r, want a matrix [%d, %d]" % (name, TYPE_NAMES.get(t, t), dims, K, M))
+    rs = SRC_ROW[t](K)
+    r1 = M if r1 is None else r1
+    off = g.data + g.tensors[name][2] + r0 * rs
+    blk = np.asarray(g.m[off:off + (r1 - r0) * rs]).reshape(r1 - r0, -1, rs // (K // (32 if t == T_Q8_0 else 256)))
+    return ROWS[t](blk), (2 if t == T_Q4_K else 0)
+
+
+def dequant(rows, wtype, K):
+    """Engine rows -> float32 [n, K]: the weights the engine computes with."""
+    n = rows.shape[0]
+    if wtype == 0:
+        q = rows[:, :K].view(np.int8).astype(np.float32).reshape(n, K // 32, 32)
+        return (q * rows[:, K:].copy().view("<f2").astype(np.float32)[..., None]).reshape(n, K)
+    nsb = K // 256
+    packed = rows[:, :K // 2].reshape(n, K // 64, 32)
+    q = np.stack([packed & 15, packed >> 4], axis=2).reshape(n, nsb, 8, 32).astype(np.float32)
+    h = rows[:, K // 2:].reshape(n, nsb, 16)
+    d = h[:, :, 0:2].copy().view("<f2").astype(np.float32)
+    dm = h[:, :, 2:4].copy().view("<f2").astype(np.float32)
+    b = h[:, :, 4:12].astype(np.uint32)
+    hb = h[:, :, 12:16].copy().view("<u4").astype(np.uint32)
+    sh = np.arange(8, dtype=np.uint32) * 2
+    sc = (b & 15) | (((hb >> sh) & 3) << 4)
+    mn = (b >> 4) | (((hb >> (sh + 16)) & 3) << 4)
+    return (q * (d * sc)[..., None] - (dm * mn)[..., None]).reshape(n, K)
 
 
 def f32_vec(g, name, n):
@@ -163,6 +257,27 @@ def convert(g, out_path):
     vocab = len(kv["tokenizer.ggml.tokens"])
     if "output.weight" in g.tensors:
         raise SystemExit("untied lm_head")
+    mats = (("attn_q", n_heads * head_dim, dim), ("attn_k", n_kv * head_dim, dim), ("attn_v", n_kv * head_dim, dim),
+            ("attn_output", dim, n_heads * head_dim), ("ffn_gate", hidden, dim), ("ffn_up", hidden, dim),
+            ("ffn_down", dim, hidden))
+    # one engine type per projection for all layers, and per fused group, or there is no .asmbin
+    q4 = []
+    for name, _, _ in mats:
+        ts = {g.tensors["blk.%d.%s.weight" % (l, name)][1] == T_Q4_K for l in range(n_layers)}
+        if len(ts) != 1:
+            raise SystemExit("%s is Q4_K in some layers only: this file has no .asmbin form" % name)
+        q4.append(ts.pop())
+    if len(set(q4[0:3])) != 1 or q4[4] != q4[5]:
+        raise SystemExit("q / k / v or gate / up differ in type: this file has no .asmbin form")
+    if g.tensors["token_embd.weight"][1] == T_Q4_K:
+        raise SystemExit("token_embd.weight is Q4_K: not supported")
+    q4_mask = sum(1 << i for i, b in enumerate(q4) if b)
+
+    def matrix(f, name, M, K):
+        step = max(4, (1 << 24) // (K + K // 16) // 4 * 4)
+        for r in range(0, M, step):
+            f.write(rows_for(g, name, M, K, r, min(M, r + step))[0].tobytes())
+
     with open(out_path, "wb") as f:
         def pad64():
             f.write(b"\0" * (-f.tell() % 64))
@@ -171,7 +286,7 @@ def convert(g, out_path):
         off_tok = pad64()
         f.write(tokenizer_blob(g, vocab))
         off_embed = pad64()
-        f.write(q8_rows(g, "token_embd.weight", vocab, dim))
+        matrix(f, "token_embd.weight", vocab, dim)
         off_layers = pad64()
         stride = 0
         for l in range(n_layers):
@@ -181,21 +296,20 @@ def convert(g, out_path):
             f.write(f32_vec(g, b + "attn_q_norm.weight", head_dim))
             f.write(f32_vec(g, b + "attn_k_norm.weight", head_dim))
             f.write(f32_vec(g, b + "ffn_norm.weight", dim))
-            for name, M, K in (("attn_q", n_heads * head_dim, dim), ("attn_k", n_kv * head_dim, dim),
-                               ("attn_v", n_kv * head_dim, dim), ("attn_output", dim, n_heads * head_dim),
-                               ("ffn_gate", hidden, dim), ("ffn_up", hidden, dim), ("ffn_down", dim, hidden)):
+            for name, M, K in mats:
                 pad64()
-                f.write(q8_rows(g, b + name + ".weight", M, K))
+                matrix(f, b + name + ".weight", M, K)
             stride = pad64() - start
         off_norm = pad64()
         f.write(f32_vec(g, "output_norm.weight", dim))
         size = pad64()
         f.seek(0)
-        f.write(struct.pack("<4sIIIIIIIIIffIIIIQQQQQQI12s", MAGIC, 2, dim, hidden, n_layers, n_heads, n_kv, head_dim,
-                            vocab, min(MAX_SEQ_LEN, kv["qwen3.context_length"]),
+        flags = 1 | 2 | 4 | ((8 | 32) if q4_mask else 0)        # tied, QK-norm, fp16 scales, Q4 layers, Q4_K
+        f.write(struct.pack("<4sIIIIIIIIIffIIIIQQQQQQI12s", MAGIC, 3 if q4_mask else 2, dim, hidden, n_layers,
+                            n_heads, n_kv, head_dim, vocab, min(MAX_SEQ_LEN, kv["qwen3.context_length"]),
                             kv["qwen3.attention.layer_norm_rms_epsilon"], kv["qwen3.rope.freq_base"],
-                            151645, 151643, HT_MASK, 1 | 2 | 4, off_tok, off_embed, off_layers, stride, off_norm,
-                            size, 0, b"\0" * 12))
+                            151645, 151643, HT_MASK, flags, off_tok, off_embed, off_layers, stride, off_norm,
+                            size, q4_mask, b"\0" * 12))
     print("wrote %s (%d bytes)" % (out_path, size))
 
 

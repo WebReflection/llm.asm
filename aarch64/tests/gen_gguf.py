@@ -15,7 +15,9 @@ that the engine must refuse, each with the line it must print:
   bad-template.gguf     another chat template
   bad-nokey.gguf        no qwen3.block_count
   bad-keytype.gguf      qwen3.embedding_length as a string
-  bad-q4k.gguf          blk.1.ffn_up.weight declared Q4_K
+  bad-q4k.gguf          blk.1.ffn_up.weight declared Q4_K (rows of 64 weights: no whole super-blocks)
+  bad-mixed.gguf        dim 256, attn_q Q4_K and attn_k Q6_K in layer 1
+  bad-embq4.gguf        dim 256, the embedding Q4_K
   bad-missing.gguf      no blk.0.attn_v.weight
   bad-shape.gguf        blk.1.attn_q.weight with other dimensions
   bad-untied.gguf       an output.weight tensor
@@ -24,6 +26,10 @@ that the engine must refuse, each with the line it must print:
   bad-cut-data.gguf     the file ends inside the tensor data
   bad-merge.gguf        a merge of a token that does not exist
   bad-specials.gguf     "user" is not token 872
+
+and three files of dim 256 with other tensor types: synth-g2-q4k.gguf (every
+projection Q4_K), synth-g3-q6k.gguf (every matrix Q6_K), synth-g4-mix.gguf
+(types changing from layer to layer, as in a Q4_K_M file).
 
 DIR/gguf.json lists them. The container is written by this script (python3 +
 numpy), in the layout of GGUF version 3: header, key / value table, tensor
@@ -38,7 +44,7 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 VOCAB = 151936
-T_F32, T_Q8_0, T_Q4_K = 0, 8, 12
+T_F32, T_Q8_0, T_Q4_K, T_Q6_K = 0, 8, 12, 14
 U32, I32, F32, BOOL, STR, ARR = 4, 5, 6, 7, 8, 9
 SPECIALS = {151643: b"<|endoftext|>", 151644: b"<|im_start|>", 151645: b"<|im_end|>"}
 USER_DEF = {151667: b"<think>", 151668: b"</think>"}
@@ -102,6 +108,27 @@ def q8_tensor(rng, M, K):
     return np.concatenate([d.view(np.uint8).reshape(M, K // 32, 2), q.view(np.uint8)], axis=2).tobytes()
 
 
+def q4k_tensor(rng, M, K):
+    """Random Q4_K super-blocks: w = d * sc * q - dmin * m with sc, m up to 63 and q up to 15."""
+    n = K // 256
+    d = (rng.uniform(0.5, 1.5, (M, n, 1)) / (63 * 8 * np.sqrt(K))).astype(np.float16)
+    dmin = (d.astype(np.float32) * rng.uniform(4, 8, (M, n, 1))).astype(np.float16)
+    rest = rng.integers(0, 256, (M, n, 140), dtype=np.uint8)
+    return np.concatenate([d.view(np.uint8).reshape(M, n, 2), dmin.view(np.uint8).reshape(M, n, 2), rest],
+                          axis=2).tobytes()
+
+
+def q6k_tensor(rng, M, K):
+    """Random Q6_K super-blocks: w = d * scale * (q - 32), scale an int8."""
+    n = K // 256
+    body = rng.integers(0, 256, (M, n, 208), dtype=np.uint8)
+    d = (rng.uniform(0.5, 1.5, (M, n, 1)) / (100 * 32 * np.sqrt(K))).astype(np.float16)
+    return np.concatenate([body, d.view(np.uint8).reshape(M, n, 2)], axis=2).tobytes()
+
+
+MAKE = {T_Q8_0: q8_tensor, T_Q4_K: q4k_tensor}
+
+
 def s(b):
     return struct.pack("<Q", len(b)) + b
 
@@ -119,8 +146,10 @@ def kv(key, t, v):
 
 def build(rng, template, version=3, arch=b"qwen3", drop_key=None, key_as_string=None, retype=None,
           drop_tensor=None, reshape=None, extra_tensor=None, bad_offset=None, bad_merge=False, user_at=872,
-          vocab=None):
-    dim, hidden, layers, heads, kv_heads, head_dim = 64, 96, 2, 2, 1, 32
+          vocab=None, shape=(64, 96, 2, 2, 1, 32), mtypes=None):
+    """mtypes: tensor name suffix (or whole name) -> GGUF type of that matrix; default Q8_0."""
+    dim, hidden, layers, heads, kv_heads, head_dim = shape
+    MAKE[T_Q6_K] = q6k_tensor
     tokens, types, merges = vocab or vocabulary(rng)
     if bad_merge:
         merges[5] = b"zz qq"
@@ -163,7 +192,10 @@ def build(rng, template, version=3, arch=b"qwen3", drop_key=None, key_as_string=
         if t == T_F32:
             data += rng.uniform(0.5, 1.5, dims[0]).astype(np.float32).tobytes()
         else:
-            data += q8_tensor(rng, dims[1], dims[0])
+            for key, ty in (mtypes or {}).items():
+                if name == key or (not key.startswith("blk.") and name.endswith("." + key)):
+                    t = ty
+            data += MAKE[t](rng, dims[1], dims[0])
         if name == retype:
             t = T_Q4_K
         if name == reshape:
@@ -220,8 +252,29 @@ def main():
         "bad-specials": (dict(user_at=873),
                          "error: GGUF tokenizer: the Qwen special tokens are not at the ids the engine uses"),
     }
-    files = {"good": ["synth-g1.gguf"], "bad": {}}
+    files = {"good": ["synth-g1.gguf"], "mixed": [], "bad": {}}
     open(os.path.join(a.out, "synth-g1.gguf"), "wb").write(good)
+    # Other tensor types, dim 256 (Q4_K and Q6_K rows are whole 256-weight super-blocks):
+    #   g2  every projection Q4_K, embedding Q8_0          (an .asmbin v3 holds the same)
+    #   g3  every matrix Q6_K, the embedding too            (requantized: an .asmbin v2)
+    #   g4  the mix of a Q4_K_M file: embedding Q6_K; attn_v and ffn_down Q6_K in layer 0,
+    #       Q4_K in layers 1 and 2; the rest Q4_K           (no .asmbin form: gguf_ref.py)
+    big = (256, 512, 3, 2, 1, 128)
+    proj = ("attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight", "ffn_gate.weight",
+            "ffn_up.weight", "ffn_down.weight")
+    for name, kind, types in (
+            ("synth-g2-q4k.gguf", "good", {p: T_Q4_K for p in proj}),
+            ("synth-g3-q6k.gguf", "good", dict({p: T_Q6_K for p in proj}, **{"token_embd.weight": T_Q6_K})),
+            ("synth-g4-mix.gguf", "mixed", dict({p: T_Q4_K for p in proj}, **{
+                "token_embd.weight": T_Q6_K, "blk.0.attn_v.weight": T_Q6_K, "blk.0.ffn_down.weight": T_Q6_K}))):
+        blob, _ = build(np.random.default_rng(a.seed + 1), template, shape=big, mtypes=types)
+        open(os.path.join(a.out, name), "wb").write(blob)
+        files[kind].append(name)
+    bad["bad-mixed"] = (dict(shape=big, mtypes=dict({p: T_Q4_K for p in proj}, **{"blk.1.attn_k.weight": T_Q6_K})),
+                        "error: GGUF tensors that the engine runs as one matrix (attn_q with attn_k, ffn_gate "
+                        "with ffn_up) have different types")
+    bad["bad-embq4"] = (dict(shape=big, mtypes={"token_embd.weight": T_Q4_K}),
+                        T + "token_embd.weight has type Q4_K, which is not supported for the embedding")
     for name, (kw, line) in bad.items():
         tpl = kw.pop("template", template)
         blob, _ = build(np.random.default_rng(a.seed), tpl, **kw)
@@ -232,7 +285,7 @@ def main():
     open(os.path.join(a.out, "bad-cut-data.gguf"), "wb").write(good[:len(good) - 4096])
     files["bad"]["bad-cut-data.gguf"] = "error: a tensor in the model header lies outside the file"
     json.dump(files, open(os.path.join(a.out, "gguf.json"), "w"), indent=1)
-    print("wrote %d files to %s (synth-g1.gguf: %d bytes)" % (2 + len(bad) + 1, a.out, len(good)))
+    print("wrote %d files to %s (synth-g1.gguf: %d bytes)" % (2 + len(bad) + 4, a.out, len(good)))
 
 
 if __name__ == "__main__":

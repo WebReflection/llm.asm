@@ -35,7 +35,8 @@ import gguf_to_asmbin  # noqa: E402
 
 PROMPTS = ["hello world", "The quick brown fox\n\njumps over the lazy dog.",
            "def f(x):\n    return x  # café ☕"]
-KERNELS = [[], ["--kernel", "r1legacy"], ["--kernel", "il16sdot"], ["--kernel", "il8mmla"]]
+KERNELS = [[], ["--kernel", "r1legacy"], ["--kernel", "il16sdot"], ["--kernel", "il8mmla"],
+           ["--kernel", "r1legacy", "--q4-kernel", "q4r1"], ["--kernel", "il16sdot", "--q4-kernel", "q4il"]]
 
 
 def run(runner, binary, model, prompt, n, t, extra, tmp, tag):
@@ -91,6 +92,14 @@ def main():
             for f in files["good"]:
                 for _ in pair(os.path.join(a.dir, f), PROMPTS, (1, 3), KERNELS, a.n):
                     pass
+            # tensor types that change from layer to layer: no .asmbin to compare with, a numpy forward pass
+            for f in files.get("mixed", []):
+                for name, binary in bins:
+                    p = subprocess.run([sys.executable, os.path.join(HERE, "..", "..", "scripts", "gguf_ref.py"),
+                                        "--gguf", os.path.join(a.dir, f), "--bin", binary, "--run", a.run,
+                                        "--threads", "2"], capture_output=True, timeout=3600)
+                    check("%s %s: logits agree with the numpy reference on the weights the loader makes" % (f, name),
+                          p.returncode == 0, (p.stdout + p.stderr).decode(errors="replace"))
             for f, line in sorted(files["bad"].items()):
                 for name, binary in bins:
                     p = subprocess.run(runner + [binary, "-m", os.path.join(a.dir, f), "-p", "hello", "-n", "2"],

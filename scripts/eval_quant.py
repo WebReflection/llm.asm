@@ -169,12 +169,12 @@ def tokenize(binp, model, text):
     return [int(x) for x in m.group(1).split(b",")]
 
 
-def asm_logits(binp, model, tokens, threads, vocab):
+def asm_logits(binp, model, tokens, threads, vocab, extra=()):
     with tempfile.NamedTemporaryFile(suffix=".f32", delete=False) as f:
         path = f.name
     try:
         subprocess.run(RUN_PREFIX + [binp, "-m", model, "--raw", "--tokens", ",".join(map(str, tokens)), "-n", "1",
-                        "-t", str(threads), "-c", str(max(256, len(tokens) + 8)), "--dump-all-logits", path],
+                        "-t", str(threads), "-c", str(max(256, len(tokens) + 8)), "--dump-all-logits", path] + list(extra),
                        capture_output=True, check=True)
         a = np.fromfile(path, dtype=np.float32)
     finally:
