@@ -792,6 +792,15 @@ test-q35-ref: $(A64_EXACT_TARGET) $(A64_FAST_TARGET) $(if $(filter x86_64,$(HOST
 		$(if $(filter x86_64,$(HOST_ARCH)),--engine "x86=$(X86_RUN) $(Q35_TARGET)") \
 		--engine "a64-exact=$(A64_RUN) $(A64_EXACT_TARGET)" --engine "a64-fast=$(A64_RUN) $(A64_FAST_TARGET)"
 
+# The two .asmbin version 3 layouts (Qwen3.5 / Qwen3 with Q4 tensors) against
+# every engine: each x86 build refuses the other layout by name, ARM runs
+# both, files that mix the two are one error line everywhere.
+.PHONY: test-v3-cross
+test-v3-cross: $(A64_EXACT_TARGET) $(A64_FAST_TARGET) $(if $(filter x86_64,$(HOST_ARCH)),$(TARGET) $(Q35_TARGET)) $(GOLDEN_E2E_DEP) $(GOLDEN_Q35_DEP)
+	$(PYTHON) $(A64_DIR)/tests/v3_cross.py --models $(GOLDEN_E2E)/models --models35 $(GOLDEN_Q35)/models \
+		$(if $(filter x86_64,$(HOST_ARCH)),--x86 $(TARGET) --x86-q35 $(Q35_TARGET) --x86-run "$(X86_RUN)") \
+		--a64 a64-exact=$(A64_EXACT_TARGET) --a64 a64-fast=$(A64_FAST_TARGET) --a64-run "$(A64_RUN)"
+
 test-q35-worker-a64: $(WORKER_BIN) $(GOLDEN_Q35_DEP)
 	$(PYTHON) $(A64_DIR)/tests/worker_test.py --arch qwen35 --bin $(WORKER_BIN) --models $(GOLDEN_Q35)/models \
 		--run "$(A64_RUN)" $(WORKER_ARGS)

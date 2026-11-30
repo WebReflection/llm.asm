@@ -15,6 +15,7 @@
 # The Q4 (.asmbin v3) kernels are covered by kernels (exact, golden vectors),
 # e2e (exact, x86 recordings), fast (fast vs exact) and q4 (fast Q4 kernels
 # against each other and the bound, --q4-kernel end to end, NUMA copy, RSS).
+# v3-cross: files that mix the two version 3 layouts are one error line.
 #
 # Not run natively: anything that needs qemu (-strace traces of
 # set_mempolicy, `-cpu neoverse-n1` to hide i8mm): those checks print SKIP
@@ -24,7 +25,7 @@ set -u
 MAKE=${MAKE:-make}
 tarball=${1:?usage: test_a64_native.sh <golden tarball> [suite ...]}
 shift
-ALL="kernels cpus e2e fast rt q4 numa tune repack-e2e tp-stress worker rss server bigfile export q35-e2e q35-fast q35-rt q35-ref q35-worker q35-server"
+ALL="kernels cpus e2e fast rt q4 numa tune repack-e2e tp-stress worker rss server bigfile export q35-e2e q35-fast q35-rt q35-ref q35-worker q35-server v3-cross"
 suites=${*:-$ALL}
 
 if [ "$(uname -m)" != aarch64 ]; then
@@ -84,6 +85,10 @@ for s in $suites; do
 	server)     t=test-server
 	            if ! command -v "${GO:-go}" >/dev/null 2>&1; then
 	                echo "SKIP  server (no Go toolchain)"; continue
+	            fi ;;
+	v3-cross)   t=test-v3-cross
+	            if [ ! -d "$dest/golden-q35" ] || [ ! -f "$dest/golden-e2e/models/bad_q4_layer_table.asmbin" ]; then
+	                echo "SKIP  v3-cross (the tarball has no golden-q35/ or no Q4 models: make golden-pack again on x86)"; continue
 	            fi ;;
 	q35-*)      # Qwen3.5 (.asmbin v3) suites: recordings and models in golden-q35/
 	            if [ ! -d "$dest/golden-q35" ]; then

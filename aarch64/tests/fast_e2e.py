@@ -32,7 +32,8 @@ byte-identical. Rules (see DESIGN.md "Exact and fast kernels"):
       weight models with the Qwen3-1.7B / 4B structure (28 / 36 layers) the
       observed worst is 0.047 * max|L|, so the bound is scaled by depth:
       tol_rel * max(1, n_layers / 12) (unchanged for models up to 12 layers,
-      x2.33 for 28 layers, x3 for 36).
+      x2.33 for 28 layers, x3 for 36). The models with Q4 weights (.asmbin
+      v3, up to 6 layers) use the same bound; worst observed 0.024 * max|L|.
    c. if stdout/stderr/dump are byte-identical to the golden: pass;
    d. otherwise the difference must be explained by a near tie. Token ids come
       from --print-tokens (cases without it are rerun with it added on both
