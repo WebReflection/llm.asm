@@ -11,12 +11,13 @@ test_export.py -- scripts/export_weights.py on fabricated checkpoints
   3. untied lm_head (tie_word_embeddings false, as in Qwen3-8B+): refused, exit 2
   4. a second shape (dim 160, hidden 608: K not a multiple of 128) single vs
      sharded
-  5. Q4 (.asmbin v3 with the v2 header): --quant q4_0 / q4_k, --embed-quant
+  5. Q4 (.asmbin v4: the v2 header with the projection mask at offset 120;
+     --q4-version 3 for the earlier header): --quant q4_0 / q4_k, --embed-quant
      q4_0, --q8-keep, --q4-search none and --imatrix on a shape whose rows
      are multiples of 256: single == sharded, header flags and mask, file
      size, the reference decoders reproduce the weights within the
-     quantization step, and (with --q4-ref, the exporter of the x86 Q4
-     branch) byte-identical files; refusals: Q4_K or Q4_0 on rows that are
+     quantization step, and (with --q4-ref, the exporter of upstream pull
+     request #64) byte-identical files; refusals: Q4_K or Q4_0 on rows that are
      not multiples of 256 / 64, fp32 scales, an imatrix of another model, an
      unknown --q8-keep group
   6. optionally (--engines X86 A64 [--run PREFIX]): both engines load the
@@ -72,7 +73,9 @@ def header(path):
     with open(path, "rb") as f:
         h = f.read(128)
     return dict(version=struct.unpack_from("<I", h, 4)[0], flags=struct.unpack_from("<I", h, 60)[0],
-                q4_mask=struct.unpack_from("<I", h, 112)[0], file_size=struct.unpack_from("<Q", h, 104)[0])
+                q4_mask=struct.unpack_from("<I", h, 112 if struct.unpack_from("<I", h, 4)[0] == 3 else 120)[0],
+                lm_head=struct.unpack_from("<Q", h, 112)[0] if struct.unpack_from("<I", h, 4)[0] != 3 else 0,
+                file_size=struct.unpack_from("<Q", h, 104)[0])
 
 
 def q4_tests(a, w):
@@ -91,17 +94,18 @@ def q4_tests(a, w):
 
     # label -> (extra args, version, flags beyond tied|qknorm|fp16 (= 7), mask)
     cases = [
-        ("q4_0", ["--quant", "q4_0"], 3, 8, 0x7F),
-        ("q4_k", ["--quant", "q4_k"], 3, 8 | 32, 0x7F),
-        ("q4_0-embed", ["--quant", "q4_0", "--embed-quant", "q4_0"], 3, 8 | 16, 0x7F),
-        ("q4_k-embed", ["--quant", "q4_k", "--embed-quant", "q4_0"], 3, 8 | 16 | 32, 0x7F),
-        ("q8-embed-q4", ["--embed-quant", "q4_0"], 3, 16, 0),
-        ("q4_0-keep-qkv-down", ["--quant", "q4_0", "--q8-keep", "qkv,down"], 3, 8, 0x38),
-        ("q4_k-keep-o-gate_up", ["--quant", "q4_k", "--q8-keep", "o,gate_up"], 3, 8 | 32, 0x47),
+        ("q4_0", ["--quant", "q4_0"], 4, 8, 0x7F),
+        ("q4_k", ["--quant", "q4_k"], 4, 8 | 32, 0x7F),
+        ("q4_0-embed", ["--quant", "q4_0", "--embed-quant", "q4_0"], 4, 8 | 16, 0x7F),
+        ("q4_k-embed", ["--quant", "q4_k", "--embed-quant", "q4_0"], 4, 8 | 16 | 32, 0x7F),
+        ("q8-embed-q4", ["--embed-quant", "q4_0"], 4, 16, 0),
+        ("q4_0-keep-qkv-down", ["--quant", "q4_0", "--q8-keep", "qkv,down"], 4, 8, 0x38),
+        ("q4_k-keep-o-gate_up", ["--quant", "q4_k", "--q8-keep", "o,gate_up"], 4, 8 | 32, 0x47),
         ("q4_0-keep-all", ["--quant", "q4_0", "--q8-keep", "qkv,o,gate_up,down"], 2, 0, 0),
-        ("q4_0-search-none", ["--quant", "q4_0", "--q4-search", "none"], 3, 8, 0x7F),
-        ("q4_0-imatrix", ["--quant", "q4_0", "--imatrix", imx], 3, 8, 0x7F),
-        ("q4_k-imatrix", ["--quant", "q4_k", "--imatrix", imx], 3, 8 | 32, 0x7F),
+        ("q4_0-search-none", ["--quant", "q4_0", "--q4-search", "none"], 4, 8, 0x7F),
+        ("q4_0-imatrix", ["--quant", "q4_0", "--imatrix", imx], 4, 8, 0x7F),
+        ("q4_k-imatrix", ["--quant", "q4_k", "--imatrix", imx], 4, 8 | 32, 0x7F),
+        ("q4_k-v3", ["--quant", "q4_k", "--q4-version", "3"], 3, 8 | 32, 0x7F),
     ]
     files = {}
     q8 = os.path.join(w, "k256-q8.asmbin")
@@ -116,18 +120,18 @@ def q4_tests(a, w):
             continue
         h = header(o1)
         check(f"{label}: header version {ver}, flags, mask 0x{mask:02x}, file size",
-              h["version"] == ver and h["flags"] == (7 | fl) and h["q4_mask"] == mask
+              h["version"] == ver and h["flags"] == (7 | fl) and h["q4_mask"] == mask and h["lm_head"] == 0
               and h["file_size"] == os.path.getsize(o1), str(h))
         if label == "q4_0-keep-all":
             check(f"{label}: identical to the Q8_0 file", same(o1, q8))
-        if a.q4_ref:
+        if a.q4_ref and ver != 3:
             o2 = os.path.join(w, f"k256-{label}-ref.asmbin")
             r2 = export(a.q4_ref, k1, o2, "fp16", *extra)
-            check(f"{label}: byte-identical to the x86 Q4 branch exporter", r2.returncode == 0 and same(o1, o2),
+            check(f"{label}: byte-identical to the exporter of upstream pull request #64", r2.returncode == 0 and same(o1, o2),
                   r2.stderr.decode()[-300:])
         files[label] = o1
     if not a.q4_ref:
-        print("SKIP comparison with the x86 Q4 branch exporter (no --q4-ref)")
+        print("SKIP comparison with the exporter of upstream pull request #64 (no --q4-ref)")
 
     # the reference decoders reproduce random weights within the quantization step
     x = (rng.standard_normal((9, 512)) * 0.05).astype(np.float32)
@@ -189,7 +193,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--work", required=True)
     ap.add_argument("--old", required=True, help="exporter before sharded support (git show <rev>:scripts/export_weights.py)")
-    ap.add_argument("--q4-ref", help="exporter of the x86 Q4 branch (git show kg/q4:scripts/export_weights.py)")
+    ap.add_argument("--q4-ref", help="exporter of upstream pull request #64 (git show COMPAT_REF:scripts/export_weights.py)")
     ap.add_argument("--engines", nargs=2, metavar=("X86", "A64"))
     ap.add_argument("--run", default="", help="prefix for the A64 binary (e.g. qemu-aarch64)")
     ap.add_argument("--old35", help="upstream exporter that introduced .asmbin v3 (git show <rev>:scripts/export_weights.py)")

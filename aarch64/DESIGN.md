@@ -1129,7 +1129,8 @@ check and counted. Observed worst case: 0.15 of the bound (A2), 0.20 (A5).
 ## The two version 3 layouts
 
 Two independent pieces of work gave the number 3 to different extensions of
-the format, and files of both exist, so neither is renumbered. Every byte
+the format, and files of both exist. Upstream has since given Q4 the number
+4 (below); version 3 Q4 files are still read. Every byte
 either exporter wrote is read unchanged; the header says which layout a file
 has.
 
@@ -1143,14 +1144,15 @@ has.
 | bytes 112..127 | u32 Q4 mask at 112, then 0 | 0 |
 | weights | Q4_0 / Q4_K layer matrices, Q8_0 or Q4_0 embedding | Q8_0 |
 
-Version 4 (upstream PR #64 from its commit 8f732c9 on) is the Q4 column
+Version 4 (upstream PR #64, head cecd4bf) is the Q4 column
 with two changes: version 4, and bytes 112..127 are a u64 0 (the place of an
 untied output head, `HDR_OFF_LM_HEAD`), the u32 Q4 mask at 120 and 4 reserved
 bytes. Both engines read it through the same code as a version 3 Q4 file
 (the mask's offset is the only difference: `HDR_Q4_MASK`,
 `HDR_Q4_MASK_V3`), and in v1, v2 and v4 refuse a non-zero value at 112 with
 the untied `lm_head` line before any other check of the header. The
-exporter writes version 4 with `--q4-version 4`; `make test-compat` holds it
+exporter writes version 4 (`--q4-version 3` for the earlier header, which
+is read for a transition only); `make test-compat` holds it
 to upstream's bytes and runs each side's files in the other side's engine,
 `make test-q4-v4-a64` compares the two headers on the ARM engines.
 

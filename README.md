@@ -55,7 +55,7 @@ Graviton5 has two NUMA nodes. Its row is against llama.cpp under `numactl --inte
 | Qwen3-0.6B | `.asmbin` v2 (default), v1 | verified on hardware (Graviton2-5, Apple M5, EPYC) |
 | Qwen3-1.7B | `.asmbin` v2 (default), v1 | verified on hardware with the real weights (Graviton2-5, Apple M5, EPYC) |
 | Qwen3-4B | `.asmbin` v2 (default), v1 | verified on hardware with the real weights (Graviton2-5, Apple M5, EPYC) |
-| Qwen3, 4-bit weights | `.asmbin` v3 with Q4_K or Q4_0 layer matrices (`--quant q4_k`, `--quant q4_0`) | real weights run on Graviton2-5 and an Apple M5; not on x86 hardware |
+| Qwen3, 4-bit weights | `.asmbin` v4 with Q4_K or Q4_0 layer matrices (`--quant q4_k`, `--quant q4_0`) | real weights run on Graviton2-5 and an Apple M5; not on x86 hardware |
 | Qwen3.5-2B | `.asmbin` v3 | real weights run on Graviton2-5, an Apple M5 and an EPYC; test suites on synthetic models only |
 | Qwen3-8B and larger | - | not supported: untied LM head |
 | Qwen3.5-4B | - | not examined |

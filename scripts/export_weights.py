@@ -733,7 +733,7 @@ Q4_GROUP_OF = ("qkv", "qkv", "qkv", "o", "gate_up", "gate_up", "down")
 
 def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_dtype: str = "fp16",
                  quant: str = "q8_0", embed_quant: str = "q8_0", q4_search: str = "rmse",
-                 q8_keep=(), imatrix=None, q4_version: int = 3):
+                 q8_keep=(), imatrix=None, q4_version: int = 4):
     t0 = time.time()
     use_fp16 = scale_dtype == "fp16"
     version = VERSION_V2 if use_fp16 else VERSION_V1
@@ -750,7 +750,7 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
     if q4_layers or q4_embed:
         if not use_fp16:
             raise ExportError("Q4 weights need --scale-dtype fp16")
-        version = VERSION_V4 if q4_version == 4 else VERSION_V3
+        version = VERSION_V3 if q4_version == 3 else VERSION_V4
         # row lengths per projection: q,k,v and gate,up read dim; o reads q_dim; down reads hidden_dim
         row_len = (c["dim"],) * 3 + (c["n_heads"] * c["head_dim"],) + (c["dim"],) * 2 + (c["hidden_dim"],)
         need = 256 if q4k else 64
@@ -1228,10 +1228,11 @@ def main():
     ap.add_argument("--max-seq-len", type=int, default=4096)
     ap.add_argument("--scale-dtype", choices=["fp16", "fp32"], default="fp16", help="Per-block Q8_0 scale dtype (fp16 -> v2 compact, fp32 -> v1 legacy)")
     ap.add_argument("--quant", choices=["q8_0", "q4_0", "q4_k"], default="q8_0",
-                    help="Weight type of the per-layer projections (q4_0 / q4_k -> .asmbin v3, or v4 with --q4-version 4)")
-    ap.add_argument("--q4-version", type=int, choices=[3, 4], default=3,
-                    help="Container version of a file with Q4 tensors: 3 (default; projection mask at header "
-                         "offset 112) or 4 (upstream's: mask at 120, offset 112 reserved for an untied output head)")
+                    help="Weight type of the per-layer projections (q4_0 / q4_k -> .asmbin v4)")
+    ap.add_argument("--q4-version", type=int, choices=[3, 4], default=4,
+                    help="Container version of a file with Q4 tensors: 4 (default, upstream's: projection mask at "
+                         "header offset 120, offset 112 reserved for an untied output head) or 3 (this tree's "
+                         "earlier files: mask at 112; upstream's engine does not load them)")
     ap.add_argument("--embed-quant", choices=["q8_0", "q4_0"], default="q8_0",
                     help="Weight type of the tied embedding / LM head")
     ap.add_argument("--q8-keep", default="",

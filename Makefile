@@ -1379,7 +1379,7 @@ EXPORT_REF ?= 47808f6
 # clone.
 EXPORT_REF35 ?= b8f5612
 .PHONY: test-export
-Q4_EXPORT_REF ?= kg/q4
+Q4_EXPORT_REF ?= $(COMPAT_REF)
 test-export: $(if $(filter x86_64,$(HOST_ARCH)),$(TARGET) $(Q35_TARGET) $(A64_EXACT_TARGET))
 	mkdir -p $(BUILD)/export-test
 	git show $(EXPORT_REF):scripts/export_weights.py > $(BUILD)/export-test/export_weights_ref.py
@@ -1401,7 +1401,7 @@ test-export: $(if $(filter x86_64,$(HOST_ARCH)),$(TARGET) $(Q35_TARGET) $(A64_EX
 # in this clone the target prints SKIP and how to fetch it:
 #   git fetch https://github.com/alesha-pro/llm.asm.git pull/64/head
 # x86-64 hosts only (upstream's engine is built and run here).
-COMPAT_REF ?= 8f732c9918d57374e6d8c91be4cc46fa71ea449e
+COMPAT_REF ?= cecd4bf95997e935b615c4cd9db12844a433a678
 COMPAT_DIR := $(BUILD)/compat
 .PHONY: test-compat
 ifeq ($(HOST_ARCH),x86_64)

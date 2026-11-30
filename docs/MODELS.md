@@ -155,13 +155,13 @@ Not done: F16 and F32 matrices and the other K formats (Q3_K, Q5_K, Q2_K), a 6-b
 |---|---|---|---|
 | v1 | `--scale-dtype fp32` | Qwen3 | fp32 block scales |
 | v2 | `--scale-dtype fp16` (the default) | Qwen3 | fp16 block scales |
-| v3, Q4 layout | `--quant q4_0` or `q4_k`, `--embed-quant q4_0` (the default for Q4 for now) | Qwen3 | the 128-byte v2 header with Q4 flags, the projection mask (u32) at offset 112, a uniform layer stride |
-| v4 | the same with `--q4-version 4` | Qwen3 | upstream's layout for Q4: the same flags and data, 0 at offset 112, the projection mask at offset 120, 124..127 reserved |
+| v4 | `--quant q4_0` or `q4_k`, `--embed-quant q4_0` | Qwen3 | upstream's layout for Q4: the 128-byte v2 header with Q4 flags, 0 at offset 112, the projection mask (u32) at offset 120, 124..127 reserved, a uniform layer stride |
+| v3, Q4 layout | the same with `--q4-version 3`; what this tree wrote for Q4 before version 4 | Qwen3 | as v4, with the projection mask at offset 112. Read for a transition only |
 | v3, Qwen3.5 layout | a Qwen3.5 checkpoint | Qwen3.5 | a 256-byte header and a per-layer descriptor table, see [scripts/ASMBIN_V3.md](../scripts/ASMBIN_V3.md) |
 
 Header offset 112 (u64) in v1, v2 and v4 is upstream's place for the file offset of an untied output head; 0 means the head is the embedding. Both engines refuse a file with another value there, with the line of an untied `lm_head`. The exporter writes 0.
 
-Version 4 is upstream's number for Q4 files: its pull request #64 (head 8f732c9, 2026-11-30, not merged when this was written) moved Q4 from version 3 to version 4 with the mask at 120, and keeps version 3 for Qwen3.5. This tree's engines read both; its exporter writes version 3 for Q4 until that pull request is merged, and with `--q4-version 4` files that are byte-identical with those of the pull request's exporter (`make test-compat`). Upstream's engine at that commit refuses a version 3 Q4 file, so a Q4 file meant for it needs `--q4-version 4`. A version 3 file becomes a version 4 file by its header alone: version 4, 0 at 112, the mask at 120.
+Version 4 is upstream's number for Q4 files: its pull request #64 (head cecd4bf, 2026-11-30, not merged when this was written) moved Q4 from version 3 to version 4 with the mask at 120, and keeps version 3 for Qwen3.5. The exporter here writes version 4, byte-identical with the files of that pull request's exporter (`make test-compat`, `make test-export`). Version 3 Q4 files, which this tree wrote until then, still load in both engines here; that is a transition and will be removed, and upstream's engine refuses them. Such a file becomes a version 4 file by its header alone: version 4, 0 at 112, the mask at 120. Should the pull request change its layout before it is merged, the exporter follows it.
 
 Version 3 names two layouts: two contributors chose the number independently, and files of both exist. The layer stride in the header (u64 at offset 88) tells them apart: 0 is the Qwen3.5 layout, any other value the Q4 layout. Files of either exporter load unchanged. The Qwen3.5 layout here is upstream's: header and layer-table offsets equal those of upstream's Qwen3.5 pull requests (#5, exporter and format document; #6, x86 kernel, head a790c9b), and `make test-export` requires the exporter's bytes.
 

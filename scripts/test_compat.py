@@ -13,16 +13,15 @@ upstream's x86 engine there (`make inference`) and then, for a Q8_0 file
 with fp16 scales (v2), one with fp32 scales (v1) and Q4_0 / Q4_K files with
 a Q8_0 and a Q4_0 embedding and with projection groups kept Q8_0 (v4):
 
-  1. the file this tree's exporter writes (Q4: --q4-version 4) is
-     byte-identical with the one upstream's exporter writes;
+  1. the file this tree's exporter writes is byte-identical with the one
+     upstream's exporter writes;
   2. upstream's file in this tree's engines (x86, and the ARM64 exact build
      with --a64) and this tree's file in upstream's engine: the same stdout
      (text, prompt and generated token ids) as upstream's engine on
      upstream's file, exit status 0, at 1 and 3 threads;
-  3. the Q4 file this tree writes by default (version 3, projection mask at
-     header offset 112) loads in this tree's engines with the output of the
-     version 4 file; upstream's engine refuses it (its line for a bad
-     header), which is why --q4-version 4 exists;
+  3. the Q4 file this tree wrote before version 4 (--q4-version 3: version 3,
+     projection mask at header offset 112) loads in this tree's engines with
+     the output of the version 4 file; upstream's engine refuses it;
   4. a file with a non-zero output head offset (header offset 112) is
      refused by this tree's engines with the untied lm_head line.
 """
@@ -77,7 +76,7 @@ def main():
         q4 = bool(extra)
         fu, fo = os.path.join(w, label + "-upstream.asmbin"), os.path.join(w, label + "-ours.asmbin")
         ru = te.export(up_export, ck, fu, scale, *extra)
-        ro = te.export(te.EXPORT, ck, fo, scale, *(extra + (["--q4-version", "4"] if q4 else [])))
+        ro = te.export(te.EXPORT, ck, fo, scale, *extra)
         ok = ru.returncode == 0 and ro.returncode == 0
         te.check(f"{label}: both exporters succeed", ok, (ru.stderr + ro.stderr).decode()[-400:])
         if not ok:
@@ -96,10 +95,10 @@ def main():
                          got[:2] == want[:2], got[2].decode(errors="replace")[-300:])
         if q4:
             f3 = os.path.join(w, label + "-ours-v3.asmbin")
-            r3 = te.export(te.EXPORT, ck, f3, scale, *extra)
+            r3 = te.export(te.EXPORT, ck, f3, scale, *(extra + ["--q4-version", "3"]))
             h3, h4 = open(f3, "rb").read(), open(fo, "rb").read()
             mask = struct.unpack_from("<I", h4, 120)[0]
-            te.check(f"{label}: the default export is version 3 with the mask at 112, otherwise the version 4 bytes",
+            te.check(f"{label}: --q4-version 3 is version 3 with the mask at 112, otherwise the version 4 bytes",
                      r3.returncode == 0 and struct.unpack_from("<I", h3, 4)[0] == 3
                      and h3[112:128] == struct.pack("<I12s", mask, b"") and h3[8:112] == h4[8:112]
                      and h3[128:] == h4[128:])
