@@ -153,10 +153,41 @@
         .equ    G_TX_TAGS,      368             // free buffer numbers, 64 bytes each
         .equ    G_RX_TAGS,      432
         .equ    G_RUNG,         496             // place of the running format in gv_order
-        .equ    G_SIZE,         504
+        .equ    G_TX_MISS,      504             // DQO: buffers whose packet took the device's slow path
+        .equ    G_TX_GEN,       512             // DQO: use count of each TX buffer (16 bits each), part of its tag
+        .equ    G_TX_AT,        640             // when each TX buffer was last handed over (ns)
+        .equ    G_SIZE,         1152
+        // counters (gvnic_stat, 8 bytes each; never reset)
+        .equ    ST_RX,          0               // frames handed to the stack
+        .equ    ST_RX_ERROR,    1               // receive completions dropped: marked as an error
+        .equ    ST_RX_MULTI,    2               //   part of a frame in several buffers
+        .equ    ST_RX_LENGTH,   3               //   a length no buffer has
+        .equ    ST_RX_UNKNOWN,  4               //   naming no buffer the device holds
+        .equ    ST_TX,          5               // frames queued
+        .equ    ST_TX_REFUSED,  6               // frames refused (no free buffer, card down)
+        .equ    ST_TX_STALE,    7               // DQO TX completions for a buffer not in that use
+        .equ    ST_TX_MISS,     8               // DQO miss completions
+        .equ    ST_TX_REINJECT, 9               // buffers taken back 1 s after a miss with no end
+        .equ    ST_TX_LOST,     10              // buffers taken back after 5 s without a completion
+        .equ    ST_REARM,       11              // DQO interrupt re-arms
+        .equ    ST_RESTART,     12              // restarts after a reset by the host
+        .equ    ST_TX_OTHER,    13              // DQO TX completions of other types
+        .equ    ST_COUNT,       14
+        .equ    TX_REINJECT_NS, 1000000000      // [dqo] GVE_REINJECT_COMPL_TIMEOUT
+        .equ    TX_LOST_NS,     5000000000
 
         .text
-        .global gvnic_probe, gvnic_start, gvnic_tx, gvnic_rx, gvnic_retry, gvnic_mac, g_gv
+        .global gvnic_probe, gvnic_start, gvnic_tx, gvnic_rx, gvnic_retry, gvnic_json, gvnic_mac, g_gv
+        .global gvnic_stat
+
+// STAT n: count one. Clobbers x6, x7.
+.macro  STAT n
+        adrp    x7, gvnic_stat
+        add     x7, x7, :lo12:gvnic_stat
+        ldr     x6, [x7, #8 * \n]
+        add     x6, x6, #1
+        str     x6, [x7, #8 * \n]
+.endm
 
 // TRACE "text", reg: when trace=1, print "gvnic: text <hex>"
 .macro  TRACE text, reg
@@ -662,6 +693,7 @@ gv_up:  ENTER
         stp     xzr, xzr, [x0]                  // TX: prod, cons
         str     xzr, [x19, #G_TX_DONE]
         str     xzr, [x19, #G_TX_BUSY]
+        str     xzr, [x19, #G_TX_MISS]
         add     x0, x19, #G_RX_PROD
         stp     xzr, xzr, [x0]
         str     xzr, [x19, #G_RX_DONE]
@@ -1025,17 +1057,40 @@ gv_reap:
         dmb     ish
         add     x12, x12, #1
         ubfx    w15, w15, #3, #3                // type
-        sub     w15, w15, #2
+        ldrh    w16, [x14, #2]                  // tag
+        mov     w5, #0                          // 1: a miss, not the end of the packet
         cmp     w15, #1
-        b.hi    3b
-        ldrh    w15, [x14, #2]                  // tag = buffer number
+        cset    w5, eq
+        b.eq    4f
+        sub     w9, w15, #2
+        cmp     w9, #1
+        b.ls    31f
+        STAT    ST_TX_OTHER
+        b       3b
+31:     tbz     w16, #15, 4f
+        cmp     w15, #2                         // a packet completion with the miss bit in the tag
+        cset    w5, eq
+        and     w16, w16, #0x7FFF
+4:      and     x15, x16, #63                   // buffer number
         cmp     x15, x17
-        b.hs    3b
+        b.hs    5f
         ldr     x9, [x19, #G_TX_BUSY]
         mov     x13, #1
         lsl     x13, x13, x15
         tst     x9, x13
-        b.eq    3b                              // not one the device holds
+        b.eq    5f                              // not one the device holds
+        add     x14, x19, #G_TX_GEN
+        ldrh    w14, [x14, x15, lsl #1]
+        cmp     w14, w16, lsr #6
+        b.ne    5f                              // an earlier use of the buffer
+        ldr     x14, [x19, #G_TX_MISS]
+        cbz     w5, 41f
+        orr     x14, x14, x13
+        str     x14, [x19, #G_TX_MISS]
+        STAT    ST_TX_MISS
+        b       3b
+41:     bic     x14, x14, x13
+        str     x14, [x19, #G_TX_MISS]
         bic     x9, x9, x13
         str     x9, [x19, #G_TX_BUSY]
         ldr     x9, [x19, #G_TX_CONS]
@@ -1046,8 +1101,56 @@ gv_reap:
         add     x9, x9, #1
         str     x9, [x19, #G_TX_CONS]
         b       3b
+5:      STAT    ST_TX_STALE
+        b       3b
 9:      str     x12, [x19, #G_TX_DONE]
         ret
+
+// gv_tx_expire(x0 = now): DQO. A buffer whose packet took the slow path and
+// got no second completion within TX_REINJECT_NS (Linux waits that long too,
+// [dqo] GVE_REINJECT_COMPL_TIMEOUT), or that got none at all within
+// TX_LOST_NS, is taken back. Its use count is part of the tag, so a
+// completion that still comes is told apart. Leaf; clobbers x6, x7, x9-x17.
+gv_tx_expire:
+        ldr     x17, [x19, #G_TX_FILL]
+        mov     x15, #0
+1:      cmp     x15, x17
+        b.hs    9f
+        ldr     x9, [x19, #G_TX_BUSY]
+        mov     x13, #1
+        lsl     x13, x13, x15
+        tst     x9, x13
+        b.eq    8f
+        add     x14, x19, #G_TX_AT
+        ldr     x14, [x14, x15, lsl #3]
+        sub     x14, x0, x14                    // age
+        ldr     x10, [x19, #G_TX_MISS]
+        ldr     x11, =TX_LOST_NS
+        cmp     x14, x11
+        b.hs    3f
+        tst     x10, x13
+        b.eq    8f
+        ldr     x11, =TX_REINJECT_NS
+        cmp     x14, x11
+        b.lo    8f
+        STAT    ST_TX_REINJECT
+        b       4f
+3:      STAT    ST_TX_LOST
+4:      bic     x10, x10, x13
+        str     x10, [x19, #G_TX_MISS]
+        bic     x9, x9, x13
+        str     x9, [x19, #G_TX_BUSY]
+        ldr     x9, [x19, #G_TX_CONS]
+        sub     x13, x17, #1
+        and     x13, x9, x13
+        add     x14, x19, #G_TX_TAGS
+        strb    w15, [x14, x13]
+        add     x9, x9, #1
+        str     x9, [x19, #G_TX_CONS]
+8:      add     x15, x15, #1
+        b       1b
+9:      ret
+        .ltorg
 
 // ----------------------------------------------------------------------------
 // gvnic_tx(x0 = frame, x1 = length) -> x0 = 0 queued, 1 dropped
@@ -1105,6 +1208,10 @@ gvnic_tx:
         mov     x1, x20
         mov     x2, x21
         bl      k_memcpy
+        bl      plat_clock_ns
+        add     x9, x19, #G_TX_AT
+        str     x0, [x9, x23, lsl #3]
+        STAT    ST_TX
         ldr     x9, [x19, #G_TX_N]
         sub     x24, x9, #1                     // ring mask
         and     x9, x22, x24
@@ -1127,7 +1234,13 @@ gvnic_tx:
 4:      str     x11, [x10]
         mov     w9, #0x2C                       // dtype 0x0c, end of packet
         str     w9, [x10, #8]
-        strh    w23, [x10, #12]
+        add     x9, x19, #G_TX_GEN              // tag: buffer number, and which use of it
+        ldrh    w12, [x9, x23, lsl #1]
+        add     w12, w12, #1
+        and     w12, w12, #0x1FF
+        strh    w12, [x9, x23, lsl #1]
+        orr     w12, w23, w12, lsl #6
+        strh    w12, [x10, #12]
         strh    w21, [x10, #14]
         ldr     x9, [x19, #G_TX_BUSY]
         mov     x11, #1
@@ -1141,7 +1254,8 @@ gvnic_tx:
         bl      gv_wr32
         mov     x0, #0
         b       9f
-8:      mov     x0, #1
+8:      STAT    ST_TX_REFUSED
+        mov     x0, #1
 9:      ldp     x19, x20, [sp, #16]
         ldp     x21, x22, [sp, #32]
         ldp     x23, x24, [sp, #48]
@@ -1173,6 +1287,7 @@ gvnic_rx:
         str     x25, [sp, #64]
         ADRL    x19, g_gv
         mov     x20, x0
+        str     xzr, [sp, #72]                  // looked again after a re-arm
         ldr     x9, [x19, #G_UP]
         cbz     x9, .Lr_idle
         mov     w25, #64                        // completions looked at per call
@@ -1227,12 +1342,12 @@ gvnic_rx:
         ldrb    w16, [x12, #8]
         ldr     x14, [x19, #G_RX_FILL]
         cmp     x24, x14
-        b.hs    .Lr_drop                        // not a buffer of ours
+        b.hs    .Lr_unknown                     // not a buffer of ours
         ldr     x9, [x19, #G_RX_BUSY]
         mov     x15, #1
         lsl     x15, x15, x24
         tst     x9, x15
-        b.eq    .Lr_drop                        // not one the device holds
+        b.eq    .Lr_unknown                     // not one the device holds
         bic     x9, x9, x15
         str     x9, [x19, #G_RX_BUSY]
         ldr     x9, [x19, #G_RX_CONS]
@@ -1252,13 +1367,17 @@ gvnic_rx:
         // x24 = buffer, w14 = more buffers follow, w15 = error
         ldr     x9, [x19, #G_RX_SKIP]
         str     x14, [x19, #G_RX_SKIP]
+        mov     w0, #ST_RX_ERROR
+        cbnz    w15, .Lr_note
         orr     w9, w9, w14
-        orr     w9, w9, w15
-        cbnz    w9, .Lr_drop
+        mov     w0, #ST_RX_MULTI
+        cbnz    w9, .Lr_note
+        mov     w0, #ST_RX_LENGTH
         cmp     w22, #BUF_SIZE
-        b.hi    .Lr_drop
-        subs    x22, x22, x21
-        b.ls    .Lr_drop
+        b.hi    .Lr_note
+        cmp     x22, x21
+        b.ls    .Lr_note
+        sub     x22, x22, x21
         ldr     x1, [x19, #G_RX_BUFS]
         add     x1, x1, x24, lsl #11
         add     x1, x1, x21
@@ -1266,8 +1385,15 @@ gvnic_rx:
         mov     x2, x22
         bl      k_memcpy
         bl      gv_refill
+        STAT    ST_RX
         mov     x0, x22
         b       9f
+.Lr_unknown:
+        mov     w0, #ST_RX_UNKNOWN
+        mov     x22, x24
+.Lr_note:
+        mov     x1, x22                         // bytes, or the buffer number
+        bl      gv_note
 .Lr_drop:
         subs    w25, w25, #1
         b.ne    .Lr_next
@@ -1288,6 +1414,13 @@ gvnic_rx:
         add     x9, x21, x9
         str     x9, [x19, #G_REARM_AT]
         bl      gv_rearm
+        STAT    ST_REARM
+        ldr     x9, [sp, #72]                   // the device may write completions out as
+        cbnz    x9, 2f                          // it is re-armed: look once more
+        mov     x9, #1
+        str     x9, [sp, #72]
+        mov     w25, #64
+        b       .Lr_next
 2:      ldr     x9, [x19, #G_WD_AT]
         cmp     x21, x9
         b.lo    3f
@@ -1317,7 +1450,13 @@ gv_watch:
         str     x9, [x19, #G_WD_AT]
         ldr     x9, [x19, #G_UP]
         cbz     x9, 1f
-        mov     w0, #R_ADMIN_PFN
+        ldr     x9, [x19, #G_MODE]
+        tbz     x9, #1, 0f
+        str     x0, [sp, #-16]!
+        bl      gv_reap                         // what has completed is not expired
+        ldr     x0, [sp], #16
+        bl      gv_tx_expire
+0:      mov     w0, #R_ADMIN_PFN
         bl      gv_crd
         cbnz    w0, 9f
         str     xzr, [x19, #G_UP]
@@ -1334,6 +1473,7 @@ gv_watch:
         bl      gv_up
         cbnz    x0, 2f
         str     xzr, [x19, #G_RETRIES]
+        STAT    ST_RESTART
         KPUTS   "gvnic: up again\n"
         b       9f
 2:      ldr     x9, [x19, #G_RETRIES]
@@ -1344,6 +1484,81 @@ gv_watch:
         ret
         .size gv_watch, . - gv_watch
         .ltorg
+
+// gv_note(w0 = ST_RX_* counter, x1 = value): count a dropped receive
+// completion; the first four of each kind are said on the console
+gv_note:
+        stp     x29, x30, [sp, #-32]!
+        mov     x29, sp
+        stp     x19, x20, [sp, #16]
+        mov     w19, w0
+        mov     x20, x1
+        ADRL    x9, gvnic_stat
+        ldr     x10, [x9, x19, lsl #3]
+        add     x10, x10, #1
+        str     x10, [x9, x19, lsl #3]
+        cmp     x10, #4
+        b.hi    1f
+        KPUTS   "gvnic: receive completion dropped: "
+        ADRL    x9, gv_stat_names
+        ldr     x0, [x9, x19, lsl #3]
+        bl      kputs
+        KPUTS   ", value "
+        mov     x0, x20
+        bl      kputx
+        KPUTS   "\n"
+1:      ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #32
+        ret
+
+// ----------------------------------------------------------------------------
+// gvnic_json(): NIC interface entry: append ,"queue_format":"..",<counters>
+// to the HTTP body buffer (ob_* of http.s), for /v1/internal/boot
+// ----------------------------------------------------------------------------
+        .type gvnic_json, %function
+gvnic_json:
+        stp     x29, x30, [sp, #-48]!
+        mov     x29, sp
+        stp     x19, x20, [sp, #16]
+        str     x21, [sp, #32]
+        ADRL    x19, g_gv
+        ADRL    x0, s_j_format
+        bl      ob_s
+        ldr     x9, [x19, #G_MODE]
+        ADRL    x10, gv_names
+        ldr     x0, [x10, x9, lsl #3]
+        bl      ob_s
+        ADRL    x0, s_j_flight
+        bl      ob_s
+        ldr     x0, [x19, #G_TX_PROD]
+        ldr     x9, [x19, #G_TX_CONS]
+        sub     x0, x0, x9
+        bl      ob_u
+        ADRL    x0, s_j_rxout
+        bl      ob_s
+        ldr     x0, [x19, #G_RX_PROD]
+        ldr     x9, [x19, #G_RX_CONS]
+        sub     x0, x0, x9
+        bl      ob_u
+        mov     x20, #0
+1:      ADRL    x0, s_j_comma
+        bl      ob_s
+        ADRL    x9, gv_stat_names
+        ldr     x0, [x9, x20, lsl #3]
+        bl      ob_s
+        ADRL    x0, s_j_colon
+        bl      ob_s
+        ADRL    x9, gvnic_stat
+        ldr     x0, [x9, x20, lsl #3]
+        bl      ob_u
+        add     x20, x20, #1
+        cmp     x20, #ST_COUNT
+        b.lo    1b
+        ldp     x19, x20, [sp, #16]
+        ldr     x21, [sp, #32]
+        ldp     x29, x30, [sp], #48
+        ret
+        .size gvnic_json, . - gvnic_json
 
 // ----------------------------------------------------------------------------
 // gv_ladder(x0 = first rung of gv_order to try) -> 0 with queues running, 1
@@ -1720,6 +1935,7 @@ gvnic_probe:
         .section .rodata
         .balign 8
 gv_names:       .quad s_m0, s_m1, s_m2, s_m3    // by mode
+gv_stat_names:  .quad s_st0, s_st1, s_st2, s_st3, s_st4, s_st5, s_st6, s_st7, s_st8, s_st9, s_st10, s_st11, s_st12, s_st13
 gv_order:       .byte OPT_GQI_QPL, MODE_QPL, OPT_GQI_RDA, 0
                 .byte OPT_DQO_QPL, MODE_DQO | MODE_QPL, OPT_DQO_RDA, MODE_DQO
         .balign 2
@@ -1728,6 +1944,25 @@ s_m0:           .asciz "GQI-RDA"
 s_m1:           .asciz "GQI-QPL"
 s_m2:           .asciz "DQO-RDA"
 s_m3:           .asciz "DQO-QPL"
+s_st0:          .asciz "rx_frames"
+s_st1:          .asciz "rx_dropped_error"
+s_st2:          .asciz "rx_dropped_several_buffers"
+s_st3:          .asciz "rx_dropped_length"
+s_st4:          .asciz "rx_dropped_unknown_buffer"
+s_st5:          .asciz "tx_frames"
+s_st6:          .asciz "tx_refused"
+s_st7:          .asciz "tx_stale_completions"
+s_st8:          .asciz "tx_miss_completions"
+s_st9:          .asciz "tx_taken_back_after_miss"
+s_st10:         .asciz "tx_taken_back_no_completion"
+s_st11:         .asciz "interrupt_rearms"
+s_st12:         .asciz "restarts_after_host_reset"
+s_st13:         .asciz "tx_other_completions"
+s_j_format:     .asciz ",\"queue_format\":\""
+s_j_flight:     .asciz "\",\"tx_in_flight\":"
+s_j_rxout:      .asciz ",\"rx_buffers_offered\":"
+s_j_comma:      .asciz ",\""
+s_j_colon:      .asciz "\":"
 s_gvnic:        .asciz "gvnic: "
 s_sp:           .asciz " "
 s_nl:           .asciz "\n"
@@ -1740,4 +1975,5 @@ s_d_rsp:        .asciz "admin command as answered"
         .bss
         .balign 16
 gvnic_mac:      .skip 8
+gvnic_stat:     .skip 8 * ST_COUNT
 g_gv:           .skip G_SIZE

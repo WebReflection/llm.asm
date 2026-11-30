@@ -43,6 +43,9 @@
         .equ    REC_TXC,        12              // TX completion written: DQO u32 tag, u32 type; GQI u32 counter, 0
         .equ    REC_RXC,        13              // RX completion written: u32 tag (GQI: slot), u32 kind
         .equ    REC_DESC,       14              // device descriptor as answered
+        .equ    REC_STATS,      15              // the driver's counters (gvnic_stat) at the end
+        .equ    NSTATS,         14
+        .equ    STAGE_MAX,      64
         .equ    IDX_IRQ0,       3               // doorbell indices the model hands out
         .equ    IDX_IRQ1,       5
         .equ    IDX_TX,         8
@@ -82,7 +85,7 @@
         .global _start
         .global gv_rd32, gv_wr32, gv_wr16
         .global plat_alloc, plat_clock_ns, kputs, kputx, kputu, kputc
-        .global g_nic_trace, g_nic_mtu, g_cfg
+        .global g_nic_trace, g_nic_mtu, g_cfg, ob_s, ob_u, ob_c
         .global pci_find, pci_bdf, pci_enable, pci_bar, pci_bar_size, smmu_bypass, acpi_find
 
 // ---- log ---------------------------------------------------------------------
@@ -174,6 +177,9 @@ kputc:  sub     sp, sp, #16
         ret
 
 // ---- PCI and ACPI as gvnic_probe sees them -------------------------------------
+ob_s:                                           // HTTP body buffer: not in this test
+ob_u:
+ob_c:   ret
 pci_find:                                       // (w0 = vendor, x1 = ids) -> configuration space
         LDG     x9, m_flags
         tst     x9, #F_NODEV
@@ -329,7 +335,28 @@ gv_wr32:
         bl      mock_admin
         b       2b
 .Ldoorbell:
-        cmp     w20, #IDX_TX * 4
+        // DQO: completions are written out when the queue's interrupt is
+        // asserted, which needs it re-armed (as iPXE found); or when enough
+        // of them wait (128 bytes)
+        cmp     w21, #0x19
+        b.ne    2f
+        cmp     w20, #IDX_IRQ0 * 4
+        b.ne    1f
+        mov     x9, #1
+        STG     x9, m_armed0
+        LDG     x9, m_hold
+        cbnz    x9, .Lw_ret
+        LDG     x9, m_ntxpend
+        cbz     x9, .Lw_ret
+        bl      mock_tx_flush
+        b       .Lw_ret
+1:      cmp     w20, #IDX_IRQ1 * 4
+        b.ne    2f
+        mov     x9, #1
+        STG     x9, m_armed1
+        bl      rx_flush
+        b       .Lw_ret
+2:      cmp     w20, #IDX_TX * 4
         b.ne    3f
         mov     w0, w21
         bl      mock_tx_doorbell
@@ -352,6 +379,9 @@ mock_clear:
         STG     xzr, m_ntxpend
         STG     xzr, m_nposted
         STG     xzr, m_format
+        STG     xzr, m_nstage
+        STG     xzr, m_armed0
+        STG     xzr, m_armed1
         ret
 
 // find_qpl(w0 = id) -> x0 = entry or 0. Clobbers x9-x11.
@@ -821,11 +851,20 @@ mock_tx_doorbell:
         mov     w0, #2
         orr     w1, w24, #0x8000
         bl      tx_cmpl
+        mov     w0, #2                          // and one for the buffer's use before this
+        sub     w1, w24, #0x40
+        and     w1, w1, #0x7FFF
+        bl      tx_cmpl
         b       4b
 6:      STG     x21, m_tx_head
         LDG     x9, m_hold
         cbnz    x9, 9f
-        bl      mock_tx_flush
+        LDG     x9, m_armed0                    // not re-armed: they wait, up to 16 of them
+        cbnz    x9, 7f
+        LDG     x9, m_ntxpend
+        cmp     x9, #16
+        b.lo    9f
+7:      bl      mock_tx_flush
 9:      LEAVE
         .size mock_tx_doorbell, . - mock_tx_doorbell
 
@@ -849,6 +888,7 @@ mock_tx_flush:
         b       9f
 1:      LDG     x19, m_ntxpend
         cbz     x19, 9f
+        STG     xzr, m_armed0                   // the interrupt is asserted: masked until re-armed
         mov     x20, #0
 2:      mov     x9, x20                         // which pending packet
         LDG     x10, m_reverse
@@ -860,7 +900,45 @@ mock_tx_flush:
         LDG     x22, m_nproper
         LDG     x9, m_noise
         cbz     x9, 4f
-        mov     x9, #3
+        // packets the device never finishes: every 7th gets a miss
+        // completion and nothing more, every 11th nothing at all; time then
+        // passes (2 s, 6 s) and the driver must take the buffer back. A
+        // completion for one of them arrives late, when the buffer may be
+        // in another use.
+        mov     x9, #7
+        udiv    x10, x22, x9
+        msub    x10, x10, x9, x22
+        cmp     x10, #3
+        b.ne    31f
+        mov     w0, #1
+        mov     w1, w21
+        bl      tx_cmpl
+        ldr     x23, =2000000000
+        b       32f
+31:     cmp     x10, #6
+        b.ne    33f
+        LDG     x9, m_late
+        cbz     x9, 33f
+        mov     w0, #3
+        mov     w1, w9
+        bl      tx_cmpl
+        STG     xzr, m_late
+33:     mov     x9, #11
+        udiv    x10, x22, x9
+        msub    x10, x10, x9, x22
+        cmp     x10, #5
+        b.ne    34f
+        ldr     x23, =6000000000
+32:     LDG     x9, m_clock
+        add     x9, x9, x23
+        STG     x9, m_clock
+        STG     x21, m_late
+        mov     w0, #REC_TXC
+        mov     w1, w21
+        mov     w2, #9                          // 9: the model will not complete this one
+        bl      rec2
+        b       5f
+34:     mov     x9, #3
         udiv    x10, x22, x9
         msub    x10, x10, x9, x22
         cbnz    x10, 4f
@@ -871,7 +949,7 @@ mock_tx_flush:
         mov     w1, w21
         bl      tx_cmpl
         mov     w0, #2                          // a tag that is no buffer
-        mov     w1, #999
+        mov     w1, #0x7FF
         bl      tx_cmpl
         mov     w0, #2                          // miss, marked in the tag
         orr     w1, w21, #0x8000
@@ -1101,19 +1179,18 @@ rx_put: ENTER
         mov     x1, x19
         mov     x2, x20
         bl      k_memcpy
-3:      LDG     x23, m_rxc
-        sub     x9, x22, #1
-        and     x9, x23, x9
-        LDG     x10, m_rxcmpl
-        add     x26, x10, x9, lsl #5
-        stp     xzr, xzr, [x26, #8]
-        str     xzr, [x26, #24]
+3:      LDG     x23, m_nstage                   // the completion waits in the device
+        cmp     x23, #STAGE_MAX
+        b.hs    .Lp_none
+        ADRL    x10, m_stage
+        add     x26, x10, x23, lsl #5
+        stp     xzr, xzr, [x26]
+        stp     xzr, xzr, [x26, #16]
         mov     w9, #1                          // rxdid
         cmp     w21, #1
         b.ne    4f
         orr     w9, w9, #0x0400                 // rx_error
 4:      strh    w9, [x26]
-        strh    wzr, [x26, #2]
         mov     w9, #3                          // descriptor done, end of packet
         cmp     w21, #5
         b.ne    5f
@@ -1124,19 +1201,18 @@ rx_put: ENTER
         cmp     w21, #4
         b.ne    6f
         mov     x25, #3000
-6:      udiv    x9, x23, x22
-        mvn     w9, w9
-        and     w9, w9, #1                      // generation
-        orr     w25, w25, w9, lsl #14
-        strh    wzr, [x26, #6]
-        dmb     ish
-        strh    w25, [x26, #4]
+6:      strh    w25, [x26, #4]
         add     x23, x23, #1
-        STG     x23, m_rxc
+        STG     x23, m_nstage
         mov     w0, #REC_RXC
         mov     w1, w24
         mov     w2, w21
         bl      rec2
+        LDG     x9, m_armed1                    // written out if re-armed, or when four wait
+        cbnz    x9, 7f
+        cmp     x23, #4
+        b.lo    9f
+7:      bl      rx_flush
         b       9f
 .Lp_none:
         mov     w0, #REC_RESULT
@@ -1145,6 +1221,37 @@ rx_put: ENTER
         bl      rec2
 9:      LEAVE
         .size rx_put, . - rx_put
+
+// rx_flush: DQO: the waiting RX completions go to the ring, generation bit
+// set; the interrupt is then masked until re-armed. Clobbers x9-x16.
+rx_flush:
+        LDG     x9, m_nstage
+        cbz     x9, 3f
+        STG     xzr, m_armed1
+        ADRL    x10, m_stage
+        LDG     x11, m_rxc
+        LDG     x12, m_rxn
+        LDG     x13, m_rxcmpl
+1:      sub     x14, x12, #1
+        and     x14, x11, x14
+        add     x14, x13, x14, lsl #5
+        ldp     x15, x16, [x10, #16]
+        stp     x15, x16, [x14, #16]
+        ldr     x15, [x10, #8]
+        str     x15, [x14, #8]
+        ldr     x15, [x10], #32
+        udiv    x16, x11, x12
+        mvn     w16, w16
+        and     x16, x16, #1                    // generation
+        orr     x15, x15, x16, lsl #46          // bit 14 of the word at +4
+        dmb     ish
+        str     x15, [x14]
+        add     x11, x11, #1
+        subs    x9, x9, #1
+        b.ne    1b
+        STG     x11, m_rxc
+        STG     xzr, m_nstage
+3:      ret
 
 // ---- the test ----------------------------------------------------------------
 // t_send(x23 = frame number, x24 = length, w25 = result id)
@@ -1402,7 +1509,11 @@ _start: ldr     x19, [sp]                       // argc
         mov     w25, #22                        // 22: gvnic_tx after the restart
         bl      t_traffic
 
-.Lout:  ADRL    x1, m_log
+.Lout:  mov     w0, #REC_STATS
+        ADRL    x1, gvnic_stat
+        mov     x2, #8 * NSTATS
+        bl      rec
+        ADRL    x1, m_log
         LDG     x2, m_logp
         sub     x2, x2, x1
 10:     cbz     x2, 11f
@@ -1548,6 +1659,11 @@ m_rxc:          .quad 0                         // DQO RX completions written
 m_rx_pidx:      .quad 0                         // DQO: next descriptor to look at
 m_nposted:      .quad 0
 m_inj:          .quad 0
+m_nstage:       .quad 0                         // DQO RX completions not yet written out
+m_armed0:       .quad 0                         // TX, RX interrupt re-armed since it was last asserted
+m_armed1:       .quad 0
+m_late:         .quad 0                         // tag of a packet the model did not complete
+m_stage:        .skip 32 * STAGE_MAX
 m_txpend:       .skip 2 * 256
 m_posted:       .skip 16 * POSTED_MAX           // tag, address
 m_qpl:          .skip 2 * QPL_ENTRY

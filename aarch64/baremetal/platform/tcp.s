@@ -265,7 +265,10 @@ tcp_input:
         bl      inet_sum
         mov     w9, #0xFFFF
         cmp     w0, w9
-        b.ne    .Lti_ret
+        b.eq    0f
+        NSTAT   NS_TCP_SUM
+        b       .Lti_ret
+0:
         ldrb    w24, [x22, #12]
         lsr     w24, w24, #4
         lsl     w24, w24, #2                    // header length
@@ -318,8 +321,10 @@ tcp_input:
         add     x9, x9, #1
         cmp     x9, #TCP_MAX_CONN
         b.lo    3b
+        NSTAT   NS_TCP_FULL
         b       .Lti_ret                        // table full: the client will retry
-4:      ldp     x13, x14, [x19, #T_RX]          // keep the buffers
+4:      NSTAT   NS_TCP_ACCEPT
+        ldp     x13, x14, [x19, #T_RX]          // keep the buffers
         ldr     x15, [x19, #T_TX]
         stp     xzr, xzr, [x19, #0]
         stp     xzr, xzr, [x19, #16]
@@ -401,6 +406,7 @@ tcp_input:
         b       .Lti_ret
 
 .Lti_refuse:                                    // RST for a segment nobody owns
+        NSTAT   NS_TCP_NOCONN
         ADRL    x19, g_tcp_scratch              // a throwaway record for tcp_xmit
         ldr     w9, [x21, #12]
         str     w9, [x19, #T_PEER_IP]

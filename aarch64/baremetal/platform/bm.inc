@@ -183,7 +183,23 @@
 .equ    NICD_MAC,       24
 .equ    NICD_NAME,      32
 .equ    NICD_RETRY,     40              // or 0
-.equ    NICD_SIZE,      48
+.equ    NICD_JSON,      48              // or 0: appends the driver's own counters
+.equ    NICD_SIZE,      56
+// counters of the network stack (g_net_stat, nic.s), 8 bytes each
+.equ    NS_SEND_REFUSED, 0              // the card took no frame
+.equ    NS_IP_SUM,      1               // IPv4 header checksum wrong
+.equ    NS_TCP_SUM,     2               // TCP checksum wrong
+.equ    NS_TCP_ACCEPT,  3               // connections accepted
+.equ    NS_TCP_FULL,    4               // SYN with every connection record in use
+.equ    NS_TCP_NOCONN,  5               // segments for no connection (answered with RST)
+.equ    NS_COUNT,       6
+// NSTAT n: count one. Clobbers x16, x17.
+.macro  NSTAT n
+        adrp    x16, g_net_stat + 8 * \n
+        ldr     x17, [x16, :lo12:g_net_stat + 8 * \n]
+        add     x17, x17, #1
+        str     x17, [x16, :lo12:g_net_stat + 8 * \n]
+.endm
 .equ    NIC_MTU_BUF,    2048            // buffer size for one frame
 
 // --- TCP connection record (tcp.s); T_APP.. belongs to the application ---

@@ -91,7 +91,9 @@ for cls, size in ((Describe, 16), (Configure, 40), (Register, 24), (CreateTx, 48
     assert C.sizeof(cls) == size, (cls, C.sizeof(cls))
 assert CreateTx.tx_ring_size.offset == 40 and CreateRx.rx_ring_size.offset == 44 and Configure.queue_format.offset == 32
 
-(REG, ADMIN, PAGES, TXD, TXDATA, RXRING, RXD, RXFRAME, RESULT, SENT, INJECT, TXC, RXC, DESC) = range(1, 15)
+(REG, ADMIN, PAGES, TXD, TXDATA, RXRING, RXD, RXFRAME, RESULT, SENT, INJECT, TXC, RXC, DESC, STATS) = range(1, 16)
+STAT_NAMES = ("rx", "rx_error", "rx_multi", "rx_length", "rx_unknown", "tx", "tx_refused", "tx_stale", "tx_miss",
+              "tx_reinject", "tx_lost", "rearm", "restart", "tx_other")
 R_DRVSTAT, R_PFN, R_ADMIN_DB, R_HI, R_LO, R_LEN = 0x04, 0x10, 0x14, 0x20, 0x24, 0x28
 DB_IRQ0, DB_IRQ1, DB_TX, DB_RX = 3 * 4, 5 * 4, 8 * 4, 9 * 4
 MSIX_OFFSET, MSIX_VECTORS, ITS_TARGET = 0x800, 17, 0x10080000 + 0x10040
@@ -173,7 +175,8 @@ class Queues:
         self.tx_base = self.rx_base = None      # what a descriptor adds to buffer * BUF
         self.tx_prod = 0                        # descriptors seen
         self.tx_done = 0                        # GQI: completed
-        self.tx_flight = set()                  # DQO: tags the device holds
+        self.tx_tags = {}                       # DQO: buffer -> the tag of its last use
+        self.tx_flight = {}                     # DQO: buffer -> tag, for those the device holds
         self.rx_written = 0                     # RX completions the model wrote
         self.rx_out = set()                     # DQO: buffer ids the device holds
         self.rx_tail = 0                        # DQO: last RX doorbell value
@@ -193,7 +196,7 @@ def check(mode, blob, err):
     regs = [struct.unpack("<IIII", d) for k, d in recs if k == REG]
     need(all(kind in (0, 1, 2) for kind, _, _, _ in regs), "a write outside the three BARs")
     if flags & F_NODEV:
-        need(len(recs) == 1, "no device, yet %d records" % len(recs))
+        need([k for k, _ in recs] == [RESULT, STATS], "no device, yet records %s" % [k for k, _ in recs])
         return 1
 
     # ---- MSI-X: every vector aimed at one harmless address, vectors 0 and 1 unmasked ----
@@ -276,6 +279,8 @@ def check(mode, blob, err):
     pending_pages = None
     sent, sent_rc = None, {}
     injected, delivered = [], []
+    stats = None
+    noise = False
     last_desc = None
     idle = []
     descr = None
@@ -401,10 +406,13 @@ def check(mode, blob, err):
                 need((t.dtype, t.end_of_packet, t.checksum_offload_enable, t.report_event) == (0x0C, 1, 0, 0),
                      "DQO TX descriptor flags: %s" % d.hex())
                 need((t.reserved0, t.reserved1, t.reserved2) == (0, 0, 0) and t.buf_size == len(sent), "DQO TX descriptor: %s" % d.hex())
-                need(t.compl_tag < q.tx_fill and t.compl_tag not in q.tx_flight, "tag %d reused while the device holds it" % t.compl_tag)
-                q.tx_flight.add(t.compl_tag)
+                buf = t.compl_tag & 63              # the tag: buffer number, and which use of it
+                need(buf < q.tx_fill and t.compl_tag < 0x8000 and buf not in q.tx_flight,
+                     "buffer %d reused while the device holds it" % buf)
+                need(q.tx_tags.get(buf) != t.compl_tag, "tag %#x used twice running for buffer %d" % (t.compl_tag, buf))
+                q.tx_flight[buf] = q.tx_tags[buf] = t.compl_tag
                 need(len(q.tx_flight) <= q.tx_fill, "more frames in flight than buffers")
-                base = t.buf_addr - t.compl_tag * BUF
+                base = t.buf_addr - buf * BUF
                 q.tx_prod += 1
                 need(last_desc[1] == q.tx_prod % txn, "DQO TX doorbell %d after %d descriptors" % (last_desc[1], q.tx_prod))
             else:
@@ -424,10 +432,11 @@ def check(mode, blob, err):
             n += 1
         elif k == TXC:                          # DQO: what the model completed, the misleading ones too
             tag, typ = struct.unpack("<II", d)
+            noise = noise or typ == 9
             if not q.dqo:
                 q.tx_done = tag                 # GQI: the event counter
-            elif typ in (2, 3) and tag in q.tx_flight:
-                q.tx_flight.discard(tag)
+            elif typ in (2, 3, 9) and q.tx_flight.get(tag & 63) == tag:
+                del q.tx_flight[tag & 63]       # (9: never completed; the driver takes the buffer back in time)
         elif k == RXD:
             r = DqoRx.from_buffer_copy(d)
             need((r.reserved0, r.reserved1, r.header_buf_addr, r.reserved2) == (0, 0, 0, 0), "DQO RX descriptor: %s" % d.hex())
@@ -447,6 +456,8 @@ def check(mode, blob, err):
             if q.dqo and kind != 3:
                 need(tag in q.rx_out, "the model used a buffer it was not given")
                 q.rx_out.discard(tag)
+        elif k == STATS:
+            stats = dict(zip(STAT_NAMES, struct.unpack("<%dQ" % len(STAT_NAMES), d)))
         elif k == INJECT:
             injected.append(d)
         elif k == RXFRAME:
@@ -490,6 +501,17 @@ def check(mode, blob, err):
         need(q.rearm[0] == q.rearm[1] and q.rearm[0] >= 3, "DQO interrupt re-arm writes: %s" % q.rearm)
     else:
         need(q.rearm == [1, 1], "GQI interrupt doorbell writes: %s" % q.rearm)
+    # the driver's own counters
+    need(stats is not None, "no counters")
+    need(stats["rx"] == frames_in and stats["tx_refused"] == 8, "counters: %d frames received, %d refused" % (stats["rx"], stats["tx_refused"]))
+    need(stats["rx_error"] >= 1 and stats["rx_multi"] >= 4 and stats["rx_length"] >= 1, "drop counters: %s" % stats)
+    need(stats["restart"] == (1 if flags & F_HOSTRESET else 0), "restarts counted: %d" % stats["restart"])
+    if final >= 3:
+        need(stats["rx_unknown"] >= 2 and stats["rearm"] > 100, "DQO counters: %s" % stats)
+    else:
+        need(not any(stats[k] for k in ("tx_stale", "tx_miss", "tx_reinject", "tx_lost", "tx_other", "rearm")), "GQI counters: %s" % stats)
+    if noise:
+        need(all(stats[k] for k in ("tx_stale", "tx_miss", "tx_reinject", "tx_lost", "tx_other")), "counters with the device misbehaving: %s" % stats)
     if flags & F_RETRY:                         # one success per further format, then "no other"
         need([v for k, v in results if k == 30] == [0] * (len(tried) - 1) + [1], "gvnic_retry results: %s"
              % [v for k, v in results if k == 30])

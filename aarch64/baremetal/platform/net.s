@@ -116,8 +116,9 @@ net_start:
         bl      kputu
         KPUTS   "\n"
         bl      nic_retry                       // a card with another way to run: once more
-        cbz     x0, .Ldhcp
-        b       .Lfail
+        cbnz    x0, .Lfail
+        STG     xzr, g_dhcp_sent
+        b       .Ldhcp
 .Lup:   mov     w0, #BOOT_DHCP
         bl      boot_mark
         KPUTS   "net: address "
@@ -338,8 +339,10 @@ eth_input:
         bl      inet_sum
         mov     w9, #0xFFFF
         cmp     w0, w9
-        b.ne    .Ldrop
-        LDG     w25, g_net_ip
+        b.eq    0f
+        NSTAT   NS_IP_SUM
+        b       .Ldrop
+0:      LDG     w25, g_net_ip
         ldr     w9, [x21, #16]                  // destination
         cbz     w25, 1f                         // no address yet: DHCP replies
         cmp     w9, w25

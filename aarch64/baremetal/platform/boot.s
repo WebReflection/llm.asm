@@ -194,6 +194,9 @@ boot_json:
         ADRL    x0, s_j_power
         bl      ob_s
         bl      power_json
+        ADRL    x0, s_j_nic
+        bl      ob_s
+        bl      nic_json
         ADRL    x0, s_j_end
         bl      ob_s
         LEAVE
@@ -222,6 +225,7 @@ s_j_free:       .asciz ",\"free\":"
 s_j_cpus:       .asciz "},\"cpus\":"
 s_j_threads:    .asciz ",\"threads\":"
 s_j_power:      .asciz ",\"power\":"
+s_j_nic:        .asciz ",\"nic\":"
 s_j_end:        .asciz "}\n"
 
         .section .data
