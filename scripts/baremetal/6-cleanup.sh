@@ -27,9 +27,19 @@ if [ -n "$VOL" ]; then
 fi
 SG=$(get sg)
 if [ -n "$SG" ]; then
-	aws ec2 delete-security-group --group-id "$SG" 2>/dev/null || true
-	del sg
-	echo "deleted $SG"
+	# an instance that has only just terminated still holds the group
+	i=0
+	until aws ec2 delete-security-group --group-id "$SG" 2>/dev/null; do
+		aws ec2 describe-security-groups --group-ids "$SG" >/dev/null 2>&1 || break
+		i=$((i + 1)); [ "$i" -le 18 ] || break
+		sleep 10
+	done
+	if aws ec2 describe-security-groups --group-ids "$SG" >/dev/null 2>&1; then
+		echo "NOT deleted: $SG (still in use; run this script again)" >&2
+	else
+		del sg
+		echo "deleted $SG"
+	fi
 fi
 if [ "$KEEP" = --keep-ami ]; then
 	echo "kept AMI $(get ami)"
