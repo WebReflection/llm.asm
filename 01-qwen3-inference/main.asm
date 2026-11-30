@@ -704,7 +704,25 @@ worker_main:
     mov     rax, [rel tp_n_threads]
     mov     [rbx + 40], eax
     mov     edi, WT_READY
+%ifdef QWEN35
+    ; .asmbin v3: 40 more bytes for a front end's chat template: ids of
+    ; <|im_start|>, <|im_end|>, <think>, </think>, "user", "assistant", "\n",
+    ; "\n\n", then the sampling limit and 1 if THINK appends "<think>\n"
+    xor     ecx, ecx
+.ready_ids:
+    mov     rax, [rbp + CTX_TOK_IM_START + rcx*8]
+    mov     [rbx + 44 + rcx*4], eax
+    inc     ecx
+    cmp     ecx, 8
+    jb      .ready_ids
+    mov     rax, [rbp + CTX_SAMPLE_N]
+    mov     [rbx + 76], eax
+    mov     rax, [rbp + CTX_TPL_THINK_NL]
+    mov     [rbx + 80], eax
+    mov     esi, 76
+%else
     mov     esi, 36
+%endif
     call    w_send_tx
 
 .loop:
