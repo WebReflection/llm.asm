@@ -20,6 +20,10 @@
 //          button. The pins latch both edges in the raw interrupt status;
 //          their interrupts stay masked in the PL061.
 //
+// On Hyper-V (Azure) there is no power button in the ACPI tables: the host
+// sends the request on its shutdown channel (hv_ic.s), which is then the
+// source. A restart request arrives the same way and ends in a reset.
+//
 // Nothing here takes an interrupt: power_poll() reads the source at most
 // every POLL_NS from the loops that already poll the network card and the
 // console. LLM.CFG:
@@ -41,6 +45,7 @@
 
         .equ    KIND_GED,       1
         .equ    KIND_PL061,     2
+        .equ    KIND_HV,        3
         .equ    POLL_NS,        5000000
         .equ    DEF_STOP_MS,    2000
         .equ    LATE_NS,        1000000000
@@ -56,6 +61,8 @@
         .equ    WHY_SLEEP,      2
         .equ    WHY_HTTP_OFF,   3
         .equ    WHY_HTTP_RESET, 4
+        .equ    WHY_HV_OFF,     5
+        .equ    WHY_HV_RESET,   6
 
         .text
         .global power_init, power_poll, power_request, power_expired, power_late, power_off
@@ -423,7 +430,18 @@ power_init:
         KPUTS   "power: stop signal ignored (power=off)\n"
         b       .Lpi_ret
 
-.Lpi_scan:                                      // the DSDT, then every SSDT
+.Lpi_scan:
+        bl      hv_detect                       // Hyper-V: its shutdown channel
+        cbz     x0, 29f
+        bl      hv_ic_init
+        cbz     x0, 28f
+        KPUTS   "power: no Hyper-V shutdown channel\n"
+        b       .Lpi_ret
+28:     KPUTS   "power: Hyper-V shutdown channel\n"
+        mov     x20, #KIND_HV
+        mov     x22, #0
+        b       .Lpi_arm
+29:                                             // the DSDT, then every SSDT
         ldr     w0, =0x50434146                 // "FACP"
         bl      acpi_find
         cbz     x0, 4f
@@ -576,7 +594,13 @@ power_poll:
         STG     x0, g_power_last
         LDG     x10, g_power_base
         LDG     x9, g_power_kind
-        cmp     x9, #KIND_GED
+        cmp     x9, #KIND_HV
+        b.ne    7f
+        bl      hv_ic_poll                      // 1: shutdown, 2: restart
+        cbz     x0, 3f
+        add     w0, w0, #WHY_HV_OFF - 1
+        b       21f
+7:      cmp     x9, #KIND_GED
         b.ne    1f
         ldr     w11, [x10]                      // read clears
         tbz     w11, #1, 3f
@@ -613,6 +637,7 @@ power_hit:
         STG     x19, g_power_why
         mov     x9, #0                          // reset instead of power off?
         cmp     w19, #WHY_HTTP_RESET
+        ccmp    w19, #WHY_HV_RESET, #4, ne
         cinc    x9, x9, eq
         cmp     w19, #WHY_SLEEP
         b.ne    1f
@@ -662,6 +687,8 @@ power_json:
         bl      ob_s
         LDG     x9, g_power_kind
         cbz     x9, 4f
+        cmp     x9, #KIND_HV                    // a channel, not an address
+        b.eq    4f
         ADRL    x0, s_j_addr
         bl      ob_s
         LDG     x0, g_power_base
@@ -780,10 +807,13 @@ s_eisa:         .byte 0x41, 0xD0, 0x0C
 s_k_none:       .asciz "none"
 s_k_ged:        .asciz "ged"
 s_k_pl061:      .asciz "pl061"
+s_k_hv:         .asciz "hyperv"
 s_w_none:       .asciz "none"
 s_w_button:     .asciz "power button"
 s_w_sleep:      .asciz "sleep button"
 s_w_http:       .asciz "HTTP"
+s_w_hv_off:     .asciz "Hyper-V shutdown"
+s_w_hv_reset:   .asciz "Hyper-V restart"
 s_a_none:       .asciz "none"
 s_a_off:        .asciz "poweroff"
 s_a_reset:      .asciz "reset"
@@ -799,8 +829,8 @@ s_j_end:        .asciz "\"}"
 
         .section .data
         .balign 8
-kind_names:     .quad s_k_none, s_k_ged, s_k_pl061
-why_names:      .quad s_w_none, s_w_button, s_w_sleep, s_w_http, s_w_http
+kind_names:     .quad s_k_none, s_k_ged, s_k_pl061, s_k_hv
+why_names:      .quad s_w_none, s_w_button, s_w_sleep, s_w_http, s_w_http, s_w_hv_off, s_w_hv_reset
 
         .bss
         .balign 8

@@ -76,11 +76,13 @@ nic_rx: stp     x29, x30, [sp, #-16]!
 nic_drivers:
         .quad   ena_probe, ena_tx, ena_rx, ena_mac, s_ena_name
         .quad   virtio_net_probe, virtio_net_tx, virtio_net_rx, virtio_net_mac, s_virtio
+        .quad   netvsc_probe, netvsc_tx, netvsc_rx, netvsc_mac, s_netvsc
         .quad   0
 
         .section .rodata
 s_virtio:       .asciz "virtio-net"
 s_ena_name:     .asciz "ena"
+s_netvsc:       .asciz "netvsc"
 
         .bss
         .balign 8
