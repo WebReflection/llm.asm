@@ -311,9 +311,11 @@ bypass entry.
 
 ### EC2 scripts (`scripts/baremetal/`)
 
-Run from a workstation with the AWS CLI; defaults in `config.sh` (profile,
-region, bucket, `MODEL_KEY` of the `.asmbin` in the bucket, `LAUNCH` script
-for helper instances). Ids of what exists are kept in `.state/`, results in
+Run from a workstation with the AWS CLI; settings in `config.sh` (region,
+`MODEL_KEY` of the `.asmbin` in the bucket). The account's own settings
+(`AWS_PROFILE`, `BUCKET`, the `LAUNCH` script for helper instances) come
+from the environment or from a `config.local.sh` beside it that is not in
+the repository; the Azure scripts take `SUBSCRIPTION` the same way. Ids of what exists are kept in `.state/`, results in
 `out/`. `MODEL_KEY` is given to `1-upload-source.sh`, which records it and
 the model id the API reports (the file name without `.asmbin`, or
 `MODEL_NAME`); the later steps read them from the state. `RIG=<name>` keeps
