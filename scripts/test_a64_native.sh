@@ -7,7 +7,8 @@
 #
 # Unpacks the tarball into build/golden-native/ (once per tarball checksum),
 # then runs each suite as `make <target> A64_PREFIX= A64_RUN=` with the
-# unpacked kernel goldens, e2e recordings and models, and prints one line per
+# unpacked kernel goldens, e2e recordings and models (the q35-* suites: the
+# Qwen3.5 recordings and .asmbin v3 models), and prints one line per
 # suite: PASS, FAIL (log path) or SKIP (reason). Exit status 1 if any suite
 # failed. Logs: build/native-logs/<suite>.log.
 #
@@ -19,7 +20,7 @@ set -u
 MAKE=${MAKE:-make}
 tarball=${1:?usage: test_a64_native.sh <golden tarball> [suite ...]}
 shift
-ALL="kernels cpus e2e fast rt numa tune repack-e2e tp-stress worker rss server bigfile export"
+ALL="kernels cpus e2e fast rt numa tune repack-e2e tp-stress worker rss server bigfile export q35-e2e q35-fast q35-rt q35-ref q35-worker q35-server"
 suites=${*:-$ALL}
 
 if [ "$(uname -m)" != aarch64 ]; then
@@ -45,7 +46,7 @@ for d in golden golden-e2e golden-rss; do
 done
 mkdir -p "$logs"
 
-vars="A64_PREFIX= A64_RUN= GOLDEN=$dest/golden GOLDEN_E2E=$dest/golden-e2e GOLDEN_RSS=$dest/golden-rss"
+vars="A64_PREFIX= A64_RUN= GOLDEN=$dest/golden GOLDEN_E2E=$dest/golden-e2e GOLDEN_RSS=$dest/golden-rss GOLDEN_Q35=$dest/golden-q35"
 noi8mm=""
 if ! grep -qw i8mm /proc/cpuinfo 2>/dev/null; then
 	noi8mm=1
@@ -76,6 +77,25 @@ for s in $suites; do
 	            if ! command -v "${GO:-go}" >/dev/null 2>&1; then
 	                echo "SKIP  server (no Go toolchain)"; continue
 	            fi ;;
+	q35-*)      # Qwen3.5 (.asmbin v3) suites: recordings and models in golden-q35/
+	            if [ ! -d "$dest/golden-q35" ]; then
+	                echo "SKIP  $s (the tarball has no golden-q35/: make golden-pack again on x86)"; continue
+	            fi
+	            case $s in
+	            q35-e2e)    t=test-q35-e2e-a64 ;;
+	            q35-fast)   t=test-q35-fast-a64 ;;
+	            q35-rt)     t=test-q35-rt-a64 ;;
+	            q35-worker) t=test-q35-worker-a64 ;;
+	            q35-ref)    t=test-q35-ref
+	                        if ! python3 -c 'import numpy' >/dev/null 2>&1; then
+	                            echo "SKIP  q35-ref (python3 numpy not installed)"; continue
+	                        fi ;;
+	            q35-server) t=test-q35-server
+	                        if ! command -v "${GO:-go}" >/dev/null 2>&1; then
+	                            echo "SKIP  q35-server (no Go toolchain)"; continue
+	                        fi ;;
+	            *) echo "FAIL  $s (unknown suite; one of: $ALL)"; fails=$((fails + 1)); continue ;;
+	            esac ;;
 	*) echo "FAIL  $s (unknown suite; one of: $ALL)"; fails=$((fails + 1)); continue ;;
 	esac
 	extra=""

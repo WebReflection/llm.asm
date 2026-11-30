@@ -702,6 +702,7 @@ test-e2e-a64-list:
 #                        (aarch64/tests/q35_ref.py; python3 + numpy)
 #   test-q35-worker-a64  worker protocol on a v3 model (test-q35-worker-x86:
 #                        the x86 Qwen3.5 build)
+#   test-q35-server      HTTP front end on a v3 model (needs Go; -x86 likewise)
 #   (test-export, section 8, also exports a fabricated Qwen3.5 checkpoint)
 #   test-q35-a64         all of the a64 ones
 # Q35=<regex> selects cases, as E2E does in section 5.
@@ -710,7 +711,7 @@ Q35        ?=
 Q35_REF_PY := $(A64_DIR)/tests/q35_ref.py
 
 .PHONY: golden-q35-x86 golden-q35-check test-q35-e2e-a64 test-q35-fast-a64 test-q35-rt-a64 test-q35-ref \
-        test-q35-worker-a64 test-q35-worker-x86 test-q35-a64
+        test-q35-worker-a64 test-q35-worker-x86 test-q35-server test-q35-server-x86 test-q35-a64
 
 $(GOLDEN_Q35)/MANIFEST.json: $(Q35_TARGET) $(SYNTH_PY) $(E2E_PY)
 	@test "$(HOST_ARCH)" = x86_64 || { echo "golden-q35-x86 records the x86 binary: x86_64 host only"; exit 1; }
@@ -759,6 +760,17 @@ test-q35-worker-x86: $(Q35_TARGET) $(GOLDEN_Q35_DEP)
 	@test "$(HOST_ARCH)" = x86_64 || { echo "$@ tests the x86 binary: x86_64 host only"; exit 1; }
 	$(PYTHON) $(A64_DIR)/tests/worker_test.py --arch qwen35 --bin $(Q35_TARGET) --models $(GOLDEN_Q35)/models \
 		--run "$(X86_RUN)" $(WORKER_ARGS)
+
+# The HTTP front end with a v3 model: its chat template uses the ids of the
+# engine's READY frame (go test, as test-server).
+test-q35-server: $(A64_TARGET) $(GOLDEN_Q35_DEP)
+	cd server && ASMLLM_ENGINE=$(abspath $(A64_TARGET)) ASMLLM_MODEL=$(abspath $(GOLDEN_Q35))/models/synth-q1-v3.asmbin \
+		ENGINE_RUN="$(A64_RUN)" $(GO_ENV) $(GO) test -count=1 ./...
+
+test-q35-server-x86: $(Q35_TARGET) $(GOLDEN_Q35_DEP)
+	@test "$(HOST_ARCH)" = x86_64 || { echo "$@ tests the x86 binary: x86_64 host only"; exit 1; }
+	cd server && ASMLLM_ENGINE=$(abspath $(Q35_TARGET)) ASMLLM_MODEL=$(abspath $(GOLDEN_Q35))/models/synth-q1-v3.asmbin \
+		ENGINE_RUN="$(X86_RUN)" $(GO_ENV) $(GO) test -count=1 ./...
 
 test-q35-a64: test-q35-e2e-a64 test-q35-fast-a64 test-q35-rt-a64 test-q35-ref test-q35-worker-a64
 
@@ -1141,7 +1153,8 @@ test-a64-modes: test-kernels-a64 test-e2e-a64 test-fast-a64
 # --- 7b. Native runs on an aarch64 host from x86-made goldens ---------------
 # x86:      make golden-pack   -> build/golden-a64.tar.gz: kernel goldens
 #           (golden/), e2e recordings + synthetic models (golden-e2e/), the
-#           RSS-test model (golden-rss/): everything the a64 suites read.
+#           RSS-test model (golden-rss/), the Qwen3.5 recordings + models
+#           (golden-q35/): everything the a64 suites read.
 # aarch64:  make test-a64-native GOLDEN=build/golden-a64.tar.gz [NATIVE_SUITES="e2e rt"]
 #           unpacks it to build/golden-native/ and runs every a64 suite
 #           (scripts/test_a64_native.sh: one PASS / FAIL / SKIP line each,
@@ -1150,13 +1163,14 @@ test-a64-modes: test-kernels-a64 test-e2e-a64 test-fast-a64
 GOLDEN_PACK   := $(BUILD)/golden-a64.tar.gz
 NATIVE_SUITES ?=
 .PHONY: golden-pack test-a64-native
-golden-pack: $(GOLDEN)/MANIFEST.json $(GOLDEN_E2E)/MANIFEST.json $(GOLDEN_RSS)/models.json
+golden-pack: $(GOLDEN)/MANIFEST.json $(GOLDEN_E2E)/MANIFEST.json $(GOLDEN_RSS)/models.json $(GOLDEN_Q35)/MANIFEST.json
 	@test "$(HOST_ARCH)" = x86_64 || { echo "golden-pack records with the x86 binary: x86_64 host only"; exit 1; }
 	rm -rf $(BUILD)/golden-pack && mkdir -p $(BUILD)/golden-pack
 	ln -s $(abspath $(GOLDEN)) $(BUILD)/golden-pack/golden
 	ln -s $(abspath $(GOLDEN_E2E)) $(BUILD)/golden-pack/golden-e2e
 	ln -s $(abspath $(GOLDEN_RSS)) $(BUILD)/golden-pack/golden-rss
-	tar czhf $(GOLDEN_PACK) -C $(BUILD)/golden-pack golden golden-e2e golden-rss
+	ln -s $(abspath $(GOLDEN_Q35)) $(BUILD)/golden-pack/golden-q35
+	tar czhf $(GOLDEN_PACK) -C $(BUILD)/golden-pack golden golden-e2e golden-rss golden-q35
 	@ls -la $(GOLDEN_PACK)
 
 test-a64-native:
