@@ -2146,6 +2146,97 @@ exits 0 (`tp_shutdown`, `model_free`). A write error on stdout exits 5.
   other than 0 or 5 (a signal shows as a negative status, also under qemu)
   or on a malformed response frame.
 
+## Streaming loader (`aarch64/loader.s`)
+
+`model_load(ops, file size)` reads an `.asmbin` file (v1, v2, both v3
+layouts) through three functions of its caller and leaves every tensor at its
+final address in the layout its kernel reads. The file is never in memory as
+a whole, and no tensor is in memory twice.
+
+    read(offset, length, dst) -> 0 or nonzero     a byte range of the file
+    alloc(bytes, flags) -> memory or 0            contents undefined
+    free(block, bytes)
+
+(`LD_OPS_*` in constants.inc.) The loader makes no system call, so the
+bare-metal image runs it before it leaves the firmware (docs/BAREMETAL.md,
+`engine_load`). Under Linux the three functions are `pread`, `mmap` and
+`munmap` (`ld_linux_load`); `--stream-load` (a test hook, not in the usage
+text) makes `model_init` use it instead of mapping the file.
+
+Steps:
+
+1. Header: 256 bytes, zero behind the end of a shorter file (what a mapping
+   shows there). The checks are `model_init`'s: same code path through
+   `model_check` / `model_check_v3`, same order, same messages. For a v3
+   file `model_check_v3` runs twice: first on the header alone, which also
+   tells whether the layer table lies inside the file; the table is then read
+   and the full check runs on it.
+2. Layer table in file offsets: `model_layer_table` with base 0.
+3. Matrices: what the transformer passes to `tp_matmul_q8_0` (per layer the
+   fused projection, the output projection, gate|up, down_proj; then the tied
+   embedding). `q8_layout(M, K, wtype)` of the linked `matmul.o` names the
+   repack function of the kernel selected for that weight type, or 0 when the
+   kernel reads the file layout. The list is sorted by file offset; every
+   matrix must lie inside the file and none may overlap another.
+4. Gaps: the byte ranges between the matrices (header, tokenizer, norm
+   vectors, the DeltaNet tensors, padding). They are read as they are into
+   one block, each at the file's alignment modulo 64.
+5. Small pointers: an offset from the header becomes a pointer only through
+   `ld_xlate(offset, length)`, which wants the whole length inside one gap:
+   tokenizer section header, byte table (1024 bytes), merge table
+   ((mask + 1) * 16), token offsets ((vocab + 1) * 4; they must ascend, the
+   last one is the length of the token bytes), final norm, and every small
+   slot of every layer with the slot lengths `model_check_v3` computes
+   (`g_slot_len`; for v1 / v2 the four norm vectors).
+6. Weights: one block for all matrices. A matrix in the file layout is read
+   straight into place. For an interleaved kernel its rows are read into a
+   scratch buffer, 8 MiB at a time (at least 481 rows), and written by the
+   kernel's own repack function (`q8_repack_rows_il16` / `_il8m`,
+   `q4_repack_rows_0` / `_k`: the functions the copy path uses, which take a
+   row range); the padding rows of the last 4-row group are zeroed. The
+   matrix is entered in `q8_tab` under its own address, so the dispatcher of
+   `matmul_q8_0_range` finds it as before.
+7. The scratch buffer is given back. `g_ld.LD_STATE` = 1 and
+   `g_ld.LD_LAYOUT` = `q8_layout_id()` (the selected kernels).
+
+`model_init` with a model already loaded (`LD_STATE`) checks that the kernels
+selected now are the ones the weights were laid out for
+(`error: the model was loaded for another kernel than the one selected`) and
+allocates the arena; the layer table is the loader's (static, 255 entries),
+not part of the arena.
+
+Token lookups read the embedding in whatever layout it has:
+`q8_emb_row(W, row, K, wtype, row stride)` returns the row in the file layout:
+in place, or, when the embedding is interleaved, unpacked into a row buffer
+by the reverse of the repack (`q8_unpack_row_il16` / `_il8m`,
+`q4_unpack_row_0`: 1088 bytes per token for Qwen3-0.6B, against 633 MB read
+by the matmuls of the same token). `dequant_row_q8_0` / `_q4_0` then run on
+the same bytes as before, so the embedding is resident once. Not measured on
+hardware.
+
+Errors. `model_load` returns `model_init`'s codes: -2 the header cannot be
+read (empty file, a directory), -3 bad magic or version, -5 with one
+`error:` line in `g_model_err`: the `model_check` lines, and
+
+    error: a tensor in the model header lies outside the file       (also: an offset that is in no gap)
+    error: tensors in the model file overlap
+    error: tokenizer offsets in the model file do not ascend
+    error: not enough memory for the model
+    error: cannot read the model file
+
+After a failed load everything allocated is given back.
+
+Not checked by the loader: the contents of the tokenizer tables (token ids
+in the byte table and the merge table are used as they are, as with the
+mapped file).
+
+Verified under emulation (2026-11-30): the exact build with `--stream-load`
+gives the bytes, exit codes and error lines of the build before the loader
+on all 87 model files of the Qwen3 and Qwen3.5 fixture sets (39 of them
+files the engine refuses); the fast build likewise on the 24 loadable models
+with every Q8 kernel and both Q4 kernels forced (360 runs). On the
+bare-metal image: docs/BAREMETAL.md. Not run on hardware.
+
 ## Bare-metal UEFI image (`aarch64/baremetal/`)
 
 User documentation, the engine interface and the test results are in
@@ -2153,9 +2244,21 @@ User documentation, the engine interface and the test results are in
 
 - `platform/efi.s`: PE32+ image linked as a PIE at address 0 (`link.ld`,
   header in `pe.s`), relocates itself (R_AARCH64_RELATIVE), reads `LLM.CFG`
-  and the model through Loaded Image / Simple File System, then
-  ExitBootServices. Boot services are left so that cores, vectors and timing
-  belong to the image: no firmware timer or watchdog runs under the engine.
+  through Loaded Image / Simple File System, counts the cores
+  (`cpu_discover`, tables only), then calls `engine_load` with the payload
+  file open: `efi_file_read` (SetPosition, then Read in 8 MiB pieces),
+  `efi_load_alloc` / `efi_load_free` (AllocatePages / FreePages,
+  EfiLoaderData: memory the image's own allocator never hands out, as the
+  payload was before). If the engine answers `LOAD_WHOLE` the whole file is
+  read into memory. Then ExitBootServices. Boot services are left so that
+  cores, vectors and timing belong to the image: no firmware timer or
+  watchdog runs under the engine.
+- `engine/asmllm.s` `engine_load`: runs before ExitBootServices as plain
+  calls into the engine objects (no `svc`): builds the engine's command
+  line, selects the kernels with `q8_rt_init` (MIDR_EL1 and HWCAP2 from the
+  ID registers, the thread count from `threads=` or the engine's rule on
+  `plat_ncpus`), and calls `model_load` ("Streaming loader"). `engine_init`
+  passes `--kernel` / `--q4-kernel` with the names selected there.
 - `platform/kernel.s`, `mmu.s`, `smp.s`: an identity map of the whole physical
   address space replaces the firmware's (1 GiB blocks, 2 MiB where RAM and
   devices share a GiB; RAM from the UEFI memory map, the rest device memory),
@@ -2176,8 +2279,7 @@ User documentation, the engine interface and the test results are in
 - `platform/net.s`, `tcp.s`, `http.s`, `api.s`: the boot core runs the whole
   network stack. While the engine generates, it polls the network once per
   token through the request's poll callback; the other cores compute.
-- `engine/linux_abi.s`: the engine objects are linked unchanged and run as a
-  guest with SPSel = 0; `svc` traps to the platform, which serves the sixteen
+- `engine/linux_abi.s`: the engine objects run as a guest with SPSel = 0; `svc` traps to the platform, which serves the sixteen
   system calls the engine makes (files are memory, `mmap` is the allocator,
   `clone` puts a thread on its own core, `futex` is WFE/SEV on a global
   sequence number). The guest's main thread and the platform switch stacks

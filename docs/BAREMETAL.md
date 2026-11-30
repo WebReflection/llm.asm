@@ -4,7 +4,7 @@
 100 KB that boots an ARM64 machine straight into the inference server. There
 is no operating system under it: no Linux, no libc, A64 assembly only (GNU as
 or clang). It serves the same chat-completions API as `server/`, with the
-same engine objects as the Linux binary and the same output.
+same engine as the Linux binary and the same output.
 
 It runs on AWS Graviton (c7g: 4 and 64 vCPU), on an Azure ARM64 VM (Hyper-V;
 Standard_D2pls_v5: [Azure](#azure)), on a Google Cloud C4A instance (with
@@ -13,7 +13,7 @@ QEMU. What was checked where: [Verified on hardware](#verified-on-hardware),
 [Verified under QEMU](#verified-under-qemu),
 [Not tested and limits](#not-tested-and-limits).
 
-    platform/   model-agnostic: UEFI entry and file loading, page tables,
+    platform/   model-agnostic: UEFI entry and file reading, page tables,
                 memory, serial console, ACPI, cores (PSCI) and a parallel-for
                 pool, clock, network card interface and drivers (ENA, gVNIC,
                 virtio-net, Hyper-V netvsc on VMBus), ARP/IPv4/ICMP/DHCP,
@@ -22,7 +22,7 @@ QEMU. What was checked where: [Verified on hardware](#verified-on-hardware),
                 virtio-net), ARP/IPv4/ICMP/DHCP, TCP, HTTP server,
                 chat-completions API, console prompt loop
     engine/     what answers a request; one engine is linked in
-                  asmllm.s + linux_abi.s   the engine of aarch64/*.s, unchanged
+                  asmllm.s + linux_abi.s   the engine of aarch64/*.s
                   echo.s                   no model; platform test
 
 ## Build and boot under QEMU
@@ -52,9 +52,10 @@ Models: any `.asmbin` the ARM64 engine reads. Qwen3 with Q8_0, Q4_0 and Q4_K
 weights and Qwen3.5 (`.asmbin` v3) run in the same image; the chat template
 ids of a v3 model come from the engine.
 
-Boot sequence: UEFI loads the image; it reads `LLM.CFG` and the model with
-the firmware's file protocols (no disk driver of its own), leaves boot
-services, builds its own identity map, finds the console (ACPI SPCR), the
+Boot sequence: UEFI loads the image; it reads `LLM.CFG`; the engine's load
+step reads the model through the firmware's file protocol (no disk driver of
+the image's own) straight into the memory layout its kernels use; the image
+leaves boot services, builds its own identity map, finds the console (ACPI SPCR), the
 cores (MADT, PSCI) and the network card, starts the engine, then serves HTTP.
 With no usable network card, or one that does not start, it says why and runs
 a prompt loop on the serial console instead.
@@ -99,23 +100,38 @@ ICMP echo is answered.
 The image counts milliseconds from its entry point (generic timer) and
 prints them when it starts listening and after the first request:
 
-    boot ms since entry: model_loaded 27 exit_boot_services 28 platform_up 88 engine_ready 93 nic_up 97 address_bound 106 listening 109
-    model read: 758 MiB/s through the firmware
-    memory bytes: payload 20681472, page tables 2101248, engine 3014656, in use besides the payload 14852096, free 996446208
+    boot ms since entry: model_loaded 30 exit_boot_services 31 platform_up 92 engine_ready 97 nic_up 101 address_bound 110 listening 113
+    model read: 527 MiB/s through the firmware, 20681728 of 20681472 bytes in 28 ms, load step 29 ms
+    memory bytes: payload 0, loaded 20684800, page tables 2101248, engine 3014656, in use besides payload and loaded 5377024, free 1005920256
     first request ms since entry: received 406, first token 426, done 452
 
 (The example is a QEMU run with a 20 MB model; emulated time means nothing.)
-`GET /v1/internal/boot` returns the same figures as JSON (`boot_ms`,
-`uptime_ms`, `model_read_bytes_per_s`, `memory_bytes`, `cpus`, `threads`),
-behind the bearer token like the rest of `/v1/`. Time before the image's
-entry (firmware, instance provisioning) is not in these numbers. "engine"
-memory includes the engine's own copy of the weights in its kernel layout,
-about the size of the model.
+`GET /v1/internal/boot` returns the same figures as JSON, behind the bearer
+token like the rest of `/v1/`:
 
-The model is read with the firmware's file protocol in 8 MiB pieces. If that
-read dominates a boot, the options are larger pieces, the Block I/O protocol,
-or reading after ExitBootServices with an NVMe driver of the image's own;
-none of these is built.
+| field | |
+|---|---|
+| `boot_ms` | milliseconds since entry at each milestone; `model_loaded` is the end of the load step |
+| `uptime_ms` | |
+| `model_file_bytes`, `model_read_bytes` | size of the model file; bytes read from it (the header is read twice) |
+| `model_read_ms`, `model_read_bytes_per_s` | time inside the firmware's read calls, and the rate that gives |
+| `model_load_ms` | the whole load step: the reads plus what the engine did with the bytes |
+| `memory_bytes.loaded` | what the engine's load step allocated and kept: the weights in their kernel layouts, tokenizer, norm vectors. About the file size (the interleaved Q4_K layout is 2.8% larger than the file's matrices) |
+| `memory_bytes.payload` | the model file in memory as it is on disk: 0 unless the engine left the file to the platform |
+| `memory_bytes.engine` | allocated while the engine started: KV cache and activations (context length times 224 KiB for Qwen3-0.6B), thread stacks |
+| `memory_bytes.page_tables`, `in_use_besides_payload`, `free` | the image's own allocator: page tables, everything handed out (engine included), and what is left. `payload` and `loaded` are in neither |
+| `cpus`, `threads` | |
+
+Memory in use is `payload + loaded + in_use_besides_payload`. Time before the
+image's entry (firmware, instance provisioning) is not in these numbers.
+
+The model is read with the firmware's file protocol, at most 8 MiB per call:
+a tensor the kernel reads as it is in the file goes straight to its final
+address, the others pass through an 8 MiB buffer on the way into their
+layout, so the file is never in memory as a whole. If the reads dominate a
+boot, the options are larger pieces, the Block I/O protocol, or reading after
+ExitBootServices with an NVMe driver of the image's own; none of these is
+built.
 
 ### Stop and reboot requests
 
@@ -180,16 +196,44 @@ The console shows `power: ...` (the source and pins) at boot, then
 
 ## Engine interface
 
-Three functions, AAPCS64 (arguments x0.., result x0, x19-x28 and the low
+Four functions, AAPCS64 (arguments x0.., result x0, x19-x28 and the low
 halves of v8-v15 preserved, x18 never touched). They are called on the boot
-core, one call at a time, with interrupts masked. Structure offsets are the
-`ENV_*`, `EI_*`, `GR_*`, `MSG_*` constants of `platform/bm.inc`.
+core, one call at a time. Structure offsets are the `ENV_*`, `EI_*`, `GR_*`,
+`MSG_*` constants of `platform/bm.inc`.
 
-**`engine_init(env) -> 0 or negative`**, once, before anything else.
+**`engine_load(env) -> LOAD_DONE | LOAD_WHOLE | negative`**, once, first,
+while the firmware still owns the machine (before ExitBootServices): the
+only time the model file can be read. Of the platform only the three
+functions in `env` exist at this point: no `plat_*` service except
+`plat_ncpus`, no console, no other core, no system call layer.
 
 | field | meaning |
 |---|---|
-| `ENV_PAYLOAD`, `ENV_PAYLOAD_LEN` | the `model=` file, whole, in memory (0, 0 if the file is absent) |
+| `ENV_NAME`, `ENV_THREADS`, `ENV_CTX`, `ENV_OPTIONS` | as for `engine_init` |
+| `ENV_FILE_SIZE` | bytes of the `model=` file (0 if the file is absent) |
+| `ENV_READ` | `read(offset, length, destination) -> 0 or nonzero`: any byte range of the file, in any order |
+| `ENV_ALLOC` | `alloc(bytes, flags) -> memory or 0`: page aligned, not zeroed, the engine's for good |
+| `ENV_FREE` | `free(block, bytes)`: give an `alloc` back |
+| `ENV_ERRMSG` | out: one line of text for a negative result, or 0 |
+
+- `LOAD_DONE`: the engine has taken what it needs of the file. The platform
+  does not read it; `engine_init` gets `ENV_PAYLOAD` 0.
+- `LOAD_WHOLE`: the engine has no use for a load step. The platform reads the
+  whole file into memory, as it did before this step existed, and
+  `engine_init` gets it in `ENV_PAYLOAD`. `echo.s` returns this.
+- negative: the file cannot be used. The platform prints `ENV_ERRMSG` on the
+  firmware's console and again on its own after boot, then `engine_load
+  failed`, and stops (`[exit 2]`) without calling `engine_init`.
+
+The platform stays model-agnostic: it serves byte ranges and memory and does
+not know what a tensor is.
+
+**`engine_init(env) -> 0 or negative`**, once, after boot services are left;
+from here on interrupts are masked and the `plat_*` services exist.
+
+| field | meaning |
+|---|---|
+| `ENV_PAYLOAD`, `ENV_PAYLOAD_LEN` | the `model=` file, whole, in memory, after `LOAD_WHOLE`; otherwise 0, 0 |
 | `ENV_NAME` | its file name |
 | `ENV_THREADS` | `threads=`, 0 = the engine's choice |
 | `ENV_CTX` | `ctx=`, 0 = the engine's choice |
@@ -227,7 +271,7 @@ sequences.
 | `plat_alloc(bytes) -> block or 0` | zeroed, page aligned (2 MiB aligned from 2 MiB up) |
 | `plat_free(block, bytes)` | returns memory only if it was the latest allocation |
 | `plat_clock_ns()`, `plat_unix_time()` | monotonic time, wall clock |
-| `plat_ncpus()` | usable cores |
+| `plat_ncpus()` | usable cores (also valid in `engine_load`) |
 | `plat_parallel_for(fn, arg, n)` | `fn(arg, i, worker)` for i in 0..n-1 on all free cores and the caller |
 | `plat_cpu_start(fn, arg) -> cpu or -1` | run one function on a free core; `plat_cpu_park()` |
 | `plat_event_seq()`, `plat_event_wait(seq)`, `plat_event_wake()` | sleep until signalled (WFE / SEV) |
@@ -243,14 +287,23 @@ interface, and both platforms provide it to the same object files:
 
 | | Linux | bare metal |
 |---|---|---|
+| model file | mapped by `model_init`; with `--stream-load` read by the loader with `pread` | read by the loader (`aarch64/loader.s`) in `engine_load`, through the platform's `read` |
 | process start, system calls | the kernel | `engine/linux_abi.s`: `svc` traps served from `plat_*` (files in memory, `mmap` = `plat_alloc`, `clone` = one core per thread, `futex` = WFE/SEV) |
 | other end of the worker protocol | `server/` (Go) | `engine/asmllm.s`: chat template (Qwen3 ids, or a v3 model's own), GENERATE/TOKEN/DONE frames |
 | HTTP | `server/` (Go) | `platform/http.s`, `api.s` |
 
-No engine source was changed for this, so the Linux binaries are bit-for-bit
-what they were. `linux_abi.s` has no model knowledge either: it is "run a
-static Linux AArch64 program as the engine" and is reusable by any engine
-built the same way.
+The load step is the one place where the image calls engine code directly
+instead of running it as a guest: `engine_load` (`engine/asmllm.s`) picks the
+kernels the way the engine's `main.s` does (`--kernel` / `--q4-kernel` among
+the `engine=` words, otherwise the table row of this CPU and thread count),
+then calls `model_load`, which makes no system call. `engine_init` starts the
+guest with those kernels named on its command line; the guest's `model_init`
+finds the model loaded and only allocates its arena. What the engine itself
+has to refuse (an unknown kernel name, `il8mmla` on a CPU without i8mm) is
+left to it: `LOAD_WHOLE`, and the guest prints its own message.
+
+`linux_abi.s` has no model knowledge: it is "run a static Linux AArch64
+program as the engine" and is reusable by any engine built the same way.
 
 ## Adding another model
 
@@ -259,11 +312,12 @@ built the same way.
 - **Another engine of the same program shape** (a Linux binary with a
   `--worker` mode): link its objects instead of `aarch64/*.o`; `linux_abi.s`
   is unchanged. If its chat template differs in more than token ids, copy
-  `engine/asmllm.s` and change `engine_generate`. Add `BM_ENG_<name>` and the
+  `engine/asmllm.s` and change `engine_generate`. Its `engine_load` can
+  return `LOAD_WHOLE` and let the guest open the file from memory. Add `BM_ENG_<name>` and the
   name to the `BM_IMAGE_RULES` list in the Makefile. A system call that
   `la_trap` does not serve returns `-ENOSYS`; add the case there.
 - **A native engine** (no Linux shape, or not an LLM at all): write
-  `engine/<name>.s` with the three functions on top of `plat_*`, as
+  `engine/<name>.s` with the four functions on top of `plat_*`, as
   `engine/echo.s` does in about 150 lines, and add the same two Makefile
   lines. The HTTP API stays chat-completions shaped; a payload with another
   API replaces `platform/api.s`, not the layers under it.
@@ -980,6 +1034,11 @@ same scripts, medians of 3:
 | `stop-instances` to `stopped` | 7.3 s | 17.2 s |
 | memory in use | payload 613 MiB + 1068 MiB (engine 1056 MiB) | 2145 MiB (`MemTotal - MemAvailable`; engine resident 790 MiB, page cache 733 MiB) |
 
+These runs are of the image before the load step existed: it read the whole
+file, and the engine then made its own copy of the weights, so both were
+resident. The image as it is now has not run on hardware; what it does to
+these figures under QEMU is in [Load step](#load-step).
+
 On c7g.xlarge, Linux launches ranged from 33.7 to 55.4 s to the first completion. The
 image listens 9.7 s after its entry on a launch and 4.1 s after a stop and
 start; all but about 0.24 s of that is the firmware reading the model. The
@@ -1023,6 +1082,37 @@ and the console prompt without a network: the device refused the TX queue.
 The driver sent placement policy 2 in CREATE_SQ where a queue in device
 memory needs 3.
 
+### Load step
+
+Not run on hardware. To confirm it on Graviton, from a checkout of this
+commit, with the same model as the runs above (`MODEL_KEY`):
+
+    cd scripts/baremetal
+    MODEL_KEY=in/<model>.asmbin ./1-upload-source.sh
+    MODEL_KEY=in/<model>.asmbin ./2-make-ami.sh
+    ./3-launch.sh c7g.xlarge
+    ./4-console.sh 10
+    ./5-http-test.sh
+    ./6-cleanup.sh --keep-ami
+    ./7-coldstart.sh c7g.xlarge 3
+    ./6-cleanup.sh
+
+What it has to show:
+
+- `5-http-test.sh` passes: the completion equals the Linux binary's answer
+  byte for byte (the helper records it with the same model).
+- Console: `platform: ... payload 0 bytes, loaded N bytes` with N within
+  1 MiB of the model file's size, `engine: ... threads 3`, and no
+  `engine_load failed`.
+- `out/boot-c7g.xlarge.json` (`/v1/internal/boot`, saved by
+  `7-coldstart.sh`; `python3 memory.py - out/boot-c7g.xlarge.json` prints
+  it as one line): `memory_bytes.payload` 0,
+  `loaded` about 614 MiB, `engine` about 451 MiB (KV cache at context 2048),
+  1066 MiB in all, against 613 + 1066 MiB before.
+- `boot_ms.listening` not above the 9.7 s (launch) and 4.1 s (stop and
+  start) measured before; `model_read_ms` against `model_load_ms` shows how
+  much of the load step is the firmware's reads.
+
 ## Verified under QEMU
 
 `qemu-system-aarch64` 8.2 (TCG) with AAVMF 2024.02, synthetic models
@@ -1055,8 +1145,21 @@ measures speed.
 | `scripts/baremetal/coldstart.py restart --reboots` against a stand-in `aws` command that drives a QEMU guest: plain stop, forced stop, a reboot that powers the guest off, a hard reset, a reboot that is not seen | each recorded as what it was, with the image's event where there was one |
 | Synthetic model of Qwen3-0.6B's shape with Q4_K projections (424 MB, `make test-baremetal-big-q4k-a64`) | identical to the Linux binary |
 | Hyper-V code against a model of the host (`make test-hyperv-a64`): hypercalls, SynIC registers and message slot, VMBus versions 5.3 / 5.1 / 4.0, offers, GPADLs of 8 to 512 pages, channel open, both rings wrapped twice in each direction (8200 frames out, 15000 and more in), NVSP 6.1 / 5 / 1, RNDIS, send-section and ring back pressure, 12 kinds of malformed input, VF announcement, shutdown and restart requests through `power.s` down to the PSCI call and the object `/v1/internal/power` returns | pass in 6 host variants; five planted bugs (ring trailer, GPADL message size, RNDIS data offset, receive-buffer bound, missing signal to a waiting host) each failed it |
-| Linux build: engine sources untouched; `build/a64/exact` and `fast` binaries identical to a build of the parent commit; `test-e2e-a64` (381 cases), `test-fast-e2e-a64` (380 cases) | pass |
+| Linux binaries with the loader linked in, against the binaries built before it, with `--stream-load`: exact build on the 87 fixture files, fast build on 24 models with every kernel forced | same stdout, stderr and exit code. The full Linux suites were not run on this commit |
 | Sources assemble with clang | yes |
+
+The load step (2026-11-30, `make test-baremetal-load-a64` and the runs
+below; the rows above were run again with it):
+
+| | result |
+|---|---|
+| Generated bytes of the image against the Linux binary built before the loader existed: Qwen3 Q8_0 (v1, v2), Q4_K, Q4_0, Q4_0 embedding, Qwen3.5, 1 and 4 cores | identical |
+| The same with the kernels forced through `engine=` (`il16sdot` + `q4il`, `il8mmla` + `q4r1`, `r1legacy`), so every interleaved layout is written by the load step | identical |
+| A model file cut to two thirds; a file that is no model | the Linux binary's error line, `engine_load failed`, `[exit 2]` |
+| `engine=--kernel nosuch` | left to the engine: whole file in memory, the engine's own message |
+| Synthetic model of Qwen3-0.6B's shape and size (644 MB), 2 cores, 3 GiB guest, kernel `il16sdot` (the one a c7g selects) | before: payload 614 MiB + engine 1054 MiB; now: loaded 614 MiB + engine 451 MiB; same generated bytes |
+| The same with the kernel QEMU's CPU gets from the table (`r2pf512`, file layout) | before: payload 614 MiB + engine 451 MiB; now: loaded 614 MiB + engine 451 MiB |
+| Milliseconds from entry to `engine_ready`, same model, 3 interleaved rounds of the image before and after (emulated, on a shared host: a rough comparison only) | `il16sdot`: before 4768 / 4488 / 4724, now 3148 / 2868 / 3678; `r2pf512`: before 3428 / 3572 / 3412, now 3737 / 3652 / 2218 |
 
 ## Not tested and limits
 
@@ -1073,6 +1176,15 @@ measures speed.
   met. DHCP renewal has not been observed (it comes at half the lease).
 - A model file must be under 4 GiB (FAT32): Qwen3-4B Q8_0 does not fit as
   one file.
+- The load step on hardware: every hardware result in this document is from
+  the image that read the whole file. Not run there: reading byte ranges
+  with the firmware's `SetPosition` / `Read` on EBS, several hundred
+  megabytes of `AllocatePages` in two blocks, engine code running before
+  ExitBootServices, the firmware's read rate with 8 MiB reads into a scratch
+  buffer instead of one large destination, token lookups in an interleaved
+  embedding.
+- The weights are one allocation, so a model needs that much contiguous
+  free memory in the firmware's map (the whole-file read needed the same).
 - Real weights on the image: Qwen3-0.6B, Q8_0 and Q4_K. Q4_0 and Qwen3.5
   run under QEMU on synthetic models.
 - Cold-start and Linux-baseline measurements: two instance types
