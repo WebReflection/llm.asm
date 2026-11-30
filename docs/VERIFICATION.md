@@ -171,7 +171,8 @@ The UEFI image of [BAREMETAL.md](BAREMETAL.md), which has the full tables. AMI b
 | Boot with no operating system to the engine: UEFI load of the 643 MB model, console, cores by PSCI, ENA network card, DHCP, HTTP listening | c7g.xlarge (4 vCPU), c7g.16xlarge (64 vCPU) | 2026-11-30 | 4 cores / 3 engine threads; 64 cores / 32 engine threads |
 | `scripts/baremetal/5-http-test.sh`: `/healthz`, `/v1/models` with and without the bearer token, a chat completion compared byte for byte with the Linux binary's answer for the same model and prompt (25 prompt + 48 completion tokens), a streamed completion | c7g.xlarge, c7g.16xlarge | 2026-11-30 | pass on both |
 | One request timed end to end from a workstation over the internet (rough, not a benchmark) | c7g.xlarge; c7g.16xlarge | 2026-11-30 | 25 + 63 tokens in 0.86 s; 22 + 256 tokens in 1.10 s |
-| The image with the model-free engine on Google Cloud, from `scripts/baremetal/gcp/`: boot, PL011 console, gVNIC card in the GQI-QPL queue format, DHCP, HTTP listening; `/healthz` through an IAP tunnel after a stop and start | Google c4a-standard-4, us-central1-a | 2026-11-30 | boots and listens 0.5 s after entry; `/healthz` answered 12 s after the start request. The HTTP test did not pass (the tunnel was refused right after instance creation) and the stop request was not confirmed; no model has run there |
+| The image with the model-free engine on Google Cloud, from `scripts/baremetal/gcp/`, HTTP through an IAP tunnel: boot, PL011 console, gVNIC card in the GQI-QPL queue format, DHCP, `/healthz`, `/v1/models` with and without the token, plain and streamed chat completion; stop request | Google c4a-standard-4, us-central1 | 2026-11-30 | listens 0.47 s after entry; all requests answered; the stop arrives as the power button on the event register at 0x09080000, and the instance is `TERMINATED` 17 s after the request |
+| The same with the DQO-RDA queue format forced (`gvnic=dqo-rda`) | Google c4a-standard-4 | 2026-11-30 | listens 0.09 s after entry; one of five requests got no answer (cause unknown); not the default. No stop test |
 | The same image under QEMU: console output and HTTP answers against the Linux binary, Qwen3 Q8 / Q4 and Qwen3.5 synthetic models, 1 and 4 cores, EL1 and EL2; ENA driver against a device model (`make test-baremetal-a64`, `test-baremetal-big-a64`) | development host | 2026-11-30 | pass |
 | Linux binaries with the bare-metal sources in the tree | development host | 2026-11-30 | `build/a64/exact` and `fast` identical to a build of the parent commit |
 | The image on Azure (Hyper-V), model-free engine, VHD made by `scripts/baremetal/azure/`: console, hypercalls, VMBus 5.3, netvsc (NVSP 6.1), DHCP, HTTP listening; `azure/5-http-test.sh` | Azure westus2, Standard_D2pls_v5 (Ampere, 2 vCPU) | 2026-11-30 | booted and served on the first try; all requests pass; the address took 6 s (fourth DHCP DISCOVER) |
@@ -192,10 +193,9 @@ Deployment and platforms:
 
 Bare-metal image (the full list is in [BAREMETAL.md](BAREMETAL.md#not-tested-and-limits)):
 
-- Graviton generations other than Graviton3, `.metal` types, Google's network card.
+- Graviton generations other than Graviton3, `.metal` types.
 - Azure beyond one size (Standard_D2pls_v5): the Cobalt sizes, accelerated networking left on, timing against Linux.
-- Graviton generations other than Graviton3, `.metal` types, Azure's network card.
-- Google Cloud beyond one boot of the model-free engine on C4A: the inference engine, the HTTP test, the stop request, the DQO-RDA queue format, N4A and T2A.
+- Google Cloud beyond the model-free engine on C4A: the inference engine and a model, sustained load, the DQO-RDA queue format without loss, cold-start timing, N4A and T2A.
 - Sustained load; more than 8 connections; packet loss.
 - Real Q4_0 and Qwen3.5 weights on the image (synthetic models under QEMU only; Q8_0 and Q4_K ran on c7g.xlarge).
 - Stop and reboot requests on anything but c7g.xlarge and c7g.16xlarge (9 stops and 9 reboots), and the sleep button's pin on EC2.
