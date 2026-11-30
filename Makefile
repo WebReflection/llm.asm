@@ -1624,11 +1624,32 @@ test-baremetal-models-a64: $(BM_BUILD)/asmllm-fast/BOOTAA64.EFI $(A64_FAST_TARGE
 		--run "$(A64_RUN)" --model $(GOLDEN_Q35)/models/synth-q1-v3.asmbin --smp $(BM_TEST_SMP) \
 		--go-server $(BUILD)/server/server
 
+# --- GGUF (aarch64/gguf.s) -----------------------------------------------------
+# gen_gguf.py writes small Qwen3-shaped GGUF files (python3 + numpy);
+# gguf_test.py requires the engine to print for each the bytes it prints for
+# the .asmbin scripts/gguf_to_asmbin.py makes of it (exact build, fast build
+# with every kernel), and to refuse the broken ones with their one line.
+#   make test-gguf-a64
+#   make test-gguf-real-a64 GGUF=x.gguf [GGUF_ASMBIN=export.asmbin]   a real file (slow under emulation)
+GGUF_DIR ?= $(BUILD)/gguf
+.PHONY: test-gguf-a64 test-gguf-real-a64
+$(GGUF_DIR)/gguf.json: $(A64_DIR)/tests/gen_gguf.py $(A64_DIR)/tests/qwen3_chat_template.jinja
+	$(PYTHON) $(A64_DIR)/tests/gen_gguf.py --out $(GGUF_DIR)
+
+test-gguf-a64: $(A64_EXACT_TARGET) $(A64_FAST_TARGET) $(GGUF_DIR)/gguf.json
+	$(PYTHON) $(A64_DIR)/tests/gguf_test.py --dir $(GGUF_DIR) --run "$(A64_RUN)" \
+		--bin exact=$(A64_EXACT_TARGET) --bin fast=$(A64_FAST_TARGET)
+
+test-gguf-real-a64: $(A64_EXACT_TARGET) $(A64_FAST_TARGET)
+	$(PYTHON) $(A64_DIR)/tests/gguf_test.py --real "$(GGUF)" $(if $(GGUF_ASMBIN),--real-asmbin "$(GGUF_ASMBIN)") \
+		--run "$(A64_RUN)" --bin exact=$(A64_EXACT_TARGET) --bin fast=$(A64_FAST_TARGET)
+
 # The load step: models streamed into the layouts of forced kernels, files the
 # engine refuses, and a case the load step leaves to the engine.
 BM_LOAD_MODELS ?= $(WORKER_MODELS)/synth-s1-v2.asmbin $(WORKER_MODELS)/synth-q1-q4k.asmbin \
-                  $(WORKER_MODELS)/synth-q0-q40e.asmbin $(GOLDEN_Q35)/models/synth-q1-v3.asmbin
-test-baremetal-load-a64: $(BM_BUILD)/asmllm-fast/BOOTAA64.EFI $(A64_FAST_TARGET)
+                  $(WORKER_MODELS)/synth-q0-q40e.asmbin $(GOLDEN_Q35)/models/synth-q1-v3.asmbin \
+                  $(GGUF_DIR)/synth-g1.gguf
+test-baremetal-load-a64: $(BM_BUILD)/asmllm-fast/BOOTAA64.EFI $(A64_FAST_TARGET) $(GGUF_DIR)/gguf.json
 	$(PYTHON) $(BM_TEST_PY) load --efi $(BM_BUILD)/asmllm-fast/BOOTAA64.EFI --linux $(A64_FAST_TARGET) \
 		--run "$(A64_RUN)" $(foreach m,$(BM_LOAD_MODELS),--model $(m)) --smp 2
 

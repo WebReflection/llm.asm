@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+"""gen_gguf.py -- small Qwen3-shaped GGUF files for the loader tests.
+
+  gen_gguf.py --out DIR [--seed N]
+
+Writes DIR/synth-g1.gguf (random Q8_0 matrices and F32 norm vectors, dim 64,
+2 layers; a made-up byte-level BPE vocabulary of 151936 entries with the Qwen
+special tokens at their ids; the stock Qwen3 chat template from
+qwen3_chat_template.jinja next to this script) and files derived from it
+that the engine must refuse, each with the line it must print:
+
+  bad-version.gguf      container version 2
+  bad-arch.gguf         general.architecture "llama"
+  bad-template.gguf     another chat template
+  bad-nokey.gguf        no qwen3.block_count
+  bad-keytype.gguf      qwen3.embedding_length as a string
+  bad-q4k.gguf          blk.1.ffn_up.weight declared Q4_K
+  bad-missing.gguf      no blk.0.attn_v.weight
+  bad-shape.gguf        blk.1.attn_q.weight with other dimensions
+  bad-untied.gguf       an output.weight tensor
+  bad-outside.gguf      a tensor offset past the end of the file
+  bad-cut-meta.gguf     the file ends inside the metadata
+  bad-cut-data.gguf     the file ends inside the tensor data
+  bad-merge.gguf        a merge of a token that does not exist
+  bad-specials.gguf     "user" is not token 872
+
+DIR/gguf.json lists them. The container is written by this script (python3 +
+numpy), in the layout of GGUF version 3: header, key / value table, tensor
+table, padding to 32 bytes, tensor data.
+"""
+import argparse
+import json
+import os
+import struct
+
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+VOCAB = 151936
+T_F32, T_Q8_0, T_Q4_K = 0, 8, 12
+U32, I32, F32, BOOL, STR, ARR = 4, 5, 6, 7, 8, 9
+SPECIALS = {151643: b"<|endoftext|>", 151644: b"<|im_start|>", 151645: b"<|im_end|>"}
+USER_DEF = {151667: b"<think>", 151668: b"</think>"}
+
+
+def b2u():
+    bs = list(range(ord("!"), ord("~") + 1)) + list(range(0xA1, 0xAD)) + list(range(0xAE, 0x100))
+    cs = bs[:]
+    n = 0
+    for b in range(256):
+        if b not in bs:
+            bs.append(b)
+            cs.append(256 + n)
+            n += 1
+    return {b: chr(c).encode() for b, c in zip(bs, cs)}
+
+
+def vocabulary(rng):
+    """tokens, types, merges: byte tokens at 1000 + b (newline at 198), words at fixed ids, merges from 2000."""
+    enc = b2u()
+    tokens = [b"[PAD%d]" % i for i in range(VOCAB)]
+    types = [5] * VOCAB
+    raw = {}
+
+    def put(i, text, t=1):
+        tokens[i] = b"".join(enc[b] for b in text) if t == 1 else text
+        types[i] = t
+        raw[i] = text
+    for b in range(256):
+        put(198 if b == 10 else 1000 + b, bytes([b]))
+    for i, text in SPECIALS.items():
+        put(i, text, 3)
+    for i, text in USER_DEF.items():
+        put(i, text, 4)
+    put(872, b"user")
+    put(77091, b"assistant")
+    merges = []
+    seen = {tokens[i] for i in raw}
+    pool = [198 if b == 10 else 1000 + b for b in b" etaoinshrdlucmfwypvbgk,.\n"]
+
+    def merge(a, b, new):
+        text = raw[a] + raw[b]
+        put(new, text)
+        merges.append(tokens[a] + b" " + tokens[b])
+        seen.add(tokens[new])
+    merge(198, 198, 271)                # "\n\n"
+    nxt = 2000
+    while len(merges) < 3000:
+        a, b = (pool[int(i)] for i in rng.integers(0, len(pool), 2))
+        if b"".join(enc[c] for c in raw[a] + raw[b]) in seen or len(raw[a] + raw[b]) > 12:
+            continue
+        merge(a, b, nxt)
+        pool.append(nxt)
+        nxt += 1
+    return tokens, types, merges
+
+
+def q8_tensor(rng, M, K):
+    q = rng.integers(-127, 128, (M, K // 32, 32), dtype=np.int8)
+    d = (rng.uniform(0.5, 1.5, (M, K // 32, 1)) / (127 * np.sqrt(K))).astype(np.float16)
+    return np.concatenate([d.view(np.uint8).reshape(M, K // 32, 2), q.view(np.uint8)], axis=2).tobytes()
+
+
+def s(b):
+    return struct.pack("<Q", len(b)) + b
+
+
+def kv(key, t, v):
+    out = s(key.encode()) + struct.pack("<I", t)
+    if t == STR:
+        return out + s(v)
+    if t == ARR:
+        et, items = v
+        out += struct.pack("<IQ", et, len(items))
+        return out + (b"".join(s(x) for x in items) if et == STR else np.asarray(items, dtype="<i4").tobytes())
+    return out + struct.pack({U32: "<I", F32: "<f", BOOL: "<?"}[t], v)
+
+
+def build(rng, template, version=3, arch=b"qwen3", drop_key=None, key_as_string=None, retype=None,
+          drop_tensor=None, reshape=None, extra_tensor=None, bad_offset=None, bad_merge=False, user_at=872):
+    dim, hidden, layers, heads, kv_heads, head_dim = 64, 96, 2, 2, 1, 32
+    tokens, types, merges = vocabulary(rng)
+    if bad_merge:
+        merges[5] = b"zz qq"
+    if user_at != 872:
+        tokens[user_at], types[user_at] = tokens[872], 1
+        tokens[872], types[872] = b"[PAD872]", 5
+    keys = [("general.architecture", STR, arch), ("general.type", STR, b"model"),
+            ("general.name", STR, b"synthetic"), ("qwen3.block_count", U32, layers),
+            ("qwen3.context_length", U32, 512), ("qwen3.embedding_length", U32, dim),
+            ("qwen3.feed_forward_length", U32, hidden), ("qwen3.attention.head_count", U32, heads),
+            ("qwen3.attention.head_count_kv", U32, kv_heads), ("qwen3.rope.freq_base", F32, 1000000.0),
+            ("qwen3.attention.layer_norm_rms_epsilon", F32, 1e-6), ("qwen3.attention.key_length", U32, head_dim),
+            ("qwen3.attention.value_length", U32, head_dim), ("tokenizer.ggml.model", STR, b"gpt2"),
+            ("tokenizer.ggml.pre", STR, b"qwen2"), ("tokenizer.ggml.tokens", ARR, (STR, tokens)),
+            ("tokenizer.ggml.token_type", ARR, (I32, types)), ("tokenizer.ggml.merges", ARR, (STR, merges)),
+            ("tokenizer.ggml.eos_token_id", U32, 151645), ("tokenizer.ggml.padding_token_id", U32, 151643),
+            ("tokenizer.ggml.bos_token_id", U32, 151643), ("tokenizer.ggml.add_bos_token", BOOL, False),
+            ("tokenizer.chat_template", STR, template), ("general.quantization_version", U32, 2),
+            ("general.file_type", U32, 7)]
+    keys = [k for k in keys if k[0] != drop_key]
+    keys = [(k, STR, b"64") if k == key_as_string else (k, t, v) for k, t, v in keys]
+    q, kvd = heads * head_dim, kv_heads * head_dim
+    tens = [("output_norm.weight", T_F32, [dim]), ("token_embd.weight", T_Q8_0, [dim, VOCAB])]
+    for l in range(layers):
+        b = "blk.%d." % l
+        tens += [(b + "attn_k.weight", T_Q8_0, [dim, kvd]), (b + "attn_k_norm.weight", T_F32, [head_dim]),
+                 (b + "attn_norm.weight", T_F32, [dim]), (b + "attn_output.weight", T_Q8_0, [q, dim]),
+                 (b + "attn_q.weight", T_Q8_0, [dim, q]), (b + "attn_q_norm.weight", T_F32, [head_dim]),
+                 (b + "attn_v.weight", T_Q8_0, [dim, kvd]), (b + "ffn_down.weight", T_Q8_0, [hidden, dim]),
+                 (b + "ffn_gate.weight", T_Q8_0, [dim, hidden]), (b + "ffn_norm.weight", T_F32, [dim]),
+                 (b + "ffn_up.weight", T_Q8_0, [dim, hidden])]
+    if extra_tensor:
+        tens.append((extra_tensor, T_Q8_0, [dim, VOCAB]))
+    tens = [t for t in tens if t[0] != drop_tensor]
+    data = bytearray()
+    infos = b""
+    for name, t, dims in tens:
+        data += b"\0" * (-len(data) % 32)
+        off = len(data)
+        if t == T_F32:
+            data += rng.uniform(0.5, 1.5, dims[0]).astype(np.float32).tobytes()
+        else:
+            data += q8_tensor(rng, dims[1], dims[0])
+        if name == retype:
+            t = T_Q4_K
+        if name == reshape:
+            dims = [dims[0], dims[1] + 32]
+        if name == bad_offset:
+            off = 1 << 40
+        infos += s(name.encode()) + struct.pack("<I", len(dims)) + b"".join(struct.pack("<Q", d) for d in dims)
+        infos += struct.pack("<IQ", t, off)
+    head = b"GGUF" + struct.pack("<IQQ", version, len(tens), len(keys)) + b"".join(kv(*k) for k in keys) + infos
+    return head + b"\0" * (-len(head) % 32) + bytes(data), len(head)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--seed", type=int, default=7)
+    a = ap.parse_args()
+    os.makedirs(a.out, exist_ok=True)
+    template = open(os.path.join(HERE, "qwen3_chat_template.jinja"), "rb").read()
+    good, meta = build(np.random.default_rng(a.seed), template)
+    T = "error: GGUF tensor "
+    bad = {
+        "bad-version": (dict(version=2), "error: unsupported GGUF version (version 3 is read)"),
+        "bad-arch": (dict(arch=b"llama"), "error: not a Qwen3 GGUF file (general.architecture is not qwen3)"),
+        "bad-template": (dict(template=template + b" "),
+                         "error: the chat template in the GGUF file is not a known Qwen template"),
+        "bad-nokey": (dict(drop_key="qwen3.block_count"),
+                      "error: GGUF metadata key qwen3.block_count is missing or has an unexpected type"),
+        "bad-keytype": (dict(key_as_string="qwen3.embedding_length"),
+                        "error: GGUF metadata key qwen3.embedding_length is missing or has an unexpected type"),
+        "bad-q4k": (dict(retype="blk.1.ffn_up.weight"),
+                    T + "blk.1.ffn_up.weight has type Q4_K, which is not supported"),
+        "bad-missing": (dict(drop_tensor="blk.0.attn_v.weight"), T + "blk.0.attn_v.weight is missing"),
+        "bad-shape": (dict(reshape="blk.1.attn_q.weight"),
+                      T + "blk.1.attn_q.weight does not have the shape the model's dimensions give"),
+        "bad-untied": (dict(extra_tensor="output.weight"),
+                       "error: model has an untied lm_head (tie_word_embeddings false), which is not supported"),
+        "bad-outside": (dict(bad_offset="blk.0.ffn_norm.weight"),
+                        "error: a tensor in the model header lies outside the file"),
+        "bad-merge": (dict(bad_merge=True),
+                      "error: GGUF tokenizer: a merge names a token that is not in the vocabulary"),
+        "bad-specials": (dict(user_at=873),
+                         "error: GGUF tokenizer: the Qwen special tokens are not at the ids the engine uses"),
+    }
+    files = {"good": ["synth-g1.gguf"], "bad": {}}
+    open(os.path.join(a.out, "synth-g1.gguf"), "wb").write(good)
+    for name, (kw, line) in bad.items():
+        tpl = kw.pop("template", template)
+        blob, _ = build(np.random.default_rng(a.seed), tpl, **kw)
+        open(os.path.join(a.out, name + ".gguf"), "wb").write(blob)
+        files["bad"][name + ".gguf"] = line
+    open(os.path.join(a.out, "bad-cut-meta.gguf"), "wb").write(good[:meta // 2])
+    files["bad"]["bad-cut-meta.gguf"] = "error: GGUF metadata is malformed, or the file ends inside it"
+    open(os.path.join(a.out, "bad-cut-data.gguf"), "wb").write(good[:len(good) - 4096])
+    files["bad"]["bad-cut-data.gguf"] = "error: a tensor in the model header lies outside the file"
+    json.dump(files, open(os.path.join(a.out, "gguf.json"), "w"), indent=1)
+    print("wrote %d files to %s (synth-g1.gguf: %d bytes)" % (2 + len(bad) + 1, a.out, len(good)))
+
+
+if __name__ == "__main__":
+    main()

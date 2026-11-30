@@ -241,7 +241,9 @@ def cmd_load(args):
             if a < 0 or b < 0 or r.returncode != 0 or s[a + 12:b] != r.stdout[:-1]:
                 print("FAIL %s:\n%s" % (name, s.decode("latin1")[-1500:]))
                 fails += 1
-            elif not k or int(k.group(1)) != 0 or not size <= int(k.group(2)) <= size + size // 8 + (1 << 20):
+            # (a GGUF file's tokenizer tables are built in memory: 8 MiB of merge table and more)
+            elif not k or int(k.group(1)) != 0 or not size <= int(k.group(2)) <= size + size // 8 + (
+                    (16 << 20) if model.endswith(".gguf") else (1 << 20)):
                 print("FAIL %s: memory of the load step: %r (file %d bytes)" % (name, k and k.groups(), size))
                 fails += 1
             else:
