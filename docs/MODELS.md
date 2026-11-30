@@ -15,6 +15,52 @@ Qwen3 dense text models with tied embeddings. All share the vocabulary (151,936)
 
 What "verified" covers is listed in [VERIFICATION.md](VERIFICATION.md).
 
+## Qwen3 with 4-bit weights (Q4_0, Q4_K)
+
+A Qwen3 model can be exported with 4-bit layer matrices, and optionally a 4-bit embedding / LM head: 0.5625 bytes per weight instead of 1.0625. Both engines read these files. The format, the exporter options and the x86 kernels are another contributor's work (upstream pull request [#64](https://github.com/alesha-pro/llm.asm/pull/64)), kept byte for byte.
+
+| | Weights | Per row of K weights | Needs |
+|---|---|---|---|
+| Q4_0 | `w = (code - 8) * d`, one fp16 `d` per 32 weights | K/2 code bytes, then K/32 fp16 scales | K a multiple of 64 |
+| Q4_K | `w = d * sc * q - dmin * m`, per 256 weights fp16 `d`, `dmin`, and a 6-bit `sc`, `m` per 32 weights | K/2 code bytes, then K/256 headers of 16 bytes | K a multiple of 256 |
+
+- The norm vectors stay FP32. Activations are quantized to int8 per 32 values as for Q8_0.
+- Q4_K is the same model of the weights as llama.cpp's Q4_K, not its byte layout.
+- The embedding / LM head is Q8_0 by default, Q4_0 with `--embed-quant q4_0` (also in a Q4_K file).
+- Qwen3-0.6B, 1.7B and 4B fit both formats. A Qwen3-1.7B export with Q4 layers is 1,133,805,760 bytes.
+- Q4 is for Qwen3 only: the exporter refuses the Q4 options for a Qwen3.5 checkpoint.
+
+| Option | Meaning |
+|---|---|
+| `--quant q8_0\|q4_0\|q4_k` | type of the seven per-layer projections (default `q8_0`: a v1 / v2 file) |
+| `--embed-quant q8_0\|q4_0` | type of the tied embedding / LM head (default `q8_0`) |
+| `--q8-keep qkv,o,gate_up,down` | projection groups to keep Q8_0 |
+| `--imatrix file.npz` | importance matrix from `scripts/make_imatrix.py`; files for Qwen3-0.6B and 1.7B are in `scripts/imatrix/` |
+| `--q4-search rmse\|none` | Q4_0 block scale: error-minimising search (default) or max / -8 |
+
+```bash
+python3 scripts/export_weights.py --model-dir models/qwen3-1.7b-bf16 --out models/qwen3-1.7b-q4_k.asmbin \
+    --quant q4_k --imatrix scripts/imatrix/qwen3-1.7b.npz
+python3 scripts/export_weights.py --model-dir models/qwen3-1.7b-bf16 --out models/qwen3-1.7b-q4_0.asmbin --quant q4_0
+```
+
+Bytes read per token (layers + LM head), computed from the shapes:
+
+| | Q8_0 | Q4 layers | Q4 layers and `--embed-quant q4_0` |
+|---|---:|---:|---:|
+| Qwen3-0.6B | 633 MB | 413 MB | 335 MB |
+| Qwen3-1.7B | 1828 MB | 1123 MB | 968 MB |
+
+Quality: `scripts/eval_quant.py` (python3 + numpy) runs text files through an engine with `--dump-all-logits` and compares perplexity, KL divergence and top-1 agreement with a NumPy FP32 forward pass of the original checkpoint. No quality numbers have been produced with it here.
+
+```bash
+python3 scripts/eval_quant.py --bf16-dir models/qwen3-1.7b-bf16 --bin build/a64/asm-llm \
+    --models models/qwen3-1.7b-q8_0.asmbin models/qwen3-1.7b-q4_0.asmbin models/qwen3-1.7b-q4_k.asmbin \
+    --texts scripts/eval_texts/*.txt --json eval-1.7b.json
+```
+
+Row layouts, arithmetic and kernels: [aarch64/DESIGN.md](../aarch64/DESIGN.md), "Q4 weights".
+
 ## Qwen3.5
 
 | Model | Shape | `.asmbin` v3 | Status |
@@ -32,8 +78,8 @@ Qwen3.5 is a different architecture from Qwen3:
 
 The format, the exporter support and the x86 implementation are an upstream pull request by tcsenpai, included here; upstream builds that x86 code only for its bare-metal OS. This repository adds:
 
-- the same x86 code as a Linux binary, as the reference: `make inference MODEL_ARCH=qwen35` -> `build/asm-llm-qwen35`. It reads v3 only; the default `build/asm-llm` is unchanged, byte for byte;
-- v3 in the ARM engine: one binary for v1, v2 and v3. Exact mode is byte-identical with `build/asm-llm-qwen35`. Fast mode uses the same five int8 kernels, the interleaved copy and the run-time kernel selection for every Q8_0 matrix of the new layers, and all kernels give the same bytes, with the NUMA copy on and off;
+- the same x86 code as a Linux binary, as the reference: `make inference MODEL_ARCH=qwen35` -> `build/asm-llm-qwen35`. It reads the Qwen3.5 layout only; the default `build/asm-llm` contains none of the Qwen3.5 code;
+- the Qwen3.5 layout in the ARM engine: one binary for v1, v2 and both version 3 layouts. Exact mode is byte-identical with `build/asm-llm-qwen35`. Fast mode uses the same five int8 kernels, the interleaved copy and the run-time kernel selection for every Q8_0 matrix of the new layers, and all kernels give the same bytes, with the NUMA copy on and off;
 - the exporter's v3 writer with shards, streaming and refusals; load-time checks for v3 files in both Linux engines; worker mode and the HTTP front end for v3 models (the engine reports the model's template token ids);
 - tests on synthetic Qwen3.5-shaped models, and a numpy reference of the model that reads the `.asmbin` file.
 
@@ -45,9 +91,20 @@ Implementation notes: [aarch64/DESIGN.md](../aarch64/DESIGN.md), "Qwen3.5 (`.asm
 |---|---|---|---|
 | v1 | `--scale-dtype fp32` | Qwen3 | fp32 block scales |
 | v2 | `--scale-dtype fp16` (the default) | Qwen3 | fp16 block scales |
-| v3 | a Qwen3.5 checkpoint | Qwen3.5 | a 256-byte header and a per-layer descriptor table, see [scripts/ASMBIN_V3.md](../scripts/ASMBIN_V3.md) |
+| v3, Q4 layout | `--quant q4_0` or `q4_k`, `--embed-quant q4_0` | Qwen3 | the 128-byte v2 header with Q4 flags and a Q4 mask, a uniform layer stride |
+| v3, Qwen3.5 layout | a Qwen3.5 checkpoint | Qwen3.5 | a 256-byte header and a per-layer descriptor table, see [scripts/ASMBIN_V3.md](../scripts/ASMBIN_V3.md) |
 
-The ARM binary reads v1, v2 and v3. On x86, `build/asm-llm-qwen35` reads v3 only.
+Version 3 names two layouts: two contributors chose the number independently, and files of both exist. The layer stride in the header (u64 at offset 88) tells them apart: 0 is the Qwen3.5 layout, any other value the Q4 layout. Files of either exporter load unchanged.
+
+| File | `build/asm-llm` (default x86) | `build/asm-llm-qwen35` | ARM binary |
+|---|---|---|---|
+| v1, v2 | runs | refused | runs |
+| v3, Q4 layout | runs | refused, one line that names the default build | runs |
+| v3, Qwen3.5 layout | refused, one line that names the qwen35 build | runs | runs |
+| layer stride 0 with a Q4 flag | refused | refused | refused |
+| layer stride with a 256-byte header | refused | refused | refused |
+
+Every refusal is one `error:` line and exit status 2. The messages and the header fields of each layout: [aarch64/DESIGN.md](../aarch64/DESIGN.md), "The two version 3 layouts".
 
 The header stores section offsets, the layer stride and the file size as 64-bit values, so files over 4 GiB need no format change. The Qwen3-4B v2 file is 10.5 MB under 2^32 bytes, its v1 file 240 MB over.
 
@@ -82,6 +139,8 @@ The prebuilt images carry exported weights: `qwen3-0.6b`, `qwen3-1.7b` (1.8 GB o
 - It refuses models the format cannot hold, such as the untied LM head of Qwen3-8B and larger.
 - Its output for Qwen3-0.6B is byte-identical to upstream's exporter (`make test-export`).
 - It writes `.asmbin` v3 for Qwen3.5, with the same shard and streaming support.
+- It writes Q4_0 and Q4_K files for Qwen3 with the quantizers of upstream pull request #64; every option gives the same bytes as that exporter (`make test-export`).
+- It refuses Q4 on row lengths that do not fit (multiples of 64 for Q4_0, 256 for Q4_K), Q4 with fp32 scales, an importance matrix of another model, and the Q4 options on a Qwen3.5 checkpoint.
 
 ## Limits checked at load
 
@@ -97,7 +156,12 @@ Qwen3 files (v1, v2):
 - a vocabulary that holds the Qwen3 special tokens;
 - every tensor inside the file.
 
-Qwen3.5 files (v3):
+Qwen3 files with Q4 weights (v3, Q4 layout), in addition:
+
+- fp16 scales; q, k, v all Q4 or none, gate and up likewise;
+- row lengths of Q4_0 matrices multiples of 64, of Q4_K matrices multiples of 256.
+
+Qwen3.5 files (v3, Qwen3.5 layout):
 
 - the Gated DeltaNet kernels handle a head dim of 128, at most 32 heads, equal key and value head counts and a conv kernel of 4;
 - rotary dims a multiple of 16;
@@ -121,6 +185,8 @@ The weights are mapped from the file and every page is read for each token, so t
 | Estimate, full context, with the copy | 1.3 GB | 2.6 GB | 5.3 GB |
 | Measured on Graviton, short prompt | 0.63 GB (631 MB) | 1.8 GB | 4.2 GB |
 | Measured on Graviton, short prompt, kernel that copies the weights | 0.85 GB (849 MB) | 2.2 GB | 4.7 GB |
+
+Q4 files: resident memory follows the file size as for Q8_0. The `q4il` kernel works on a copy of the Q4 matrices made at load time; the file pages of the copied layer matrices are released, so the layers are resident once (Q4_K: the copy is 2.8% larger than the file's matrices), and a copied embedding is resident twice. Peak RSS on an Apple M5 with the real Qwen3-1.7B, 64 tokens: 2508.6 MB as Q8_0, 1836.6 MB as Q4_0, 1857.6 MB as Q4_K.
 
 Qwen3.5-2B, peak RSS with a short prompt on Graviton2: 2.0 GB with `r1legacy`, 2.6 GB with a kernel that copies the weights.
 

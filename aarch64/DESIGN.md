@@ -11,8 +11,10 @@ two share the CLI, the worker protocol, the server and the container images.
 - 100% A64 assembly for the engine. No C, no libc, no dynamic section.
 - Same `.asmbin` model format (v1 fp32 scales and v2 fp16 scales), same CLI
   flags and `--chat` REPL behaviour as the x86 binary. The same ARM binary
-  also reads v3 (Qwen3.5), see "Qwen3.5 (`.asmbin` v3)"; its x86 reference
-  is the separate `build/asm-llm-qwen35`.
+  also reads both version 3 layouts ("The two version 3 layouts"): Qwen3
+  with Q4_0 / Q4_K weights ("Q4 weights"; x86 reference: the default
+  `build/asm-llm`) and Qwen3.5 ("Qwen3.5 (`.asmbin` v3)"; x86 reference:
+  the separate `build/asm-llm-qwen35`).
 - Only the `FAST_Q8=1` path is ported. The legacy `FAST_Q8=0` path is dropped.
 - **Exact build bit-exact with the x86 build** (`A64_EXACT=1`): every kernel
   produces byte-identical output to the x86 kernel on the same input, and the
@@ -48,6 +50,8 @@ and low 64 bits of v8-v15):
     aarch64/test_math.s     <- 01-qwen3-inference/test_math.asm
     aarch64/q8il.inc        interleaved weight copies, copy table (matmul.s)
     aarch64/q8sel.inc       run-time kernel selection, NUMA copy (matmul.s)
+    aarch64/q4.inc          Q4_0 / Q4_K kernels, exact and fast (matmul.s)
+    aarch64/q4il.inc        interleaved Q4 copies and kernels (matmul.s)
     aarch64/tests/          test harnesses, drivers, golden-vector tooling
 
 Makefile targets (top-level Makefile, next to the x86 targets):
@@ -143,10 +147,12 @@ References are recorded on x86 only, and every comparison is by bytes:
    file larger than 4 GiB; `make test-export` checks the exporter. The
    real Qwen3-1.7B and Qwen3-4B weights were run on Graviton2-5, the M5 and
    the EPYC: same exact-mode output everywhere, all fast kernels identical.
+6. Q4 weights (see "Q4 weights"): kernel vectors, synthetic v3 models and
+   malformed v3 files are part of items 1-3; emulation only so far.
 
 Native test runs: `make golden-pack` (x86) writes `build/golden-a64.tar.gz`
 with `golden/` (kernel vectors), `golden-e2e/` (recordings and synthetic
-models) and `golden-rss/` (the `test-rss-a64` model); `make test-a64-native
+models) and `golden-rss/` (the `test-rss-a64` and `test-q4-rss-a64` models); `make test-a64-native
 GOLDEN=<tarball>` on aarch64 unpacks it to `build/golden-native/` and runs
 every a64 suite through `scripts/test_a64_native.sh` with `A64_PREFIX=
 A64_RUN=` and the unpacked directories (one PASS / FAIL / SKIP line per
@@ -951,7 +957,8 @@ Qwen3-0.6B and 1.7B: `il16sdot` 95 / 261 / 321 / 320 and 34.5 / 99 / 118 /
 
 CLI (fast default build only): `--kernel <name>` forces a kernel (unknown
 name: message listing the names, exit 1); `--midr <hex>` replaces the sysfs
-value (a test hook for the table). The decode statistics line gets
+value (a test hook for the table). Matrices with 4-bit weights have their own
+kernels, a second pair of table columns and `--q4-kernel` ("Q4 weights"). The decode statistics line gets
 `, kernel=<name>` after `threads=<T>`. Other builds (exact, named variants,
 tunable) reject `--kernel` (exit 1), ignore `--midr`, and print no kernel
 name, so the exact build's output is unchanged. Neither flag is in the usage
@@ -1121,6 +1128,468 @@ check and counted. Observed worst case: 0.15 of the bound (A2), 0.20 (A5).
   per row, V1 hi/lo mix-up); each must fail the kernel tests and, where the
   bug is numeric, the e2e test.
 
+## The two version 3 layouts
+
+Two independent pieces of work gave the number 3 to different extensions of
+the format, and files of both exist, so neither is renumbered. Every byte
+either exporter wrote is read unchanged; the header says which layout a file
+has.
+
+| | Qwen3 with Q4 tensors (`kg/q4`, upstream PR #64) | Qwen3.5 (`scripts/ASMBIN_V3.md`) |
+|---|---|---|
+| header | 128 bytes, as v2 | 256 bytes |
+| `layer_stride` (u64 at 88) | bytes per layer, never 0 | 0 |
+| layers found by | `off_layers + l * layer_stride` | descriptor table at `off_layer_table` (u64 at 128), 136 bytes per layer |
+| `off_tokenizer` (u64 at 64) | 128 | 256 or more (the table comes first) |
+| flags (u32 at 60) | bit 2 (fp16 scales) required; bits 3-5 = Q4_LAYERS, Q4_EMBED, Q4K | bits 0-2 only |
+| bytes 112..127 | u32 Q4 mask at 112, then 0 | 0 |
+| weights | Q4_0 / Q4_K layer matrices, Q8_0 or Q4_0 embedding | Q8_0 |
+
+The rule, for a file with magic `ASML` and version 3 (u32 at offset 4):
+
+    layer_stride == 0  ->  Qwen3.5 layout
+    layer_stride != 0  ->  Qwen3 layout with Q4 tensors
+
+`layer_stride` is the discriminator because it is the one field both layouts
+define with disjoint values: a uniform-stride file cannot have stride 0 (a
+layer has at least its norm vectors), and the Qwen3.5 exporter writes 0
+because its layers have two sizes. After the choice each side validates its
+own layout as before, and two cross checks catch a file that mixes them:
+
+| file | `build/asm-llm` (default x86) | `build/asm-llm-qwen35` | ARM binary |
+|---|---|---|---|
+| Qwen3.5 (stride 0) | `error: this is a Qwen3.5 model file (.asmbin v3 with a layer table); use the qwen35 build (make inference-qwen35)` | runs | runs |
+| Q4 (stride != 0) | runs | `error: this is a Q4 model file (.asmbin v3 with a uniform layer stride); use the default build (make inference)` | runs |
+| stride 0 with a Q4 flag (bits 3-5) | the Qwen3.5 line above | `error: Qwen3.5 model file with Q4 flags, which is not supported` | the same line as the qwen35 build |
+| stride != 0 with `off_tokenizer >= 256` | `error: .asmbin v3 with a uniform layer stride and a 256-byte header: neither a Q4 nor a Qwen3.5 file` | the Q4 line above | the same line as the default build |
+
+Every one of these is one line on stderr and exit status 2 (`model_init`
+returns -5 with the message, like the shape checks). The x86 builds test the
+stride first, so a file of the other layout gets the line that names the
+build to use even when it is also malformed.
+
+Where the checks are: `shared/transformer.asm` `model_init` (two blocks,
+`%ifdef QWEN35` and `%ifndef QWEN35`); `aarch64/transformer.s` `model_init`.
+On ARM a Q4 file is from then on a v2 file with Q4 information
+(`CTX_VERSION` holds the layout: 1, 2, or 3 for the layer-table layout), so
+everything that depends on the Qwen3.5 layout (descriptor table, token ids
+from the header, sampling limit, the 76-byte READY frame) keys on one value,
+and a Q4 file keeps the Qwen3 behaviour: Qwen3 token ids, the 36-byte READY
+frame. Qwen3.5-layout checks then read `off_layer_table`, require `n_layers
+* 136` bytes there inside the file, a type of 0 or 1 in every descriptor,
+and non-zero in-file offsets for the slots that type needs
+(`model_check_v3`); Q4-layout checks are those of "Q4 weights", "Loader".
+
+What a reader outside these engines can test, beyond the stride: a Q4 file
+has flags with bit 2 set and no bit above bit 5, a mask (u32 at 112) of at
+most 0x7F and zero bytes at 116..127; a Qwen3.5 file has zero bytes at
+112..127 and `off_layer_table` inside the file.
+
+Exporter: `--quant q4_0|q4_k`, `--embed-quant q4_0`, `--q8-keep` and
+`--imatrix` on a Qwen3.5 checkpoint are refused (exit 2, `Q4 weights ... are
+not supported for Qwen3.5 models`): the Qwen3.5 layout has no field for a
+weight type per matrix, and the Qwen3.5 kernels (x86 and ARM) are Q8_0. A
+Qwen3 checkpoint exports to v1 / v2 / Q4 v3 and a Qwen3.5 checkpoint to the
+Qwen3.5 layout, each byte-identical to the exporter that defined it (`make
+test-export`).
+
+Tests: `bad35_q4_flags.asmbin` in the Qwen3.5 matrix (qwen35 x86 build
+recorded, ARM compared) and `bad_q4_layer_table.asmbin` in the Qwen3 matrix
+(default x86 build recorded, ARM compared); `make test-v3-cross`
+(`aarch64/tests/v3_cross.py`) runs both good files and four mixed or foreign
+ones on both x86 builds and on ARM exact and fast, expecting the table
+above (24 checks); the worker suite checks that a Q4 model gets the 36-byte
+READY frame and a Qwen3.5 model the 76-byte one.
+
+## Q4 weights (`.asmbin` v3: Q4_0 and Q4_K)
+
+4-bit weights halve the bytes a core pulls from DRAM per token for the layer
+matrices (0.5625 bytes per weight against 1.0625 for Q8_0 v2). The file
+format and the x86 arithmetic were defined by another contributor's x86
+implementation (branch `kg/q4`: exporter, `shared/matmul.asm`,
+`shared/transformer.asm`); they are taken over byte for byte, so files and
+exact-mode output interoperate with that branch. This section records the
+format, the arithmetic contract of each mode, the ARM kernels and what was
+checked. Sources: `aarch64/q4.inc` (plain kernels, exact and fast),
+`aarch64/q4il.inc` (interleaved copy and kernels), `aarch64/q8sel.inc`
+(selection), `aarch64/transformer.s` (loader), `shared/*.asm` (x86).
+
+### File format
+
+Header (128 bytes, as v2) with `version = 3`, a non-zero `layer_stride` and:
+
+| field | meaning |
+|---|---|
+| flags bit 2 (4) `FP16_SCALES` | must be set in a v3 file |
+| flags bit 3 (8) `Q4_LAYERS` | per-layer projections listed in the mask are Q4 |
+| flags bit 4 (16) `Q4_EMBED` | the tied embedding / LM head is Q4_0 (always Q4_0, also in a Q4_K file) |
+| flags bit 5 (32) `Q4K` | the Q4 projections use the Q4_K layout, else Q4_0 |
+| u32 at offset 112 | mask, bit i = projection i of (q, k, v, o, gate, up, down) is Q4; 0 means all seven |
+
+This is one of two layouts with version 3; a non-zero `layer_stride` marks
+it ("The two version 3 layouts").
+
+q, k, v run as one fused matmul, gate and up as another, so their mask bits
+must be all set or all clear (0x07, 0x30). A v3 file without Q4 flags is a v2
+file. The 4 norm vectors per layer and the final norm stay FP32. Layout,
+padding (64 bytes before each matrix, none inside the fused groups) and the
+layer stride rule are those of v2 with the row stride of each matrix's type.
+The exporter's default for `--quant q4_0` / `q4_k` keeps the embedding Q8_0.
+
+Row layouts, K weights per row, fp16 scales, row stride `K/2 + K/16` for
+both types:
+
+- **Q4_0** (K a multiple of 64): `[K/2 packed codes][K/32 fp16 d]`.
+  Packed group g (32 bytes) holds weights 64g .. 64g+63: byte j has weight
+  64g+j in its low nibble and weight 64g+32+j in its high nibble (one
+  32-byte load, mask and shift give two blocks in Q8 order). Code c in
+  [0, 15], `w = (c - 8) * d`; d may be negative (the exporter's scale search
+  yields both signs).
+- **Q4_K** (K a multiple of 256; not llama.cpp's GGUF Q4_K byte layout, the
+  same model of the weights): `[K/2 packed codes, same order][K/256 headers
+  of 16 bytes]`. Header of super-block s (8 sub-blocks of 32 weights): fp16
+  d, fp16 dmin, 8 bytes `(sc_j & 15) | (m_j & 15) << 4`, u32 with bits
+  2j..2j+1 = `sc_j >> 4` and bits 16+2j..17+2j = `m_j >> 4` (sc_j, m_j are
+  6-bit). `w = d * sc_j * q - dmin * m_j` with q the unsigned code.
+
+Exporter (`scripts/export_weights.py`, quantizers taken verbatim):
+`--quant q4_0|q4_k`, `--embed-quant q4_0`, `--q8-keep qkv,o,gate_up,down`,
+`--q4-search rmse|none` (Q4_0 block scale: an 11-point search minimising the
+squared error, or d = max / -8), `--imatrix file.npz` (per input channel mean
+x^2 from `scripts/make_imatrix.py`; weights the Q4_0 search with 23 candidate
+scales and the Q4_K search, as llama.cpp's importance matrix does). Q4_K
+scales come from a vectorised form of llama.cpp's `make_qkx2_quants` (21
+candidate scales per sub-block), then d = max scale / 63, dmin = max min / 63.
+Merged with this repository's exporter: sharded checkpoints, row-block
+streaming, refusals with exit 2 (now also: Q4 on row lengths that are not
+multiples of 64 / 256, Q4 with fp32 scales, an imatrix of another model, an
+unknown `--q8-keep` group). `make test-export` checks that every option
+gives the same bytes as the `kg/q4` exporter on a fabricated checkpoint.
+
+### Loader (both engines, same rules)
+
+`model_init`: version 1, 2 or 3 with a non-zero layer stride ("The two
+version 3 layouts"); a Q4 file without the fp16 flag, or with a partial
+q|k|v or gate|up mask, is rejected like a bad version ("failed to load", as
+on `kg/q4`). `model_check` gets the Q4 groups and adds, between the
+vocabulary check and the layer stride check: Q4_0 groups and a Q4_0
+embedding need row lengths that are multiples of 64, Q4_K groups multiples of
+256 (`error: Q4 weights need row lengths that are multiples of 64 (Q4_0) or
+256 (Q4_K)`; `kg/q4` has no such check and would read past the row). The
+layer stride and section bounds use each matrix's row stride. The context
+holds `CTX_Q4_LAYERS` (groups q|k|v, o, gate|up, down), `CTX_Q4_EMBED`,
+`CTX_Q4_TYPE`. On ARM `model_layer_table` walks the uniform layout with each
+group's row stride when it fills the layer table, so `transformer_forward`
+and `q8_prepare_model` read the same pointers for Q8 and Q4 files;
+`transformer_forward` calls `matmul_set_wq4(type)` before
+every matmul (a global the workers read after the job is published, the same
+ordering as the other job inputs) and `dequant_row_q4_0` for a Q4_0
+embedding.
+
+### Activations (all weight types)
+
+`quantize_x_q8_0` is unchanged in what it stores for Q8 (`q8_xq`, `q8_xs`:
+int8 codes in [-127, 127] per 32-value block and `xs = max_abs * (1/127)`,
+round to nearest even, same code on both engines). For Q4 it also stores per
+block `q8_xsum[b] = fl(float(sum of the block's codes) * xs[b])` (x86 too),
+and on ARM `q8_xi8[b] = 8 * (that integer sum)` (int32). The integer sum is
+exact; an invalid operation cannot occur (an infinite scale gives every
+infinite element the code -127, so the sum is not zero).
+
+### Exact arithmetic (x86 order; `A64_EXACT=1` reproduces it byte for byte)
+
+Q4_0, per row, K/128 steps of four blocks then a 64-weight tail:
+
+    s_b = fl(ws_b * xs_b)                               (4 at a time)
+    d_{b,l} = sum of 4 adjacent (c - 8) * xq products   (8 int lanes per block)
+    acc[b % 4].lane[l] += float(d_{b,l}) * s_b          (fused; tail: blocks into acc0, acc1)
+    row = hsum((acc0 + acc1) + (acc2 + acc3))           (the Q8 reduction)
+
+x86 computes the int lanes with `vpsignb` / `vpmaddubsw` / `vpmaddwd`; codes
+are in [-8, 7] and activations never -128, so plain `sdot` gives the same
+lanes (no saturation: |pair| <= 2032).
+
+Q4_K, per row, per super-block (no tail):
+
+    S_j = fl(fl(float(sc_j) * d) * xs_j),  M_j = fl(float(m_j) * dmin)
+    min.lane[j] += M_j * q8_xsum[j]                     (fused, 8 lanes)
+    acc[j % 4].lane[l] += float(d_{j,l}) * S_j          (fused; d_{j,l} from unsigned codes)
+    row = hsum(((acc0 + acc1) + (acc2 + acc3)) - min)
+
+`hsum` = add adjacent lanes twice within each 128-bit half, then low + high.
+The A64 default NaN is mapped to the x86 one at the end, as for Q8.
+`dequant_row_q4_0`: `out = float(c - 8) * d` (one multiply).
+
+### Fast arithmetic (Q4-A5; default build)
+
+The same shape as A5 for Q8: one exact integer total per block, one
+conversion, one fused multiply-add per block.
+
+    Q4_0:  T_b = sum_block (c - 8) * xq = (sum c * xq) - q8_xi8[b]
+           F[b % 4] += float(T_b) * fl(ws_b * xs_b)     for whole 128-weight groups
+           t += ...                                     the two blocks of a 64-weight tail, in order
+           row = ((F0 + F1) + (F2 + F3)) + t
+    Q4_K:  T_j = sum_block q * xq
+           F[j % 4] += float(T_j) * S_j
+           G[j % 4] += M_j * q8_xsum[j]
+           row = ((F0 + F1) + (F2 + F3)) - ((G0 + G1) + (G2 + G3))
+
+S_j, M_j, s_b and q8_xsum are computed with the exact mode's operations, so
+they are the same floats in every mode. The unsigned-code trick (subtract
+8 * sum xq once per block) removes the per-byte subtraction; all integer
+steps are exact. Every fast Q4 kernel runs this per-row sequence, so they
+give identical bytes to each other, for any range and thread count (row
+independence as for Q8).
+
+Kernels:
+
+| name | layout | notes |
+|---|---|---|
+| plain (`matmul_q4_0_range`, `matmul_q4k_range` of a fast build; `q4r1` in the run-time selection build) | the file's rows | one row at a time, 128 weights (64 code bytes) per step, prefetch as the x86 kernel (scale area + offset: one row ahead). Used by every fixed-variant and tunable build, by `q4r1`, and for matrices without a copy |
+| `q4il` | 4-row interleaved copy made at load | indexed `sdot` (`sdot v, v, v.4b[i]`): 4 packed bytes of each of the 4 rows per vector, so the row totals land in the 4 lanes without a reduction tree; scale data inline |
+
+Why a copy: the file keeps a row's scale data after all of its codes, so a
+row is two streams and the second restarts every row; for Q8 that cost 20%
+at one thread on Neoverse V1 before the scales moved next to their weights
+("Interleaved repack"). The file format is left alone and the load-time copy
+fixes it. Layout of the copy (`q4il.inc`), per group of 4 rows, in "pairs"
+(the file's 32-byte packed group: 64 weights, two blocks):
+
+- pair = 128 code bytes, packed bytes 4k..4k+3 (k = 0..7) of row r at
+  `16k + 4r`, then 16 bytes of scale data for the pair's two blocks and 4
+  rows;
+- Q4_0: scale data = 8 fp16 (block 2p rows 0..3, block 2p+1 rows 0..3);
+  group = K/64 pairs of 144 bytes = 4 row strides: the copy has the matrix's
+  size (plus zero rows up to a multiple of 4);
+- Q4_K: a super-block is 16 bytes (fp16 d rows 0..3, fp16 dmin rows 0..3)
+  and its 4 pairs; a pair's scale data = the 6-bit sc and m of its two
+  sub-blocks for the 4 rows, unpacked to one byte each. 592 bytes per
+  super-block against 576 in the file: the copy is 2.8% larger.
+
+Instruction counts of the `q4il` inner loop, per pair (4 rows x 64 weights):
+Q4_0 55 (8 x load / and / ushr / 2 sdot, 2 activation loads, 2 movi, 15 for
+the two blocks' offsets, scales and fmla), Q4_K 64 (24 for the scale part:
+widening the 6-bit bytes, two multiplies per scale, the min term). Per 32
+weights of a row that is 6.9 and 8.0, against 6.5 for Q8 `il16sdot`, which
+moves twice the bytes for them. The floor for 4-bit codes with `sdot` is the
+8 x 5 = 40 of the code vectors: mask, shift and two dot products per 16
+bytes, where Q8 needs one dot product. A loop with 16-byte row
+chunks, one accumulator per row and block and an addp tree takes 72 and 84
+(commit 327673a; its M5 numbers are in `docs/BENCHMARKS.md`). Considered and
+not done:
+`usdot` / `smmla` on the packed bytes (the low and high nibbles meet
+different activations, so the cross terms have to be removed again: no
+fewer operations); storing fl(sc * d) per sub-block in the Q4_K copy (saves
+4 instructions per pair for 4 more bytes per 32 weights, 25% more to read);
+a cheaper Q4_K header decode in the plain kernel `q4r1` (about 45
+instructions per 256 weights of one row; it is the fallback kernel).
+
+No `smmla` variant was written: on the Q8 kernels i8mm gave no consistent
+gain over `sdot` in the forced-kernel sweeps above, and a 4-bit `smmla`
+kernel needs the codes unpacked into another interleave; without hardware
+to measure it there is no case for it.
+
+Cost of the copy (computed from the layout, not measured): memory as for the
+Q8 copies: each copied layer matrix has its file pages released, so layers
+are resident once (Q4_K: 1.028 times); a copied embedding stays resident
+twice (the Q8 kernel's copy for a Q8_0 embedding, the Q4 kernel's for a
+Q4_0 one). Load time: one pass over the Q4 matrices, single-threaded; the
+Q4_K repack unpacks 16 scale bytes per 256 weights with scalar code. Not
+measured on hardware.
+
+Bytes read per token (computed; layers + LM head, v2 scales): Qwen3-0.6B
+Q8_0 633 MB, Q4 layers with the default Q8_0 embedding 413 MB (0.65), with
+`--embed-quant q4_0` 335 MB (0.53); Qwen3-1.7B 1828 MB, 1123 MB (0.61),
+968 MB (0.53). With the default export the Q8_0 LM head is 29-40% of what is
+left.
+
+### Error bound (kernel, derived)
+
+All modes compute the same real number per row,
+
+    Q4_0: R = sum_b s_b * sum_l d_{b,l}
+    Q4_K: R = sum_j S_j * sum_l d_{j,l} - sum_j M_j * q8_xsum[j]
+
+with the factors identical floats in every mode and the integer parts exact
+(|block total| <= 32 * 15 * 127 < 2^24, so the conversion is exact). The
+float part accumulates terms with fmla (one rounding, product exact) and
+fadd / fsub / faddp (one rounding each):
+
+    |computed - R| <= gamma_h * T + N * 2^-150
+    T = sum |factor| * sum_l |d_l|   (+ sum_j |M_j * q8_xsum[j]| for Q4_K)
+    gamma_h = h*u / (1 - h*u), u = 2^-24, h <= ceil(nb/4) + 8, N <= 10*nb + 16
+    |fast - exact| <= 2 * gamma_h * T + 2 * N * 2^-150
+
+h counts the longest chain: nb/4 accumulator updates, the tail, and the row
+reduction (at most 6 in exact mode, 3 in fast mode). Rows with a non-finite
+exact result or factor, or where `T * (1 + gamma_h)` overflows float32, are
+excluded and counted. Observed worst case (`fast_q4_kernels.py`): 0.154 of
+the bound on the golden inputs, 0.088 on the random matrices. End to end the
+same empirical logit tolerance as for Q8 applies (`fast_e2e.py`).
+
+### Exact and fast output on a real model
+
+Fast and exact mode differ in the last bits of every matmul result (the
+bound above), for Q4 exactly as for Q8. The generated text is the same until
+some step where two logits are closer than that difference moved them (a
+near tie, or a sampled token at a boundary); from there the texts diverge.
+Whether that happens within a given number of tokens depends on the model
+and prompt, not on the format: in the first run on real weights (below) the
+64-token outputs of exact and fast mode had the same hash for Q8_0 and Q4_K
+and different hashes for Q4_0. That is within the contract; it is not
+evidence for or against either kernel. The check that separates a near tie
+from a wrong kernel is the one `fast_e2e.py` does on the synthetic models:
+dump the logits of the first differing step in both modes (`--tokens <prompt
+and the tokens before it> -n 1 --dump-logits`) and require them within the
+logit tolerance and the exact top-2 margin below twice that. It was not run
+on the real Q4_0 case. What the contract does promise, and what that run
+showed for every kernel and thread count: all fast kernels print the same
+text.
+
+### Kernel selection for Q4
+
+A v3 file usually holds both formats (Q4 layers, Q8_0 embedding), so the
+run-time selection build selects one kernel per format: the Q8 kernel as
+before, and a Q4 kernel (`q4r1` or `q4il`) for Q4_0 and Q4_K matrices.
+`q8_sel_tab` rows have two more columns (Q4 kernel at or below the row's
+thread threshold, and above it). **These columns are not measured**: each is
+set to the layout family of the Q8 kernel next to it (interleaved copy ->
+`q4il`, plain -> `q4r1`), on the reasoning that the Q8 sweeps measured the
+memory walk, not the arithmetic. Unknown CPUs get `q4r1` (no copy, no extra
+memory), like `r2pf512` for Q8. `--q4-kernel <name>` forces the Q4 kernel
+(unknown name: the names listed, exit 1; other builds reject it with exit 1);
+`--kernel` keeps its meaning. For a model with Q4 tensors the decode
+statistics line ends `, kernel=<q8 name>, q4=<q4 name>`; for any other model
+it is unchanged. The dispatcher indexes its function pointers by the weight
+type of the current matmul (`q8_hit_fn[3]`, `q8_miss_fn[3]`, `q8_rp_fn[3]`);
+the copy table, the NUMA copy (a plain byte copy for `q4r1`, the interleaved
+copy for `q4il`, both under the interleave policy), the page release and
+worker mode work per matrix with its type. The fixed-variant, tunable and
+repack builds run Q4 matrices with the plain Q4 kernels on the file mapping.
+
+### `--dump-all-logits`
+
+From `kg/q4` (needed by `scripts/eval_quant.py`): `--dump-all-logits <path>`
+writes the float32 logits of every prompt position (the file is rewritten
+per `run_tokens` call, i.e. per chat turn). Both engines. Unlike on `kg/q4`
+it is not in the usage text (the usage text of this repository's engines is
+compared between architectures and kept as it was) and it is ignored in
+worker mode.
+
+### Tests
+
+x86 references are recorded on x86 as for Q8; nothing is recorded on ARM.
+
+- `make test-q4` (x86, numpy): `kg/q4`'s unit test of the x86 kernels
+  against a NumPy reference.
+- `make test-kernels-a64`: golden groups `quantize_x_q4` (300 cases incl.
+  arbitrary bit patterns), `dequant_row_q4_0` (300), `matmul_q4_0_range`
+  (431: K 64 to 16384 with and without the tail, any nibble, signed and edge
+  fp16 scales, ranges incl. empty and reversed), `matmul_q4k_range` (255:
+  random headers incl. all-63 scales, zero mins, edge d / dmin). Exact ARM
+  kernels byte-identical with x86.
+- `make test-e2e-a64`: six synthetic v3 models (`gen_synth_model.py`
+  `Q4_MODELS`: Q4_0 and Q4_K, all projections or only some groups, Q8_0 or
+  Q4_0 embedding, row lengths with the 64-weight tail) in 73 cases (greedy,
+  sampling, logit dumps, chat, `--dump-all-logits`, thread counts 1 to 16),
+  9 malformed Q4 files (`err-q4-*`: missing fp16 flag, partial masks, row
+  lengths, stride, a v3 file read as Q8, truncation) and 4
+  `--dump-all-logits` cases on Q8 models. The x86 recording asserts identical
+  output across thread counts.
+- `make test-fast-e2e-a64`: the same cases, fast build against the x86
+  recordings under the Q8 rules (logit tolerance, near-tie analysis).
+- `make test-q4-kernels-a64` (`fast_q4_kernels.py`): the plain fast kernels
+  (two fixed-variant drivers) and `q4r1` / `q4il` of the run-time selection
+  build on the golden Q4 inputs and on random matrices: identical bytes
+  between all drivers, every range identical to the single-row results,
+  rows outside the range untouched, bound against exact.
+- `make test-q4-e2e-a64`: the Q4 cases with `--q4-kernel q4r1` / `q4il` and
+  without, then again with `--numa-interleave=1`, byte-identical with the V19
+  engine; the worker's Q4 group (`worker_test.py --group q4`) with the
+  interleaved kernels. `make test-rt-sel-a64` covers the Q4 table columns and
+  `--q4-kernel` errors; `make test-worker-a64` / `test-worker-x86` include
+  the Q4 group.
+- `make test-q4-rss-a64`: the file pages of copied Q4 matrices are released
+  (model `synth-rss-q4k`).
+- `make test-q4-plant-a64`: a planted bug in the exact Q4_K kernel fails the
+  golden kernel group and the exact e2e case of a Q4_K model only; one in
+  the `q4il` kernel and one in the Q4_K repack fail the fast Q4 kernel test
+  and the e2e run for `q4il` only.
+- `make test-export`: Q4 exporter options, header fields, refusals, round
+  trip through the reference decoders, byte identity with the `kg/q4`
+  exporter, and both engines on the exported files.
+- Native: suite `q4` of `scripts/test_a64_native.sh` (= `make test-q4-a64`),
+  next to `kernels`, `e2e`, `fast`, `rt`, which include the Q4 cases; the
+  golden tarball carries the Q4 vectors, recordings and models.
+- Micro-benchmark: `q8_bench K M N q4_0|q4_k [q4r1|q4il]` (the kernel name
+  needs `build/a64/rt/q8_bench`). Hardware sweep: `scripts/bench_q4.sh`.
+
+### Verified, and not
+
+Run on the x86 development host (2 cores; ARM binaries under `qemu-aarch64
+-cpu max`), on synthetic random-weight models:
+
+- the x86 engine after the merge reproduces every earlier x86 recording
+  (the 753 golden files of the unmodified tree: kernel vectors, e2e stdout,
+  stderr with timings masked, logit dumps, model files), so Q8 v1 / v2
+  behaviour did not change; the ARM exact build reproduces the same
+  recordings (`test-e2e-a64`);
+- ARM exact = x86 on the Q4 kernels and the Q4 models (above);
+- all fast Q4 kernels identical to each other, kernel level and end to end,
+  with and without the NUMA copy, in worker mode;
+- the exporter gives the `kg/q4` exporter's bytes for every option.
+
+Procedure for hardware and real weights (the export, the engines and
+`bench_q4.sh` ran on the M5; the rest was not run):
+
+    # x86 host: references for the native ARM suites
+    make golden-pack                                   # -> build/golden-a64.tar.gz
+    # ARM host: every suite natively (q4 = the Q4 suites; kernels, e2e, fast, rt include Q4 cases)
+    make test-a64-native GOLDEN=golden-a64.tar.gz
+    # export (any host), then the same output on x86 and ARM exact, and fast kernels against each other
+    python3 scripts/export_weights.py --model-dir models/qwen3-1.7b-bf16 --out models/qwen3-1.7b-q4_k.asmbin \
+        --quant q4_k --imatrix scripts/imatrix/qwen3-1.7b.npz
+    scripts/verify_real_model.sh -e build/asm-llm -m models/qwen3-1.7b-q4_k.asmbin                # x86
+    scripts/verify_real_model.sh -e build/a64/exact/asm-llm -m models/qwen3-1.7b-q4_k.asmbin      # ARM: same FINGERPRINT
+    scripts/verify_real_model.sh -e build/a64/asm-llm -m models/qwen3-1.7b-q4_k.asmbin -x "--q4-kernel q4r1"
+    scripts/verify_real_model.sh -e build/a64/asm-llm -m models/qwen3-1.7b-q4_k.asmbin -x "--q4-kernel q4il"   # same FINGERPRINT as q4r1
+    # speed: formats x Q4 kernels x threads, llama.cpp GGUF, load cost, micro-benchmark
+    make bench-q4-a64 A64_PREFIX= A64_RUN= MODELS="q8_0=... q4_0=... q4_k=..." \
+        LLAMA_BENCH=/path/llama-bench GGUFS="gguf-q4_k_m=... gguf-q4_0=..."
+    # quality (python3 + numpy, minutes per text)
+    python3 scripts/eval_quant.py --bf16-dir models/qwen3-1.7b-bf16 --bin build/a64/asm-llm \
+        --models models/qwen3-1.7b-q8_0.asmbin models/qwen3-1.7b-q4_0.asmbin models/qwen3-1.7b-q4_k.asmbin \
+        --texts scripts/eval_texts/*.txt
+
+Then set the Q4 columns of `q8_sel_tab` from the sweep.
+
+Hardware: one machine, an Apple M5 (Linux VM), with the real Qwen3-1.7B, on
+the Q4 branch before its merge with the Qwen3.5 code: commit 327673a (the
+72 / 84-instruction loop) and commit 9b87f36 (the current loop). Both
+exports are 1,133,805,760 bytes; the text is identical for every Q4 kernel
+and thread count. With the current loop Q4_0 decodes at 1.14x the Q8_0
+speed at one thread (45.2 against 39.6 tok/s) and 1.43x at 12 (189.3
+against 132.5); with the earlier loop 40.2 against 37.8 and 170.2 against
+131.3. Tables, llama.cpp numbers and peak RSS: `docs/BENCHMARKS.md`, "Apple
+M5, Qwen3-1.7B with Q4 weights". The merge changed the loader and the layer
+pointers, not the kernels.
+
+Not done:
+
+- No run on Graviton or any ARM hardware other than the M5, and none of the
+  merged Qwen3.5 + Q4 binary. The Q4 columns of the kernel table follow
+  the Q8 measurements (`q4il` is the faster kernel on the M5); the prefetch
+  of the plain kernel is unmeasured.
+- Quality (perplexity) of Q4_0 / Q4_K exports, the shipped imatrix files,
+  and the reported x86 numbers of `kg/q4` were not reproduced.
+  `scripts/eval_quant.py` was only run on a fabricated checkpoint.
+- Load time with Q4 copies on a real model (computed only; peak RSS is
+  measured on the M5).
+- A real set_mempolicy placement of the Q4 copies (qemu has no NUMA).
+- The bare-metal OS loads v3 files through the shared loader but its banner
+  still says Q8_0 (the `kg/q4` banner change was not taken); not booted with
+  a Q4 file here.
+
 ## Measured performance
 
 Measured on 2026-11-29, before merging upstream 47808f6. The tables for
@@ -1274,11 +1743,13 @@ Files: `aarch64/transformer.s` (loader, layer table, `deltanet_layer`,
   header's `argmax_limit` instead of the vocabulary (`pick_next_token`), the
   header's `<|im_end|>` / newline ids when a chat turn is closed in the KV
   sequence, the v3 load checks, and the longer READY frame. The forward pass
-  is upstream's. That binary reads v3 only, as upstream's kernel does. The
-  default x86 binary (`build/asm-llm`), `test_math`, the trainer and the
-  default bare-metal kernel assemble to the same bytes as before (checked
-  with sha256 against a build of the commit before this work).
-- **One ARM binary for v1, v2 and v3.** `model_init` turns either layout
+  is upstream's. That binary reads the Qwen3.5 layout only, as upstream's
+  kernel does, and refuses a Q4 file by name ("The two version 3 layouts").
+  The Qwen3.5 work left the default x86 binary (`build/asm-llm`),
+  `test_math`, the trainer and the default bare-metal kernel byte-identical
+  (checked with sha256 against a build of the commit before it; the Q4
+  support, added on top, changes the default binary).
+- **One ARM binary for v1, v2 and both v3 layouts.** `model_init` turns either layout
   into one table (`CTX_LAYER_TAB`, 128 bytes per layer: type, 12 tensor
   pointers in descriptor-slot order, rows of the fused projection, columns of
   the output projection). For v1 / v2 the table is the pointer walk over the
@@ -1316,19 +1787,7 @@ Files: `aarch64/transformer.s` (loader, layer table, `deltanet_layer`,
   fabricated checkpoint (`make test-export`). It refuses what the engines
   refuse (below).
 - **Fixture change.** `bad_version.asmbin` now carries version 9: version 3
-  is a real format for the ARM binary.
-
-### What makes a file v3 for the loaders
-
-Magic `ASML` and `version == 3` (u32 at offset 4) select the v3 path; nothing
-else is used as a discriminator. The checks then read `off_layer_table` (u64
-at 128), require `n_layers * 136` bytes there inside the file, a type of 0 or
-1 in every descriptor, and non-zero in-file offsets for the slots that type
-needs. `layer_stride` (u64 at 88, 0 in every v3 file the exporter writes) and
-`off_tokenizer >= 256` are not checked. A file that carries version 3 with
-the 128-byte v2 header would be rejected by these checks (its bytes at 128
-are tokenizer data), but with a message about the layer table, not about the
-version.
+  is a real format for every binary.
 
 ### Layer math as implemented
 

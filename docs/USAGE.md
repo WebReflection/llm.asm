@@ -40,10 +40,10 @@ Binary sizes:
 
 | Binary | Size |
 |---|---:|
-| AArch64, fast | 37,352 B |
-| AArch64, exact | 28,768 B |
-| x86-64 (worker mode, CPU check, quota cap, model checks) | 20,296 B |
-| x86-64, Qwen3.5 build | 24,336 B |
+| AArch64, fast | 45,600 B |
+| AArch64, exact | 31,976 B |
+| x86-64 (worker mode, CPU check, quota cap, model checks, Q4 kernels) | 23,440 B |
+| x86-64, Qwen3.5 build | 26,704 B |
 | x86-64, upstream | 15,064 B |
 
 Both AArch64 binaries read v1, v2 and v3 files.
@@ -57,6 +57,8 @@ The x86-64 engine (`01-qwen3-inference/`, `shared/`) is upstream's, with these c
 - A model file whose shape the engine cannot run, or that is shorter than its header says, is rejected at load time with one error line and exit status 2 (the same check and text as the ARM engine, see [MODELS.md](MODELS.md#limits-checked-at-load)).
 - A `--worker` mode, see [Worker mode and server](#worker-mode-and-server).
 - A Qwen3.5 build (`make inference MODEL_ARCH=qwen35`) from an upstream pull request, see [MODELS.md](MODELS.md#qwen35).
+- Q4_0 and Q4_K weights in the default build, from upstream pull request #64, see [MODELS.md](MODELS.md#qwen3-with-4-bit-weights-q4_0-q4_k). Each build refuses the version 3 layout of the other with one line that names the build to use.
+- `--dump-all-logits <path>` writes the logits of every prompt position (used by `scripts/eval_quant.py`).
 
 ## Exact and fast mode
 
@@ -89,6 +91,19 @@ The fast build picks its matmul kernel at startup from the CPU (MIDR_EL1, read f
 - `il16sdot` and `il8mmla` work on an interleaved copy of the weights made at load time.
 
 The measurements behind each row are in [aarch64/DESIGN.md](../aarch64/DESIGN.md), "Run-time kernel selection".
+
+Q4 matrices ([MODELS.md](MODELS.md#qwen3-with-4-bit-weights-q4_0-q4_k)) have their own two kernels, which give identical bytes:
+
+| Kernel | Works on |
+|---|---|
+| `q4r1` | the file layout, one row at a time |
+| `q4il` | a copy made at load time: four rows interleaved with their scale data inline, one sequential stream per row group |
+
+- The table has a Q4 column: `q4il` where the Q8 kernel of that row is an interleaved one, `q4r1` otherwise and on unknown CPUs. The column follows the Q8 measurements; it has not been measured on Graviton.
+- `--q4-kernel q4r1|q4il` forces the Q4 kernel. `--kernel` still selects the kernel for the Q8_0 matrices of the file, by default the embedding / LM head.
+- For a model with Q4 tensors the statistics line ends with `kernel=<name>, q4=<name>`.
+- In exact mode (`A64_EXACT=1`) a Q4 file gives the x86 engine's output byte for byte at any thread count.
+- The NUMA copy and worker mode work with Q4 files.
 
 ## NUMA
 

@@ -28,6 +28,19 @@ Run as `make <target>`. On x86-64 they run the A64 binaries under `qemu-aarch64`
 | `test-bigfile` | a model file larger than 4 GiB (sparse) on the x86 engine, exact mode and every fast kernel |
 | `test-export` | the exporter on fabricated single-file and sharded checkpoints, byte-identical to upstream's exporter (Qwen3 and Qwen3.5) |
 
+## Q4 targets
+
+Synthetic Qwen3 models with Q4_0 and Q4_K tensors; the x86 reference is the default `build/asm-llm`. The Q4 kernel vectors and Q4 models are also part of `test-kernels-a64`, `test-e2e-a64`, `test-fast-a64`, `test-rt-a64`, `test-worker-a64` and `test-export`.
+
+| Target | Covers |
+|---|---|
+| `test-q4-kernels-a64` | the fast Q4 kernels against each other, the exact kernels and the error bound |
+| `test-q4-e2e-a64` | `--q4-kernel` end to end, with and without the NUMA copy |
+| `test-q4-rss-a64` | released file pages after a Q4 weight copy |
+| `test-q4-a64` | runs the three above |
+| `test-q4-plant-a64` | planted Q4 kernel bugs are caught by the suites that should catch them |
+| `test-v3-cross` | the two version 3 layouts: each x86 build refuses the other layout by name, the ARM binary runs both, files that mix the layouts give one error line on every engine |
+
 ## Qwen3.5 targets
 
 These use `.asmbin` v3 synthetic models; the x86 reference is `build/asm-llm-qwen35`.
@@ -47,6 +60,7 @@ These use `.asmbin` v3 synthetic models; the x86 reference is `build/asm-llm-qwe
 | Target | Covers |
 |---|---|
 | `make test-math` and `python3 scripts/test_math.py build/test_math` | math kernels |
+| `make test-q4` | Q4 kernels against NumPy |
 | `make test-threads-x86` | automatic thread count with the quota cap |
 | `make test-worker-x86` | worker protocol with the x86 engine |
 | `make test-server-x86` | front end with the x86 engine |
@@ -73,10 +87,12 @@ Suites it runs:
 | Suite | Condition |
 |---|---|
 | `test-kernels-a64`, `test-cpus-a64`, `test-e2e-a64`, `test-fast-a64`, `test-rt-a64`, `test-numa-a64`, `test-tune-a64`, `test-repack-e2e-a64`, `test-tp-stress-a64-all`, `test-worker-a64`, `test-rss-a64`, `test-bigfile` | always |
+| `test-q4-a64` (suite name `q4`) | fails with a tarball that has no Q4 models |
 | `test-server` | if Go is installed |
 | `test-export` | in a git checkout only |
 | `test-q35-e2e-a64`, `test-q35-fast-a64`, `test-q35-rt-a64`, `test-q35-worker-a64`, `test-q35-server` (suite names `q35-e2e` ... `q35-server`) | skipped with a tarball made before they existed |
 | `test-q35-ref` | if numpy is installed |
+| `test-v3-cross` (suite name `v3-cross`) | skipped with a tarball that lacks the Qwen3.5 or Q4 models |
 
 Checks that need qemu (the `-strace` trace of `set_mempolicy`, a `-cpu neoverse-n1` runner without i8mm) print `SKIP`. On a CPU without i8mm the `il8mmla` kernel and the smmla tunables are left out.
 
@@ -101,4 +117,4 @@ It exports the model, checks the prompt token ids, the generated ids and the fir
 
 ## Benchmarks
 
-`make bench-a64` runs an interleaved sweep against llama.cpp: [BENCHMARKS.md](BENCHMARKS.md#method).
+`make bench-a64` runs an interleaved sweep against llama.cpp: [BENCHMARKS.md](BENCHMARKS.md#method). `make bench-q4-a64` (`scripts/bench_q4.sh`) runs the Q8_0 / Q4_0 / Q4_K sweep: [BENCHMARKS.md](BENCHMARKS.md#apple-m5-qwen3-17b-with-q4-weights).

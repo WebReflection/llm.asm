@@ -113,6 +113,38 @@ Commit fcaed45; the engine sources have not changed since. The export is 2,015,7
 | x86 targets and the Qwen3.5 worker and server tests | EPYC (c7a.4xlarge) | 2026-11-30 | pass |
 | x86 Qwen3.5 Linux binary on the real weights | EPYC (c7a.4xlarge) | 2026-11-30 | passes the six checks, prints the same FINGERPRINT as the ARM machines; its generated ids on the five prompts match the ARM results |
 
+## Q4 weights, test suites on synthetic models
+
+Synthetic random-weight Qwen3 models with Q4_0 and Q4_K tensors (all layers, mixed Q8 / Q4 groups, Q4 embedding). Per-suite details: [aarch64/DESIGN.md](../aarch64/DESIGN.md), "Q4 weights".
+
+| Check | Where | Date | Result |
+|---|---|---|---|
+| x86 engine with the Q4 support against every x86 recording made before it (kernel vectors, end-to-end output, logit dumps; 754 files) | development host only | 2026-11-29 | the same bytes; only the `bad_version` fixture (now version 9) and the model list differ |
+| ARM exact mode against the x86 engine on the Q4 kernel vectors and six Q4 models at 1 to 16 threads (`test-kernels-a64`, `test-e2e-a64`) | development host only | 2026-11-29 | byte for byte |
+| Fast Q4 kernels `q4r1` and `q4il` against each other and against the error bound of exact mode, kernel level and end to end, NUMA copy off and on (`test-q4-a64`, `test-fast-a64`, `test-rt-a64`) | development host only | 2026-11-29 | identical bytes between the kernels; inside the bound |
+| Worker protocol on Q4 models, 36-byte READY frame (`test-worker-a64`, `test-worker-x86`) | development host only | 2026-11-29 | pass |
+| Malformed Q4 files, both engines (e2e cases `err-q4-*`) | development host only | 2026-11-29 | the same error line on both |
+| Planted Q4 kernel bugs (`test-q4-plant-a64`) | development host only | 2026-11-29 | caught |
+| Exporter Q4 output against the exporter of upstream pull request #64, every option, fabricated checkpoint (`test-export`) | development host only | 2026-11-29 | the same bytes |
+| Exporter and x86 kernel sources of pull request #64 (head af0b150) against the versions ported here | development host only | 2026-11-29 | identical files |
+
+## Q4 weights, real Qwen3-1.7B
+
+| Check | Where | Date | Result |
+|---|---|---|---|
+| Q4_0 and Q4_K exports, text from every Q4 kernel and thread count (`scripts/bench_q4.sh`), commits 327673a and 9b87f36 of the Q4 branch | M5 | 2026-11-29 | sane text, identical across kernels and thread counts |
+| Decode speed and peak RSS against Q8_0 and llama.cpp | M5 | 2026-11-29 | [BENCHMARKS.md](BENCHMARKS.md#apple-m5-qwen3-17b-with-q4-weights) |
+
+## Qwen3.5 and Q4 in one tree
+
+The code that holds both features, with the layer stride deciding between the two version 3 layouts.
+
+| Check | Where | Date | Result |
+|---|---|---|---|
+| Every Qwen3 Q8_0 suite, every Q4 suite and every Qwen3.5 suite of [TESTING.md](TESTING.md), with the planted-bug targets and `check-a64-clang` | development host only | 2026-11-29 | pass |
+| `test-v3-cross`: both x86 builds and ARM exact and fast on a Q4 file, a Qwen3.5 file and four files that mix or swap the layouts (24 checks) | development host only | 2026-11-29 | each x86 build refuses the other layout with the line that names the right build; ARM runs both; mixed files give one error line, exit status 2 |
+| Exporter: Q4 options on a Qwen3.5 checkpoint (`test-export`) | development host only | 2026-11-29 | refused, exit status 2 |
+
 ## Not tested
 
 Deployment and platforms:
@@ -134,6 +166,16 @@ Benchmarks:
 
 - Repeatability across days and across instances of the same type: every number in [BENCHMARKS.md](BENCHMARKS.md) is from one day and one instance per type.
 - Open: Graviton5 at two threads, forcing `il16sdot` measured 81.9 tok/s while the automatic choice (also `il16sdot`) measured 88.8; not explained beyond run-to-run variation.
+
+Q4 weights:
+
+- Any hardware other than the Apple M5: no Graviton run, no x86 hardware run.
+- The merged Qwen3.5 + Q4 binaries on any hardware; the `q4` and `v3-cross` suites natively on ARM.
+- The Q4 column of the kernel table: it follows the Q8 measurements.
+- Quality (perplexity, KL divergence) of Q4_0 and Q4_K exports and of the shipped importance matrices: `scripts/eval_quant.py` was run on a fabricated checkpoint only.
+- Load time with the `q4il` copy on a real model, and the page placement of a NUMA copy of Q4 matrices.
+- Q4 weights for Qwen3.5: not implemented; the exporter refuses them.
+- The bare-metal OS with a Q4 file: not booted.
 
 Qwen3.5:
 

@@ -78,6 +78,33 @@ Apple M5 (Linux VM), Qwen3.5-2B:
 | interleaved with llama.cpp, this engine | 32.2 | 96.8 | 112.6 | 120.1 |
 | interleaved with llama.cpp, llama.cpp | 24.9 | 66.0 | 102.0 | 94.3 |
 
+## Apple M5, Qwen3-1.7B with Q4 weights
+
+Measured on 2026-11-29 with the real Qwen3-1.7B weights on an Apple M5 (Linux VM of Docker Desktop), commit 9b87f36 of the Q4 branch, 64 generated tokens, median of 3. llama.cpp runs GGUF files of the same model. Decode tok/s:
+
+| | 1 thread | 4 | 8 | 12 | peak RSS |
+|---|---:|---:|---:|---:|---:|
+| this engine, Q8_0 | 39.6 | 107.2 | 119.6 | 132.5 | 2508.6 MB |
+| this engine, Q4_0 | 45.2 | 129.1 | 172.2 | 189.3 | 1836.6 MB |
+| this engine, Q4_K | 41.4 | 115.1 | 167.5 | 177.0 | 1857.6 MB |
+| llama.cpp Q8_0 | 34.4 | 83.9 | 107.5 | 118.8 | - |
+| llama.cpp Q4_0 | 33.0 | 101.8 | 141.8 | 157.3 | - |
+| llama.cpp Q4_K_M | 29.1 | 86.8 | 126.0 | 144.2 | - |
+
+The text is identical across Q4 kernels and thread counts. Q4_0 runs at 1.14x the Q8_0 speed at one thread and 1.43x at 12. One machine, one day; no Graviton or x86 numbers for Q4. The run predates the merge of the Q4 and Qwen3.5 code; the Q4 kernels are the same in both.
+
+An earlier run the same day (commit 327673a, the first `q4il` inner loop), per Q4 kernel:
+
+| | 1 thread | 4 | 8 | 12 |
+|---|---:|---:|---:|---:|
+| Q8_0 | 37.8 | 105.3 | 120.6 | 131.3 |
+| Q4_0, `q4il` | 40.2 | 117.3 | 166.8 | 170.2 |
+| Q4_0, `q4r1` | 37.4 | 104.3 | 159.8 | 164.6 |
+| Q4_K, `q4il` | 36.9 | 102.2 | 158.6 | 164.4 |
+| Q4_K, `q4r1` | 28.8 | 86.3 | 138.9 | 156.3 |
+
+Both exports are 1,133,805,760 bytes. `scripts/bench_q4.sh` (`make bench-q4-a64`) is the sweep: formats, Q4 kernels, thread counts, optional llama.cpp GGUF runs, load cost, kernel micro-benchmark.
+
 ## Other machines, Qwen3
 
 This engine / llama.cpp:

@@ -3,6 +3,8 @@
 Written by `scripts/export_weights.py` when `config.json` describes a Qwen3.5 text decoder (hybrid Gated DeltaNet + gated full attention). Qwen3 models keep producing the original v1 (fp32 scales) and v2 (fp16 scales, default) files, byte for byte. The v1/v2 layout is the 128-byte-header, uniform-layer-stride one described in the docstring of `export_weights.py`.
 `scripts/verify_export_qwen35.py` re-reads a v3 file through the header and descriptor table and compares every tensor with the Hugging Face weights.
 
+Version 3 is also the number of a second, unrelated layout: Qwen3 files with Q4_0 / Q4_K weights, which keep the 128-byte header and a uniform layer stride. A reader tells the two apart by `layer_stride` (u64 at offset 88): 0 here, non-zero there. The rule, the cross checks and what each engine does with the other layout are in `aarch64/DESIGN.md`, "The two version 3 layouts".
+
 All integers are little endian. Every tensor and section start is 64-byte aligned. Offsets are absolute from the start of the file. The values in the last column are those of Qwen3.5-2B.
 
 ## Header (256 bytes)

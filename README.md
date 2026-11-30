@@ -1,6 +1,6 @@
 # llm.asm for ARM64 and x86-64
 
-**Qwen3 inference in pure assembly, for AWS Graviton, Apple silicon and x86-64.** No libc, no runtime dependencies, one static binary of about 36 KB on ARM64. On Graviton2 to Graviton5 it decodes as fast as llama.cpp or faster at every thread count measured, on Qwen3-0.6B, 1.7B and 4B and on Qwen3.5-2B.
+**Qwen3 inference in pure assembly, for AWS Graviton, Apple silicon and x86-64.** No libc, no runtime dependencies, one static binary of about 45 KB on ARM64. On Graviton2 to Graviton5 it decodes as fast as llama.cpp or faster at every thread count measured, on Qwen3-0.6B, 1.7B and 4B and on Qwen3.5-2B.
 
 This is the ARM64 home of llm.asm: a pure A64-assembly port of the Qwen3 inference engine from [alesha-pro/llm.asm](https://github.com/alesha-pro/llm.asm), together with the original x86-64 engine, an OpenAI-compatible HTTP server for both, and container images for both architectures under one tag.
 
@@ -42,7 +42,7 @@ Lead over llama.cpp in decode tok/s, each engine at its best thread count:
 | Graviton4 | 22% | 11% | 6% | 21% |
 | Graviton5 | 60% | 77% | 78% | 72% |
 
-Method: Q8_0 weights, median of 3 rounds with the two engines interleaved, `.16xlarge` instances (64 vCPU), both engines built on the machine the same day; one day, one instance per type. At one thread the two engines are level. Most of the Graviton5 lead is memory placement across its two NUMA nodes. Full tables for every thread count, the Apple M5 and x86 numbers, the method and the caveats: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+Method: Q8_0 weights, median of 3 rounds with the two engines interleaved, `.16xlarge` instances (64 vCPU), both engines built on the machine the same day; one day, one instance per type. At one thread the two engines are level. Most of the Graviton5 lead is memory placement across its two NUMA nodes. Q4_0 weights decode Qwen3-1.7B at 1.14x to 1.43x the Q8_0 speed on an Apple M5 (1 to 12 threads). Full tables for every thread count, the Apple M5 and x86 numbers, the method and the caveats: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## Models
 
@@ -51,6 +51,7 @@ Method: Q8_0 weights, median of 3 rounds with the two engines interleaved, `.16x
 | Qwen3-0.6B | `.asmbin` v2 (default), v1 | verified on hardware (Graviton2-5, Apple M5, EPYC) |
 | Qwen3-1.7B | `.asmbin` v2 (default), v1 | verified on hardware with the real weights (Graviton2-5, Apple M5, EPYC) |
 | Qwen3-4B | `.asmbin` v2 (default), v1 | verified on hardware with the real weights (Graviton2-5, Apple M5, EPYC) |
+| Qwen3, 4-bit weights | `.asmbin` v3 with Q4_0 or Q4_K layer matrices (`--quant q4_0`, `--quant q4_k`) | test suites on synthetic models; real Qwen3-1.7B run on an Apple M5 only |
 | Qwen3.5-2B | `.asmbin` v3 | real weights run on Graviton2-5, an Apple M5 and an EPYC; test suites on synthetic models only |
 | Qwen3-8B and larger | - | not supported: untied LM head |
 | Qwen3.5-4B | - | not examined |
