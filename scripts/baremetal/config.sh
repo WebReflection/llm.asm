@@ -5,6 +5,12 @@
 #   1-upload-source.sh   2-make-ami.sh   3-launch.sh TYPE   4-console.sh
 #   5-http-test.sh       6-cleanup.sh
 # Measurements: 7-coldstart.sh TYPE, 8-linux-baseline.sh TYPE
+#
+# Another model: RIG=<name> keeps a second set of ids and results (.state-<name>,
+# out-<name>) beside the default one. MODEL_KEY is given once, to
+# 1-upload-source.sh; the later steps of that rig read it from the state:
+#   RIG=q4k MODEL_KEY=in/<model>.asmbin ./1-upload-source.sh
+#   RIG=q4k ./2-make-ami.sh;  RIG=q4k ./7-coldstart.sh c7g.xlarge 3;  RIG=q4k ./6-cleanup.sh
 set -eu
 
 # Account settings (AWS_PROFILE, BUCKET, LAUNCH) come from the environment or
@@ -13,7 +19,6 @@ set -eu
 : "${AWS_PROFILE:=default}"
 : "${AWS_REGION:=us-west-2}"
 : "${BUCKET:?set BUCKET: the S3 bucket of this rig (environment or config.local.sh)}"
-: "${MODEL_KEY:=in/qwen3-0.6b-q8_0.asmbin}"      # key of the .asmbin in $BUCKET: check it
 : "${PREFIX:=baremetal}"                        # everything this rig writes goes under s3://$BUCKET/$PREFIX/
 : "${LAUNCH:?set LAUNCH: a script that launches an instance, called as LAUNCH <type> <arm64|x86_64> <userdata file>}"
 : "${HELPER_TYPE:=c7g.large}"
@@ -25,9 +30,17 @@ export AWS_PROFILE AWS_REGION AWS_DEFAULT_REGION="$AWS_REGION"
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/../.." && pwd)
-STATE="$HERE/.state"                            # ids of what was created, one file each
-OUT="$HERE/out"
+: "${RIG:=}"
+STATE="$HERE/.state${RIG:+-$RIG}"               # ids of what was created, one file each
+OUT="$HERE/out${RIG:+-$RIG}"
 mkdir -p "$STATE" "$OUT"
+
+# key of the .asmbin in $BUCKET (any model the engine loads: Q8_0, Q4_K, Q4_0,
+# Qwen3.5) and the model id the API reports; remembered by 1-upload-source.sh
+: "${MODEL_KEY:=$(cat "$STATE/model-key" 2>/dev/null || echo in/qwen3-0.6b-q8_0.asmbin)}"
+_base=${MODEL_KEY##*/}
+[ "$MODEL_KEY" = in/qwen3-0.6b-q8_0.asmbin ] && _base=qwen3-0.6b.asmbin
+: "${MODEL_NAME:=$(cat "$STATE/model-name" 2>/dev/null || echo "${_base%.asmbin}")}"
 
 # one run id per source upload; later steps reuse it
 if [ -f "$STATE/run" ]; then RUN=$(cat "$STATE/run"); else RUN=""; fi

@@ -5,7 +5,11 @@
 #   restart   stop, start-instances -> running -> /healthz -> first completion;
 #             the stop is a plain stop-instances, timed, and forced only if the
 #             instance is not stopped after STOP_TIMEOUT seconds (default 120)
+#   reboot    on the same instance: reboot-instances -> gone -> /healthz again
 #   bench     N completions of 256 tokens against a running instance
+# For every stop and reboot the row says what the image was asked and did
+# (its /v1/internal/power/event answer) and which "power:" lines its console
+# showed; the console text goes to out/stop-console-TYPE.txt.
 # Appends to out/coldstart.csv and prints the medians. Every instance it
 # starts is terminated before it returns. Needs 2-make-ami.sh to have run.
 . "$(dirname "$0")/config.sh"
@@ -23,6 +27,7 @@ python3 "$HERE/coldstart.py" launch --label baremetal --type "$TYPE" --ami "$(ge
 python3 "$HERE/coldstart.py" restart --label baremetal --type "$TYPE" --ami "$(get ami)" --sg "$SG" \
     --port "$HTTP_PORT" --prompt "$PROMPT" --tokens "$MAX_TOKENS" -n "$N" --csv "$CSV" \
     --stop-timeout "${STOP_TIMEOUT:-120}" --console-out "$OUT/stop-console-$TYPE.txt" \
+    --reboots "${REBOOTS:-$N}" \
     --tag "llm-asm-baremetal-$RUN"
 
 # throughput: one more instance, N requests of 256 generated tokens
@@ -39,4 +44,4 @@ del ip
 del instance-started
 python3 "$HERE/summary.py" "$CSV"
 echo "image's own figures: $OUT/boot-$TYPE.json"
-echo "console at each stop: $OUT/stop-console-$TYPE.txt"
+echo "console around each stop and reboot: $OUT/stop-console-$TYPE.txt"

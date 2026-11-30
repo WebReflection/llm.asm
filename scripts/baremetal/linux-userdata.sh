@@ -35,7 +35,7 @@ cat > /opt/llm-asm/start.sh <<'SH'
 N=$(nproc); T=$((N - 1)); [ "$T" -lt 1 ] && T=1; [ "$T" -gt 32 ] && T=32
 mkdir -p /run/llm-asm && echo "$T" > /run/llm-asm/threads
 exec /opt/llm-asm/server --listen :8080 --engine /opt/llm-asm/asm-llm --model /opt/llm-asm/model.asmbin \
-     --model-name qwen3-0.6b --threads "$T"
+     --model-name @MODEL_NAME@ --threads "$T"
 SH
 cat > /opt/llm-asm/meminfo.sh <<'SH'
 #!/bin/sh

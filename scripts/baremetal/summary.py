@@ -20,7 +20,12 @@ def med(rs, key):
 
 
 for (label, typ, kind), rs in sorted(groups.items()):
-    if kind == "bench":
+    if kind == "reboot":
+        print("%-10s %-14s reboot   n=%d  median: gone after %s s, /healthz again after %s s, first completion %s s; %s"
+              % (label, typ, len(rs), med(rs, "down_after_s"), med(rs, "to_healthz_s"),
+                 med(rs, "to_first_completion_s"),
+                 "; ".join(sorted({"%s (image: %s)" % (r.get("result"), r.get("event") or "no event") for r in rs}))))
+    elif kind == "bench":
         print("%-10s %-14s bench    n=%d  median %s s per request, %s tokens/s end to end, threads %s"
               % (label, typ, len(rs), med(rs, "to_first_completion_s"), med(rs, "tokens_per_s_end_to_end"),
                  rs[0].get("threads") or "?"))
@@ -32,4 +37,7 @@ for (label, typ, kind), rs in sorted(groups.items()):
         if kind == "restart" and any(r.get("stop_kind") for r in rs):
             plain = [r for r in rs if r.get("stop_kind") == "plain"]
             print("%-10s %-14s stop     %d of %d stopped without --force, median %s s to \"stopped\""
-                  " (all stops: %s s)" % (label, typ, len(plain), len(rs), med(plain, "stop_s"), med(rs, "stop_s")))
+                  " (all stops: %s s); image: %s; source: %s"
+                  % (label, typ, len(plain), len(rs), med(plain, "stop_s"), med(rs, "stop_s"),
+                     ", ".join(sorted({r.get("event") or "no event" for r in rs})),
+                     ", ".join(sorted({r.get("power_source") or "?" for r in rs}))))

@@ -18,7 +18,7 @@ if [ "$code" = 401 ]; then echo "ok   /v1/models without the token -> 401"
 else echo "FAIL /v1/models without the token ($code)"; fail=1; fi
 
 code=$(curl -sS -m 20 -H "$AUTH" -o "$OUT/models.json" -w '%{http_code}' "$URL/v1/models" || echo 000)
-if [ "$code" = 200 ] && grep -q '"id":"qwen3-0.6b"' "$OUT/models.json"; then echo "ok   /v1/models"
+if [ "$code" = 200 ] && grep -q "\"id\":\"$MODEL_NAME\"" "$OUT/models.json"; then echo "ok   /v1/models"
 else echo "FAIL /v1/models ($code)"; fail=1; fi
 
 BODY=$(PROMPT="$PROMPT" MAX_TOKENS="$MAX_TOKENS" python3 -c '
