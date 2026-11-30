@@ -13,10 +13,11 @@ Weights are BF16 (or --dtype F16 / F32), deterministic for a given --seed and
 shape, so the single-file and sharded variants of a shape hold the same bytes.
 
 Usage:
-  make_synth_hf.py --out DIR [--shape tiny|s4|q06|q17|q4] [--shards N] [--no-index]
+  make_synth_hf.py --out DIR [--shape tiny|k256|s4|q06|q17|q4] [--shards N] [--no-index]
                    [--lm-head] [--untied] [--dtype BF16|F16|F32] [--seed N]
 
-Shapes: tiny/s4 are small (seconds); q06, q17 and q4 are full Qwen3-0.6B / 1.7B / 4B
+Shapes: tiny/k256/s4 are small (seconds; k256 has every row length a multiple of
+256, as Q4_K needs); q06, q17 and q4 are full Qwen3-0.6B / 1.7B / 4B
 sizes (1.5 / 4 / 8 GB of BF16, written a block of rows at a time).
 
 Shapes q35a / q35b fabricate a Qwen3.5 checkpoint instead (hybrid Gated
@@ -42,6 +43,7 @@ from gen_synth_model import (FIXED_IDS, Q35_VOCABS, SPECIALS, SPECIALS35, TOK_EN
 SHAPES = {
     # dim, hidden, layers, heads, kv_heads, head_dim
     "tiny": dict(dim=64, hidden=96, layers=2, heads=4, kv_heads=2, head_dim=32),
+    "k256": dict(dim=256, hidden=512, layers=2, heads=4, kv_heads=2, head_dim=64),   # every K a multiple of 256 (Q4_K)
     "s4": dict(dim=160, hidden=608, layers=4, heads=8, kv_heads=2, head_dim=32),
     "q06": dict(dim=1024, hidden=3072, layers=28, heads=16, kv_heads=8, head_dim=128),
     "q17": dict(dim=2048, hidden=6144, layers=28, heads=16, kv_heads=8, head_dim=128),

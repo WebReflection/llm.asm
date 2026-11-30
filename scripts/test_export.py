@@ -11,16 +11,25 @@ test_export.py -- scripts/export_weights.py on fabricated checkpoints
   3. untied lm_head (tie_word_embeddings false, as in Qwen3-8B+): refused, exit 2
   4. a second shape (dim 160, hidden 608: K not a multiple of 128) single vs
      sharded
-  5. optionally (--engines X86 A64 [--run PREFIX]): both engines load the
-     exported file and print the same bytes
-  6. Qwen3.5 (.asmbin v3): a fabricated hybrid checkpoint, fp16 and fp32
-     scales: byte-identical to the upstream exporter that defined the format
-     (--old35, optional), single file == shards == with a tied lm_head.weight;
-     header fields; untied lm_head and a DeltaNet head dim other than 128
-     refused; optionally (--engines35 X86_QWEN35 A64) both engines print the
-     same bytes on the exported files
+  5. Q4 (.asmbin v3 with the v2 header): --quant q4_0 / q4_k, --embed-quant
+     q4_0, --q8-keep, --q4-search none and --imatrix on a shape whose rows
+     are multiples of 256: single == sharded, header flags and mask, file
+     size, the reference decoders reproduce the weights within the
+     quantization step, and (with --q4-ref, the exporter of the x86 Q4
+     branch) byte-identical files; refusals: Q4_K or Q4_0 on rows that are
+     not multiples of 256 / 64, fp32 scales, an imatrix of another model, an
+     unknown --q8-keep group
+  6. optionally (--engines X86 A64 [--run PREFIX]): both engines load the
+     exported files and print the same bytes
+  7. Qwen3.5 (.asmbin v3 with a layer table): a fabricated hybrid checkpoint,
+     fp16 and fp32 scales: byte-identical to the upstream exporter that
+     defined the format (--old35, optional), single file == shards == with a
+     tied lm_head.weight; header fields; untied lm_head, a DeltaNet head dim
+     other than 128 and any Q4 option refused; optionally (--engines35
+     X86_QWEN35 A64) both engines print the same bytes on the exported files
 
-Usage: test_export.py --work DIR --old OLD_EXPORTER.py [--engines BIN_X86 BIN_A64 --run "qemu-aarch64"]
+Usage: test_export.py --work DIR --old OLD_EXPORTER.py [--q4-ref Q4_EXPORTER.py]
+                      [--engines BIN_X86 BIN_A64 --run "qemu-aarch64"]
                       [--old35 UPSTREAM_V3_EXPORTER.py] [--engines35 BIN_X86_QWEN35 BIN_A64]
 """
 
@@ -32,6 +41,8 @@ import shutil
 import struct
 import subprocess
 import sys
+
+import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 EXPORT = os.path.join(HERE, "export_weights.py")
@@ -52,9 +63,116 @@ def make(d, *args):
         sys.exit(f"make_synth_hf failed: {r.stderr.decode()}")
 
 
-def export(exporter, d, out, scale="fp16"):
-    r = run([sys.executable, exporter, "--model-dir", d, "--out", out, "--scale-dtype", scale])
+def export(exporter, d, out, scale="fp16", *extra):
+    r = run([sys.executable, exporter, "--model-dir", d, "--out", out, "--scale-dtype", scale, *extra])
     return r
+
+
+def header(path):
+    with open(path, "rb") as f:
+        h = f.read(128)
+    return dict(version=struct.unpack_from("<I", h, 4)[0], flags=struct.unpack_from("<I", h, 60)[0],
+                q4_mask=struct.unpack_from("<I", h, 112)[0], file_size=struct.unpack_from("<Q", h, 104)[0])
+
+
+def q4_tests(a, w):
+    """Section 5 of the module docstring. Returns the Q4 files for the engine runs."""
+    import export_weights as ew
+    k1, k3 = os.path.join(w, "k256-single"), os.path.join(w, "k256-sharded")
+    make(k1, "--shape", "k256")
+    make(k3, "--shape", "k256", "--shards", "3")
+    rng = np.random.default_rng(5)
+    dims = dict(qkv=256, o=256, gate_up=256, down=512)
+    im = {f"{l}.{g}": (rng.random(k, dtype=np.float32) ** 4 + np.float32(1e-3)) for l in range(2) for g, k in dims.items()}
+    imx = os.path.join(w, "k256-imatrix.npz")
+    np.savez_compressed(imx, ntokens=np.int64(1000), **im)
+    bad = os.path.join(w, "k256-imatrix-3layers.npz")
+    np.savez_compressed(bad, ntokens=np.int64(1000), **im, **{f"2.{g}": im[f"0.{g}"] for g in dims})
+
+    # label -> (extra args, version, flags beyond tied|qknorm|fp16 (= 7), mask)
+    cases = [
+        ("q4_0", ["--quant", "q4_0"], 3, 8, 0x7F),
+        ("q4_k", ["--quant", "q4_k"], 3, 8 | 32, 0x7F),
+        ("q4_0-embed", ["--quant", "q4_0", "--embed-quant", "q4_0"], 3, 8 | 16, 0x7F),
+        ("q4_k-embed", ["--quant", "q4_k", "--embed-quant", "q4_0"], 3, 8 | 16 | 32, 0x7F),
+        ("q8-embed-q4", ["--embed-quant", "q4_0"], 3, 16, 0),
+        ("q4_0-keep-qkv-down", ["--quant", "q4_0", "--q8-keep", "qkv,down"], 3, 8, 0x38),
+        ("q4_k-keep-o-gate_up", ["--quant", "q4_k", "--q8-keep", "o,gate_up"], 3, 8 | 32, 0x47),
+        ("q4_0-keep-all", ["--quant", "q4_0", "--q8-keep", "qkv,o,gate_up,down"], 2, 0, 0),
+        ("q4_0-search-none", ["--quant", "q4_0", "--q4-search", "none"], 3, 8, 0x7F),
+        ("q4_0-imatrix", ["--quant", "q4_0", "--imatrix", imx], 3, 8, 0x7F),
+        ("q4_k-imatrix", ["--quant", "q4_k", "--imatrix", imx], 3, 8 | 32, 0x7F),
+    ]
+    files = {}
+    q8 = os.path.join(w, "k256-q8.asmbin")
+    r = export(EXPORT, k1, q8)
+    check("k256 Q8_0 export", r.returncode == 0, r.stderr.decode()[-300:])
+    for label, extra, ver, fl, mask in cases:
+        o1, o3 = os.path.join(w, f"k256-{label}.asmbin"), os.path.join(w, f"k256-{label}-sh.asmbin")
+        r1, r3 = export(EXPORT, k1, o1, "fp16", *extra), export(EXPORT, k3, o3, "fp16", *extra)
+        ok = r1.returncode == 0 and r3.returncode == 0
+        check(f"{label}: exports succeed, single == sharded", ok and same(o1, o3), (r1.stderr + r3.stderr).decode()[-400:])
+        if not ok:
+            continue
+        h = header(o1)
+        check(f"{label}: header version {ver}, flags, mask 0x{mask:02x}, file size",
+              h["version"] == ver and h["flags"] == (7 | fl) and h["q4_mask"] == mask
+              and h["file_size"] == os.path.getsize(o1), str(h))
+        if label == "q4_0-keep-all":
+            check(f"{label}: identical to the Q8_0 file", same(o1, q8))
+        if a.q4_ref:
+            o2 = os.path.join(w, f"k256-{label}-ref.asmbin")
+            r2 = export(a.q4_ref, k1, o2, "fp16", *extra)
+            check(f"{label}: byte-identical to the x86 Q4 branch exporter", r2.returncode == 0 and same(o1, o2),
+                  r2.stderr.decode()[-300:])
+        files[label] = o1
+    if not a.q4_ref:
+        print("SKIP comparison with the x86 Q4 branch exporter (no --q4-ref)")
+
+    # the reference decoders reproduce random weights within the quantization step
+    x = (rng.standard_normal((9, 512)) * 0.05).astype(np.float32)
+    x[3] = 0.0
+    x[4, :256] = 0.0
+    d0 = ew.dequantize_q4_0_rows(ew.quantize_matrix_q4_0_row_split(x), 9, 512)
+    dk = ew.dequantize_q4k_rows(ew.quantize_matrix_q4k_row_split(x), 9, 512)
+    bmax = np.abs(x).reshape(9, 16, 32).max(axis=2).repeat(32, axis=1)
+    check("Q4_0 round trip: error within a quarter of each block's range", bool(np.all(np.abs(d0 - x) <= 0.25 * bmax + 1e-7)),
+          f"max {np.max(np.abs(d0 - x))}")
+    check("Q4_K round trip: error within a quarter of each block's range", bool(np.all(np.abs(dk - x) <= 0.25 * bmax + 1e-7)),
+          f"max {np.max(np.abs(dk - x))}")
+    check("Q4 round trip: zero rows and zero blocks decode to zero",
+          not d0[3].any() and not dk[3].any() and not d0[4, :256].any() and not dk[4, :256].any())
+    b0 = ew.quantize_matrix_q4_0_row_split(x)
+    check("Q4 quantizers: rows are independent (a row alone gives the same bytes)",
+          all(ew.quantize_matrix_q4_0_row_split(x[i:i + 1]) == b0[i * 288:(i + 1) * 288] for i in range(9))
+          and all(ew.quantize_matrix_q4k_row_split(x[i:i + 1]) == ew.quantize_matrix_q4k_row_split(x)[i * 288:(i + 1) * 288]
+                  for i in range(9)))
+
+    # refusals: exit 2, one error line, no output file
+    tiny = os.path.join(w, "tiny-single")
+    s4 = os.path.join(w, "s4-single")
+    refusals = [
+        ("Q4_K on rows of 64 / 96 (tiny)", tiny, "fp16", ["--quant", "q4_k"], "multiples of 256"),
+        ("Q4_0 on rows of 96 (tiny down_proj)", tiny, "fp16", ["--quant", "q4_0"], "multiples of 64"),
+        ("Q4_0 embedding on dim 160 (s4)", s4, "fp16", ["--embed-quant", "q4_0"], "multiple of 64"),
+        ("Q4 with fp32 scales", k1, "fp32", ["--quant", "q4_0"], "fp16"),
+        ("imatrix of a model with another layer count", k1, "fp16", ["--quant", "q4_k", "--imatrix", bad], "does not match"),
+        ("unknown --q8-keep group", k1, "fp16", ["--quant", "q4_0", "--q8-keep", "mlp"], "unknown group"),
+    ]
+    for label, d, scale, extra, text in refusals:
+        o = os.path.join(w, "refused.asmbin")
+        if os.path.exists(o):
+            os.remove(o)
+        r = export(EXPORT, d, o, scale, *extra)
+        msg = r.stderr.decode()
+        check(f"refused: {label} (exit 2, message, no output)",
+              r.returncode == 2 and text in msg and msg.startswith("error: ") and not os.path.exists(o), msg[-300:])
+    o = os.path.join(w, "tiny-q4_0-keep-down.asmbin")
+    r = export(EXPORT, tiny, o, "fp16", "--quant", "q4_0", "--q8-keep", "down")
+    check("tiny Q4_0 with down_proj kept Q8_0 (rows 64 and 128)", r.returncode == 0 and header(o)["q4_mask"] == 0x3F,
+          r.stderr.decode()[-300:])
+    files["tiny-q4_0-keep-down"] = o
+    return files
 
 
 def check(name, ok, detail=""):
@@ -71,6 +189,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--work", required=True)
     ap.add_argument("--old", required=True, help="exporter before sharded support (git show <rev>:scripts/export_weights.py)")
+    ap.add_argument("--q4-ref", help="exporter of the x86 Q4 branch (git show kg/q4:scripts/export_weights.py)")
     ap.add_argument("--engines", nargs=2, metavar=("X86", "A64"))
     ap.add_argument("--run", default="", help="prefix for the A64 binary (e.g. qemu-aarch64)")
     ap.add_argument("--old35", help="upstream exporter that introduced .asmbin v3 (git show <rev>:scripts/export_weights.py)")
@@ -131,10 +250,12 @@ def main():
     ro = export(a.old, s4a, os.path.join(w, "s4-old.asmbin"))
     check("shape s4: single == previous exporter", ro.returncode == 0 and same(oa, os.path.join(w, "s4-old.asmbin")))
 
+    q4_files = q4_tests(a, w)
+
     if a.engines:
         x86, a64 = a.engines
         run_a64 = shlex.split(a.run) + [a64]
-        for model in (outs["fp16"], outs["fp32"], oa):
+        for model in [outs["fp16"], outs["fp32"], oa] + [q4_files[k] for k in sorted(q4_files)]:
             for t in ("1", "3"):
                 args = ["-m", model, "-p", "Hello there", "-n", "12", "-t", t, "--print-tokens"]
                 rx = run([x86] + args)
@@ -196,6 +317,15 @@ def qwen35(a, w):
         r = export(EXPORT, d, o)
         msg = r.stderr.decode()
         check(f"qwen35 {label} refused (exit 2, message)", r.returncode == 2 and text in msg, msg[-300:])
+    # Q4 weights are defined for the Qwen3 layout only
+    for extra in (["--quant", "q4_0"], ["--quant", "q4_k"], ["--embed-quant", "q4_0"]):
+        o = os.path.join(w, "q35-q4.asmbin")
+        if os.path.exists(o):
+            os.remove(o)
+        r = export(EXPORT, single, o, "fp16", *extra)
+        msg = r.stderr.decode()
+        check(f"qwen35 {' '.join(extra)} refused (exit 2, message, no output)",
+              r.returncode == 2 and "not supported for Qwen3.5" in msg and not os.path.exists(o), msg[-300:])
     ba, bb = os.path.join(w, "q35b-single"), os.path.join(w, "q35b-sharded")
     make(ba, "--shape", "q35b")
     make(bb, "--shape", "q35b", "--shards", "3")

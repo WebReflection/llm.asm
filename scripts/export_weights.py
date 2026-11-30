@@ -24,6 +24,28 @@ Weight format: Per-row split Q8_0 (block size = 32, symmetric int8 in [-127, 127
   not for Qwen3-4B v2: 2720 and 10336 are multiples of 32 only). The kernels
   use unaligned loads for weights. Each matrix starts 64-byte aligned.
 
+Q4_0 (--quant q4_0, .asmbin v3, FP16 scales only): 32-weight blocks, 4-bit codes
+c in [0, 15], w = (c - 8) * d. Each row of K elements (K multiple of 64) is:
+    [K/2 packed bytes][K/32 * 2B fp16 scales]   -> row stride = 9*K/16 bytes
+  The packed bytes come in 64-weight groups of 32 bytes: byte j of group g holds
+  weight 64g+j in its low nibble and weight 64g+32+j in its high nibble, so the
+  AVX2 kernel turns one 32-byte load into two Q8-ordered blocks with
+  vpand / vpsrlw. Header flags: FLAG_Q4_LAYERS (8) = the 7 per-layer
+  projections are Q4; FLAG_Q4_EMBED (16) = the tied embedding / LM head is
+  Q4_0 (default: kept Q8_0, see --embed-quant). Header u32 at offset 112 =
+  per-projection Q4 mask (bit i: q,k,v,o,gate,up,down), so groups can stay
+  Q8_0 (--q8-keep; q|k|v and gate|up are all-or-nothing). Norms stay FP32.
+  Block scales are picked per block by a small RMSE search (--q4-search rmse,
+  default) or llama.cpp's plain rule d = max/-8 (--q4-search none).
+
+Q4_K (--quant q4_k, FLAG_Q4K = 32): same packed codes, unsigned q in [0, 15],
+  256-weight super-blocks with a 16-byte header each (fp16 d, fp16 dmin, 6-bit
+  scale and min per 32-weight sub-block): w = d*sc_j*q - dmin*m_j. Same row
+  stride as Q4_0; K must be a multiple of 256. See the comment above
+  _qkx_search. --imatrix weights the Q4_0 / Q4_K scale search by measured
+  activation energy (scripts/make_imatrix.py). The format was defined by the
+  x86 Q4 work (shared/matmul.asm); files are interchangeable with it.
+
 Header (128 bytes): u32 dimensions, u64 section offsets, layer stride and file
 size, so files larger than 4 GiB (Qwen3-4B: ~4.28 GB) need no format change.
 
@@ -76,6 +98,10 @@ FLAG2_ATTN_OUT_GATE = 1
 FLAG2_NORMS_1PW_BAKED = 2
 LAYER_TYPE_FULL_ATTN = 0
 LAYER_TYPE_LINEAR_ATTN = 1
+FLAG_Q4_LAYERS = 8
+FLAG_Q4_EMBED = 16
+FLAG_Q4K = 32  # the Q4 layer projections use the Q4_K layout (embedding Q4 is always Q4_0)
+Q4_CHUNK_ELEMS = 1 << 22  # weights per step inside the Q4 quantizers (bounds their temporaries)
 HEADER_SIZE = 128
 HEADER_SIZE_V3 = 256
 DESC_STRIDE = 136  # u32 type, u32 reserved, 16 x u64 absolute file offsets
@@ -278,6 +304,195 @@ def quantize_matrix_q8_0_row_split(w: np.ndarray, scale_dtype: str = "fp16") -> 
     return row_packed.tobytes()
 
 
+Q4_SEARCH_T = (-8.0, -8.5, -8.25, -7.75, -7.5, -7.25, -7.0, 7.0, 7.25, 7.5, 6.75)
+
+
+Q4_SEARCH_T_WIDE = tuple(-8.0 + 0.1 * k for k in range(-9, 10)) + (7.0, 7.25, 7.5, 6.75)
+
+
+def _quantize_q4_0_rows(w: np.ndarray, search: str, imp=None) -> bytes:
+    M, K = w.shape
+    nb = K // 32
+    x = w.reshape(M, nb, 32).astype(np.float32, copy=False)
+    idx = np.argmax(np.abs(x), axis=2)[:, :, None]
+    m = np.take_along_axis(x, idx, axis=2)  # signed max-abs value per block [M, nb, 1]
+    safe_m = np.where(m == 0.0, np.float32(1.0), m)
+    if imp is not None:
+        # llama.cpp-style importance weights: imatrix[j] * sqrt(sigma2 + x^2)
+        sigma2 = np.mean(x * x, axis=(1, 2), keepdims=True)
+        wts = imp.reshape(1, nb, 32).astype(np.float32) * np.sqrt(sigma2 + x * x)
+        ts = Q4_SEARCH_T_WIDE
+    else:
+        wts = None
+        ts = (-8.0,) if search == "none" else Q4_SEARCH_T
+    best_d = None
+    best_score = None
+    for t in ts:
+        q = np.clip(np.rint(x * (np.float32(t) / safe_m)), -8, 7)
+        wq = q if wts is None else wts * q
+        sxq = np.sum(x * wq, axis=2)
+        sqq = np.sum(q * wq, axis=2)
+        if search == "none" and wts is None:
+            d = (m[:, :, 0] / np.float32(t)).astype(np.float32)
+            score = np.zeros_like(d)
+        else:
+            d = np.where(sqq > 0, sxq / np.where(sqq > 0, sqq, 1.0), 0.0).astype(np.float32)
+            score = np.where(sqq > 0, sxq * sxq / np.where(sqq > 0, sqq, 1.0), 0.0)
+        if best_d is None:
+            best_d, best_score = d, score
+        else:
+            better = score > best_score
+            best_d = np.where(better, d, best_d)
+            best_score = np.where(better, score, best_score)
+    d16 = np.where(m[:, :, 0] == 0.0, 0.0, best_d).astype(np.float16)
+    d_eff = d16.astype(np.float32)
+    inv = np.where(d_eff != 0.0, np.float32(1.0) / np.where(d_eff == 0.0, 1.0, d_eff), 0.0).astype(np.float32)
+    q = np.clip(np.rint(x * inv[:, :, None]), -8, 7).astype(np.int16)
+    c = (q + 8).astype(np.uint8).reshape(M, K // 64, 2, 32)
+    packed = (c[:, :, 0, :] | (c[:, :, 1, :] << 4)).astype(np.uint8).reshape(M, K // 2)
+    s_bytes = d16.astype("<f2").view(np.uint8).reshape(M, nb * 2)
+    return np.concatenate([packed, s_bytes], axis=1).tobytes()
+
+
+def quantize_matrix_q4_0_row_split(w: np.ndarray, search: str = "rmse", imp=None) -> bytes:
+    """Quantize [M, K] float32 matrix into per-row split Q4_0 bytes (see module doc).
+    imp: optional [K] importance (mean x^2 of the input channel, from make_imatrix.py)."""
+    assert w.ndim == 2
+    M, K = w.shape
+    if K % 64:
+        raise ExportError(f"Q4_0 needs row lengths that are multiples of 64, got {K}")
+    if imp is not None:
+        if imp.shape != (K,):
+            raise ExportError(f"imatrix shape {imp.shape} != ({K},)")
+        imp = np.maximum(imp.astype(np.float32), np.float32(1e-10))
+    rows = max(1, Q4_CHUNK_ELEMS // K)
+    out = b"".join(_quantize_q4_0_rows(w[r : r + rows], search, imp) for r in range(0, M, rows))
+    assert len(out) == M * (K // 2 + K // 16)
+    return out
+
+
+def dequantize_q4_0_rows(buf: bytes, M: int, K: int) -> np.ndarray:
+    """Reference decoder for Q4_0 row-split bytes -> [M, K] float32."""
+    a = np.frombuffer(buf, dtype=np.uint8).reshape(M, K // 2 + K // 16)
+    packed = a[:, : K // 2].reshape(M, K // 64, 32)
+    d = a[:, K // 2 :].copy().view("<f2").astype(np.float32).reshape(M, K // 32)
+    lo = (packed & 0x0F).astype(np.int8) - 8
+    hi = (packed >> 4).astype(np.int8) - 8
+    q = np.stack([lo, hi], axis=2).reshape(M, K // 32, 32).astype(np.float32)
+    return (q * d[:, :, None]).reshape(M, K)
+
+
+# ---------------------------------------------------------------------------
+# Q4_K (asm layout): 256-weight super-blocks of 8 x 32-weight sub-blocks,
+# asymmetric w = d*sc_j*q - dmin*m_j with q in [0, 15] and 6-bit sc_j / m_j.
+# Row: [K/2 packed nibbles, same 64-weight group order as Q4_0]
+#      [K/256 x 16-byte super-block headers]:
+#        +0 fp16 d, +2 fp16 dmin, +4..+11 byte j = (sc_j & 15) | (m_j & 15) << 4,
+#        +12 u32: bits 2j..2j+1 = sc_j >> 4, bits 16+2j..17+2j = m_j >> 4
+# Row stride = K/2 + K/16 (same as Q4_0, 4.5 bits/weight). K % 256 == 0.
+# ---------------------------------------------------------------------------
+def _qkx_search(x, wts, nmax=15, rmin=-1.0, rdelta=0.1, nstep=20):
+    """Vectorized llama.cpp make_qkx2_quants: per 32-block (scale>=0, minv>=0) for
+    w ~= scale*q - minv, q in [0, nmax], minimizing the weighted squared error."""
+    xmin = np.minimum(np.min(x, axis=-1, keepdims=True), 0.0)
+    xmax = np.max(x, axis=-1, keepdims=True)
+    rng = np.where(xmax - xmin > 0, xmax - xmin, 1.0)
+    sw = np.sum(wts, axis=-1, keepdims=True)
+    sx = np.sum(wts * x, axis=-1, keepdims=True)
+    best_s = (rng / nmax)
+    best_m = xmin
+    q = np.clip(np.rint((x - xmin) * (nmax / rng)), 0, nmax)
+    best_err = np.sum(wts * (best_s * q + best_m - x) ** 2, axis=-1, keepdims=True)
+    for k in range(nstep + 1):
+        iscale = (rmin + rdelta * k + nmax) / rng
+        l = np.clip(np.rint(iscale * (x - xmin)), 0, nmax)
+        sl = np.sum(wts * l, axis=-1, keepdims=True)
+        sl2 = np.sum(wts * l * l, axis=-1, keepdims=True)
+        sxl = np.sum(wts * x * l, axis=-1, keepdims=True)
+        D = sw * sl2 - sl * sl
+        ok = D > 0
+        Ds = np.where(ok, D, 1.0)
+        s = (sw * sxl - sx * sl) / Ds
+        m = (sl2 * sx - sl * sxl) / Ds
+        pos = m > 0
+        s = np.where(pos, sxl / np.where(sl2 > 0, sl2, 1.0), s)
+        m = np.where(pos, 0.0, m)
+        err = np.sum(wts * (s * l + m - x) ** 2, axis=-1, keepdims=True)
+        better = ok & (err < best_err)
+        best_s = np.where(better, s, best_s)
+        best_m = np.where(better, m, best_m)
+        best_err = np.where(better, err, best_err)
+    return np.maximum(best_s[..., 0], 0.0), np.maximum(-best_m[..., 0], 0.0)
+
+
+def _quantize_q4k_rows(w: np.ndarray, imp=None) -> bytes:
+    M, K = w.shape
+    nsb = K // 256
+    x = w.reshape(M, nsb, 8, 32).astype(np.float32, copy=False)
+    if imp is not None:
+        sigma2 = np.mean(x * x, axis=(1, 2, 3), keepdims=True)
+        wts = imp.reshape(1, nsb, 8, 32).astype(np.float32) * np.sqrt(sigma2 + x * x)
+    else:
+        av = np.sqrt(np.mean(x * x, axis=-1, keepdims=True))
+        wts = av + np.abs(x)
+    sc, mn = _qkx_search(x, wts)                       # [M, nsb, 8]
+    d = (np.max(sc, axis=-1) / 63.0).astype(np.float16)    # [M, nsb]
+    dm = (np.max(mn, axis=-1) / 63.0).astype(np.float16)
+    df, dmf = d.astype(np.float32)[..., None], dm.astype(np.float32)[..., None]
+    scq = np.clip(np.rint(sc / np.where(df > 0, df, 1.0)), 0, 63).astype(np.uint32)
+    mnq = np.clip(np.rint(mn / np.where(dmf > 0, dmf, 1.0)), 0, 63).astype(np.uint32)
+    s_eff = (df * scq)[..., None]                      # [M, nsb, 8, 1]
+    m_eff = (dmf * mnq)[..., None]
+    q = np.clip(np.rint((x + m_eff) / np.where(s_eff > 0, s_eff, 1.0)), 0, 15)
+    q = np.where(s_eff > 0, q, 0).astype(np.uint8).reshape(M, K // 64, 2, 32)
+    packed = (q[:, :, 0, :] | (q[:, :, 1, :] << 4)).astype(np.uint8).reshape(M, K // 2)
+    hdr = np.zeros((M, nsb, 16), dtype=np.uint8)
+    hdr[:, :, 0:2] = d.astype("<f2").view(np.uint8).reshape(M, nsb, 2)
+    hdr[:, :, 2:4] = dm.astype("<f2").view(np.uint8).reshape(M, nsb, 2)
+    hdr[:, :, 4:12] = ((scq & 15) | ((mnq & 15) << 4)).astype(np.uint8)
+    sh = np.arange(8, dtype=np.uint32) * 2
+    hi = np.sum(((scq >> 4) & 3) << sh, axis=-1) + np.sum(((mnq >> 4) & 3) << (sh + 16), axis=-1)
+    hdr[:, :, 12:16] = hi.astype("<u4").view(np.uint8).reshape(M, nsb, 4)
+    return np.concatenate([packed, hdr.reshape(M, nsb * 16)], axis=1).tobytes()
+
+
+def quantize_matrix_q4k_row_split(w: np.ndarray, imp=None) -> bytes:
+    """Quantize [M, K] float32 into per-row split Q4_K (asm layout, see above)."""
+    assert w.ndim == 2
+    M, K = w.shape
+    if K % 256:
+        raise ExportError(f"Q4_K needs row lengths that are multiples of 256, got {K}")
+    if imp is not None:
+        if imp.shape != (K,):
+            raise ExportError(f"imatrix shape {imp.shape} != ({K},)")
+        imp = np.maximum(imp.astype(np.float32), np.float32(1e-10))
+    rows = max(1, Q4_CHUNK_ELEMS // K)
+    out = b"".join(_quantize_q4k_rows(w[r : r + rows], imp) for r in range(0, M, rows))
+    assert len(out) == M * (K // 2 + K // 16)
+    return out
+
+
+def dequantize_q4k_rows(buf: bytes, M: int, K: int) -> np.ndarray:
+    """Reference decoder for Q4_K (asm layout) row-split bytes -> [M, K] float32."""
+    nsb = K // 256
+    a = np.frombuffer(buf, dtype=np.uint8).reshape(M, K // 2 + K // 16)
+    packed = a[:, : K // 2].reshape(M, K // 64, 32)
+    lo = packed & 0x0F
+    hi = packed >> 4
+    q = np.stack([lo, hi], axis=2).reshape(M, nsb, 8, 32).astype(np.float32)
+    h = a[:, K // 2 :].reshape(M, nsb, 16)
+    d = h[:, :, 0:2].copy().view("<f2").astype(np.float32)          # [M, nsb, 1]
+    dm = h[:, :, 2:4].copy().view("<f2").astype(np.float32)
+    b = h[:, :, 4:12].astype(np.uint32)
+    hb = h[:, :, 12:16].copy().view("<u4").astype(np.uint32)        # [M, nsb, 1]
+    sh = np.arange(8, dtype=np.uint32) * 2
+    sc = (b & 15) | (((hb >> sh) & 3) << 4)
+    mn = (b >> 4) | (((hb >> (sh + 16)) & 3) << 4)
+    s_eff = (d * sc)[..., None]
+    m_eff = (dm * mn)[..., None]
+    return (q * s_eff - m_eff).reshape(M, K)
+
+
 def tokenizer_ids(tok_json_path: str, tok_cfg_path: str) -> dict:
     """Special/chat token ids for the v3 header (qwen35 only) + argmax limit (= number of real token ids)."""
     with open(tok_json_path, "r", encoding="utf-8") as f:
@@ -461,10 +676,12 @@ def read_config(model_dir: str) -> dict:
     return c
 
 
-def write_q8_matrix(out, ck: Checkpoint, name: str, expected_shape, scale_dtype: str, tied_check=None):
-    """Quantize a [M, K] tensor to per-row split Q8_0 and write it, a block of
-    rows at a time. Rows are independent, so the bytes equal quantizing the
-    whole matrix at once. tied_check: name of a tensor that must be equal."""
+def write_q8_matrix(out, ck: Checkpoint, name: str, expected_shape, scale_dtype: str, tied_check=None,
+                    quantize=None):
+    """Quantize a [M, K] tensor (per-row split Q8_0, or with quantize(w) ->
+    bytes: Q4_0 / Q4_K) and write it, a block of rows at a time. Rows are
+    independent, so the bytes equal quantizing the whole matrix at once.
+    tied_check: name of a tensor that must be equal."""
     shape = ck.shape(name)
     if shape != tuple(expected_shape):
         raise ExportError(f"{name}: got {shape}, expected {tuple(expected_shape)}")
@@ -476,7 +693,10 @@ def write_q8_matrix(out, ck: Checkpoint, name: str, expected_shape, scale_dtype:
         w = ck.read_rows_f32(name, r0, r1)
         if tied_check is not None:
             max_diff = max(max_diff, float(np.max(np.abs(w - ck.read_rows_f32(tied_check, r0, r1)))))
-        out.write(quantize_matrix_q8_0_row_split(w, scale_dtype=scale_dtype))
+        if quantize is None:
+            out.write(quantize_matrix_q8_0_row_split(w, scale_dtype=scale_dtype))
+        else:
+            out.write(quantize(w))
         del w
     return max_diff
 
@@ -488,26 +708,74 @@ def write_f32_vector(out, ck: Checkpoint, name: str, n: int):
     out.write(v.astype("<f4").tobytes())
 
 
-def asmbin_size(c: dict, tok_blob_len: int, scale_dtype: str = "fp16") -> int:
-    """Exact size of the .asmbin export_model writes for config c."""
+def asmbin_size(c: dict, tok_blob_len: int, scale_dtype: str = "fp16", q4_mask: int = 0,
+                q4_embed: bool = False) -> int:
+    """Exact size of the .asmbin export_model writes for config c. q4_mask:
+    bit i set = projection i (q,k,v,o,gate,up,down) is Q4_0 / Q4_K."""
     sh = 4 if scale_dtype == "fp16" else 3
-    rs = lambda k: k + (k >> sh)
+    rs = lambda k, q4=False: (k >> 1 if q4 else k) + (k >> sh)
     dim, hid, hd = c["dim"], c["hidden_dim"], c["head_dim"]
     qd, kvd = c["n_heads"] * hd, c["n_kv_heads"] * hd
     pos = align64(HEADER_SIZE) + tok_blob_len
-    pos = align64(pos) + c["vocab_size"] * rs(dim)
+    pos = align64(pos) + c["vocab_size"] * rs(dim, q4_embed)
     layer = 4 * (2 * dim + 2 * hd)
-    for m, k in ((qd, dim), (kvd, dim), (kvd, dim), (dim, qd), (hid, dim), (hid, dim), (dim, hid)):
-        layer = align64(layer) + m * rs(k)
+    for i, (m, k) in enumerate(((qd, dim), (kvd, dim), (kvd, dim), (dim, qd), (hid, dim), (hid, dim),
+                                (dim, hid))):
+        layer = align64(layer) + m * rs(k, bool(q4_mask >> i & 1))
     pos = align64(pos) + c["n_layers"] * align64(layer)
     return align64(align64(pos) + 4 * dim)
 
 
-def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_dtype: str = "fp16"):
+Q4_GROUPS = {"qkv": 0x07, "o": 0x08, "gate_up": 0x30, "down": 0x40}
+Q4_GROUP_OF = ("qkv", "qkv", "qkv", "o", "gate_up", "gate_up", "down")
+
+
+def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_dtype: str = "fp16",
+                 quant: str = "q8_0", embed_quant: str = "q8_0", q4_search: str = "rmse",
+                 q8_keep=(), imatrix=None):
     t0 = time.time()
     use_fp16 = scale_dtype == "fp16"
     version = VERSION_V2 if use_fp16 else VERSION_V1
     c = read_config(model_dir)
+    q4k = quant == "q4_k"
+    q4_embed = embed_quant == "q4_0"
+    # per-projection Q4 mask (bit i = projection i in q,k,v,o,gate,up,down order)
+    q4_mask = 0x7F if quant in ("q4_0", "q4_k") else 0
+    for g in q8_keep:
+        if g not in Q4_GROUPS:
+            raise ExportError(f"--q8-keep: unknown group {g!r} (one of {', '.join(Q4_GROUPS)})")
+        q4_mask &= ~Q4_GROUPS[g]
+    q4_layers = q4_mask != 0
+    if q4_layers or q4_embed:
+        if not use_fp16:
+            raise ExportError("Q4 weights need --scale-dtype fp16")
+        version = VERSION_V3
+        # row lengths per projection: q,k,v and gate,up read dim; o reads q_dim; down reads hidden_dim
+        row_len = (c["dim"],) * 3 + (c["n_heads"] * c["head_dim"],) + (c["dim"],) * 2 + (c["hidden_dim"],)
+        need = 256 if q4k else 64
+        for i, k in enumerate(row_len):
+            if q4_mask >> i & 1 and k % need:
+                raise ExportError(f"{quant.upper()} needs row lengths that are multiples of {need}; "
+                                  f"projection group {Q4_GROUP_OF[i]} has {k}")
+        if q4_embed and c["dim"] % 64:
+            raise ExportError(f"Q4_0 embedding needs hidden_size to be a multiple of 64, got {c['dim']}")
+
+    im = None
+    if imatrix:
+        im = np.load(imatrix)
+        print(f"Using imatrix {imatrix} ({int(im['ntokens'])} calibration tokens)")
+        if f"{c['n_layers'] - 1}.down" not in im.files or f"{c['n_layers']}.down" in im.files:
+            raise ExportError(f"imatrix {imatrix} does not match this model (layer count)")
+
+    def quantizer(is_q4, imp_key=None):
+        """None for Q8_0, else the Q4_0 / Q4_K quantize function of one matrix."""
+        if not is_q4:
+            return None
+        imp = im[imp_key] if (im is not None and imp_key) else None
+        if q4k and imp_key:
+            return lambda w: quantize_matrix_q4k_row_split(w, imp=imp)
+        return lambda w: quantize_matrix_q4_0_row_split(w, search=q4_search, imp=imp)
+
     dim, hidden_dim, n_layers = c["dim"], c["hidden_dim"], c["n_layers"]
     n_heads, n_kv_heads, head_dim = c["n_heads"], c["n_kv_heads"], c["head_dim"]
     vocab_size = c["vocab_size"]
@@ -520,7 +788,7 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
 
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     tok_blob = build_tokenizer_blob(tok_path, vocab_size)
-    expect = asmbin_size(c, len(tok_blob), scale_dtype)
+    expect = asmbin_size(c, len(tok_blob), scale_dtype, q4_mask, q4_embed)
     print(f"Expected output size: {expect:,} bytes ({expect / (1024**3):.2f} GiB)")
 
     with open(out_path, "wb") as out:
@@ -535,9 +803,10 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
         # 2. Embeddings (tied with lm_head)
         off_embed = pad64(out)
         lm_head = "lm_head.weight" if "lm_head.weight" in ck else None
-        print(f"Quantizing embed_tokens ({vocab_size}, {dim}) -> Q8_0 (scale_dtype={scale_dtype}, v{version})...")
+        print(f"Quantizing embed_tokens ({vocab_size}, {dim}) -> {embed_quant.upper()} "
+              f"(scale_dtype={scale_dtype}, v{version})...")
         max_diff = write_q8_matrix(out, ck, "model.embed_tokens.weight", (vocab_size, dim), scale_dtype,
-                                   tied_check=lm_head)
+                                   tied_check=lm_head, quantize=quantizer(q4_embed))
         if lm_head:
             if max_diff != 0.0:
                 raise ExportError(f"tie_word_embeddings=True but lm_head.weight differs from embed_tokens "
@@ -557,7 +826,7 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
             write_f32_vector(out, ck, f"{prefix}.self_attn.k_norm.weight", head_dim)
             write_f32_vector(out, ck, f"{prefix}.post_attention_layernorm.weight", dim)
 
-            # 7 Q8_0 projection matrices in fixed order
+            # 7 projection matrices in fixed order (Q8_0, or Q4_0 / Q4_K per q4_mask)
             proj_specs = [
                 (f"{prefix}.self_attn.q_proj.weight", (n_heads * head_dim, dim)),
                 (f"{prefix}.self_attn.k_proj.weight", (n_kv_heads * head_dim, dim)),
@@ -567,9 +836,14 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
                 (f"{prefix}.mlp.up_proj.weight", (hidden_dim, dim)),
                 (f"{prefix}.mlp.down_proj.weight", (dim, hidden_dim)),
             ]
-            for name, expected_shape in proj_specs:
+            for i, (name, expected_shape) in enumerate(proj_specs):
+                before = out.tell()
                 pad64(out)
-                write_q8_matrix(out, ck, name, expected_shape, scale_dtype)
+                # q|k|v and gate|up run as single fused matmuls: no padding allowed there
+                if i in (1, 2, 5):
+                    assert out.tell() == before, f"{name}: padding would break the fused matmul"
+                write_q8_matrix(out, ck, name, expected_shape, scale_dtype,
+                                quantize=quantizer(bool(q4_mask >> i & 1), f"{l}.{Q4_GROUP_OF[i]}"))
 
             layer_end = pad64(out)
             this_stride = layer_end - layer_start
@@ -590,10 +864,12 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
         # Write 128-byte header. All offsets and sizes are u64: files over 4 GiB
         # (Qwen3-4B, ~4.28 GB) need no format change.
         flags = (FLAG_TIED_EMB if tie_emb else 0) | FLAG_QK_NORM | (FLAG_FP16_SCALES if use_fp16 else 0)
+        flags |= (FLAG_Q4_LAYERS if q4_layers else 0) | (FLAG_Q4_EMBED if q4_embed else 0)
+        flags |= FLAG_Q4K if (q4k and q4_layers) else 0
         eos_1 = 151645  # <|im_end|>
         eos_2 = 151643  # <|endoftext|>
         header = struct.pack(
-            "<4sIIIIIIIIIffIIIIQQQQQQ16s",
+            "<4sIIIIIIIIIffIIIIQQQQQQI12s",
             MAGIC,
             version,
             dim,
@@ -616,7 +892,8 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
             layer_stride,
             off_final_norm,
             file_size,
-            b"\x00" * 16,
+            q4_mask,
+            b"\x00" * 12,
         )
         assert len(header) == HEADER_SIZE
         out.seek(0)
@@ -625,7 +902,11 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
 
     dt = time.time() - t0
     print(f"\nExport complete: {out_path}")
-    print(f"  Format       : .asmbin v{version} (scale_dtype={scale_dtype}, flags=0x{flags:x})")
+    if version == VERSION_V3:
+        print(f"  Format       : .asmbin v{version} (layers={quant.upper()} mask=0x{q4_mask:02x}, "
+              f"embed={embed_quant.upper()}, scale_dtype={scale_dtype}, flags=0x{flags:x})")
+    else:
+        print(f"  Format       : .asmbin v{version} (scale_dtype={scale_dtype}, flags=0x{flags:x})")
     print(f"  Total size   : {file_size:,} bytes ({file_size / (1024**2):.2f} MiB)")
     print(f"  off_tokenizer: {off_tokenizer:,}")
     print(f"  off_embed    : {off_embed:,}")
@@ -934,22 +1215,38 @@ def export_model_v3(model_dir: str, out_path: str, max_seq_len: int = 4096, scal
 
 def main():
     ap = argparse.ArgumentParser(
-        description="Export a Qwen3 dense model with tied embeddings (Qwen3-0.6B, 1.7B, 4B) or Qwen3.5 "
-                    "(hybrid, e.g. Qwen3.5-2B) from Hugging Face safetensors (one file or shards) to .asmbin Q8_0")
+        description="Export a Qwen3 dense model with tied embeddings (Qwen3-0.6B, 1.7B, 4B; Q8_0, Q4_0 or Q4_K) or "
+                    "Qwen3.5 (hybrid, e.g. Qwen3.5-2B; Q8_0) from Hugging Face safetensors (one file or shards) "
+                    "to .asmbin")
     ap.add_argument("--model-dir", default="models/qwen3-0.6b-bf16",
                     help="Directory with config.json, tokenizer.json and model.safetensors or "
                          "model-0000N-of-0000M.safetensors shards (model.safetensors.index.json optional)")
     ap.add_argument("--out", default="models/qwen3-0.6b-q8_0.asmbin", help="Output .asmbin path")
     ap.add_argument("--max-seq-len", type=int, default=4096)
     ap.add_argument("--scale-dtype", choices=["fp16", "fp32"], default="fp16", help="Per-block Q8_0 scale dtype (fp16 -> v2 compact, fp32 -> v1 legacy)")
+    ap.add_argument("--quant", choices=["q8_0", "q4_0", "q4_k"], default="q8_0",
+                    help="Weight type of the per-layer projections (q4_0 / q4_k -> .asmbin v3)")
+    ap.add_argument("--embed-quant", choices=["q8_0", "q4_0"], default="q8_0",
+                    help="Weight type of the tied embedding / LM head")
+    ap.add_argument("--q8-keep", default="",
+                    help="with --quant q4_0 / q4_k: comma list of projection groups kept Q8_0 (qkv,o,gate_up,down)")
+    ap.add_argument("--imatrix",
+                    help="importance matrix .npz from scripts/make_imatrix.py (weights the Q4 scale search)")
+    ap.add_argument("--q4-search", choices=["rmse", "none"], default="rmse",
+                    help="Q4_0 block scale: RMSE search (default) or llama.cpp-style max/-8")
     args = ap.parse_args()
     try:
         with open(os.path.join(args.model_dir, "config.json"), "r") as f:
             cfg = json.load(f)
-        if is_qwen35(cfg):  # Qwen3 keeps the v1/v2 writer
+        if is_qwen35(cfg):  # Qwen3 keeps the v1/v2 writer (v3 only with Q4 weights)
+            if args.quant != "q8_0" or args.embed_quant != "q8_0" or args.q8_keep or args.imatrix:
+                raise ExportError("Q4 weights (--quant, --embed-quant, --q8-keep, --imatrix) are not supported for "
+                                  "Qwen3.5 models: its .asmbin v3 layout and kernels are Q8_0 only")
             export_model_v3(args.model_dir, args.out, args.max_seq_len, scale_dtype=args.scale_dtype)
         else:
-            export_model(args.model_dir, args.out, args.max_seq_len, scale_dtype=args.scale_dtype)
+            export_model(args.model_dir, args.out, args.max_seq_len, scale_dtype=args.scale_dtype,
+                         quant=args.quant, embed_quant=args.embed_quant, q4_search=args.q4_search,
+                         q8_keep=[g for g in args.q8_keep.split(",") if g], imatrix=args.imatrix)
     except ExportError as e:
         print(f"error: {e}", file=sys.stderr)
         sys.exit(2)

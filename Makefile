@@ -67,6 +67,7 @@ AFLAGS     := -f elf64 -DFAST_Q8=$(FAST_Q8) -I$(SHARED_DIR)/
 P1_DIR  := 01-qwen3-inference
 TARGET  := $(BUILD)/asm-llm
 TEST    := $(BUILD)/test_math
+TEST_Q4 := $(BUILD)/test_q4
 
 P1_SHARED_OBJS := \
 	$(BUILD)/syscalls.o \
@@ -89,6 +90,12 @@ Q35_BUILD  := $(BUILD)/q35
 Q35_TARGET := $(BUILD)/asm-llm-qwen35
 Q35_AFLAGS := -f elf64 -DFAST_Q8=1 -DQWEN35=1 -I$(SHARED_DIR)/
 Q35_OBJS   := $(foreach o,syscalls math matmul threads tokenizer transformer main,$(Q35_BUILD)/$(o).o)
+
+TEST_Q4_OBJS := \
+	$(BUILD)/syscalls.o \
+	$(BUILD)/math.o \
+	$(BUILD)/matmul.o \
+	$(BUILD)/test_q4.o
 
 # --- Phase 2: Bare-Metal Bootable LLM OS (Multiboot 1 kernel) ---
 P2_DIR     := 02-baremetal-os
@@ -164,6 +171,17 @@ $(TARGET): $(P1_OBJS)
 
 $(TEST): $(TEST_OBJS)
 	$(LD) $(LDFLAGS) $(TEST_OBJS) -o $@
+
+# Q4_0 / Q4_K x86 kernels against a NumPy reference (python3 + numpy)
+$(BUILD)/test_q4.o: $(P1_DIR)/test_q4.asm $(SHARED_DIR)/constants.inc $(FAST_Q8_STAMP) | $(BUILD)
+	$(NASM) $(AFLAGS) $< -o $@
+
+$(TEST_Q4): $(TEST_Q4_OBJS)
+	$(LD) $(LDFLAGS) $(TEST_Q4_OBJS) -o $@
+
+.PHONY: test-q4
+test-q4: $(TEST_Q4)
+	$(PYTHON) scripts/test_q4.py --bin $(TEST_Q4)
 
 check: $(TARGET)
 	ls -la $(TARGET)
@@ -1229,13 +1247,17 @@ EXPORT_REF ?= 47808f6
 # clone.
 EXPORT_REF35 ?= b8f5612
 .PHONY: test-export
+Q4_EXPORT_REF ?= kg/q4
 test-export: $(if $(filter x86_64,$(HOST_ARCH)),$(TARGET) $(Q35_TARGET) $(A64_EXACT_TARGET))
 	mkdir -p $(BUILD)/export-test
 	git show $(EXPORT_REF):scripts/export_weights.py > $(BUILD)/export-test/export_weights_ref.py
-	rm -f $(BUILD)/export-test/export_weights_ref35.py
+	rm -f $(BUILD)/export-test/export_weights_ref35.py $(BUILD)/export-test/export_weights_q4ref.py
 	-git show $(EXPORT_REF35):scripts/export_weights.py > $(BUILD)/export-test/export_weights_ref35.py 2>/dev/null \
 		|| rm -f $(BUILD)/export-test/export_weights_ref35.py
+	-git show $(Q4_EXPORT_REF):scripts/export_weights.py > $(BUILD)/export-test/q4ref.tmp 2>/dev/null \
+		&& mv $(BUILD)/export-test/q4ref.tmp $(BUILD)/export-test/export_weights_q4ref.py
 	$(PYTHON) scripts/test_export.py --work $(BUILD)/export-test --old $(BUILD)/export-test/export_weights_ref.py \
+		$$(test -s $(BUILD)/export-test/export_weights_q4ref.py && echo --q4-ref $(BUILD)/export-test/export_weights_q4ref.py) \
 		$(if $(filter x86_64,$(HOST_ARCH)),--engines $(TARGET) $(A64_EXACT_TARGET) --run "$(A64_RUN)") \
 		$$(test -f $(BUILD)/export-test/export_weights_ref35.py && echo --old35 $(BUILD)/export-test/export_weights_ref35.py) \
 		$(if $(filter x86_64,$(HOST_ARCH)),--engines35 $(Q35_TARGET) $(A64_EXACT_TARGET))
