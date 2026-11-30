@@ -25,6 +25,12 @@
 //   rmsnorm_avx2     : (x0 out, x1 x, x2 w, x3 n, s0 eps)
 //   softmax_avx2     : (x0 float *x, x1 n)
 //   silu_mul_avx2    : (x0 float *gate_inout, x1 const float *up, x2 n)
+//   sigmoid_mul_avx2 : (x0 float *dst_inout, x1 const float *gate, x2 n)  dst *= sigmoid(gate)
+//   scale_f32_avx2   : (x0 float *x_inout, x1 n, s0 alpha)
+//   conv4_step_avx2  : (x0 float *x_inout, x1 float *state, x2 const float *w, x3 n)
+//                      causal depthwise conv, kernel 4, 3-row history
+//   deltanet_head_avx2: (x0 S[128][128], x1 q, x2 k, x3 v, x4 o_out, x5 delta_scratch,
+//                       s0 dec, s1 beta)  one Gated DeltaNet head step
 //   vec_add_avx2     : (x0 float *dst_inout, x1 const float *src, x2 n)
 //   argmax_f32       : (x0 const float *x, x1 n) -> x0
 //   sample_top_p     : (x0 logits, x1 probs, x2 vocab, s0 temp, s1 topp,
@@ -57,6 +63,10 @@
         .global rmsnorm_avx2
         .global softmax_avx2
         .global silu_mul_avx2
+        .global sigmoid_mul_avx2
+        .global scale_f32_avx2
+        .global conv4_step_avx2
+        .global deltanet_head_avx2
         .global vec_add_avx2
         .global argmax_f32
         .global sample_top_p
@@ -718,6 +728,256 @@ silu_mul_avx2:
 // ----------------------------------------------------------------------------
 // void vec_add_avx2(float *dst, const float *src, uint64 n)
 // x0 = dst, x1 = src, x2 = n (multiple of 32)
+// ----------------------------------------------------------------------------
+// void sigmoid_mul_avx2(float *dst_inout, const float *gate, uint64 n)
+// x0 = dst, x1 = gate, x2 = n (multiple of 8): dst[i] = dst[i] * sigmoid(gate[i])
+// Same branchless form as silu_mul: e = exp(-|g|); num = (g < 0) ? e : 1;
+// out = (num * dst) / (1 + e). State in v19-v23 (preserved by fast_expf_avx2).
+// ----------------------------------------------------------------------------
+        .type sigmoid_mul_avx2, %function
+sigmoid_mul_avx2:
+        stp     x29, x30, [sp, #-48]!
+        mov     x29, sp
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        mov     x19, x0                         // dst
+        mov     x20, x1                         // gate
+        lsl     x21, x2, #2                     // n_bytes
+        fmov    v19.4s, #1.0
+        mov     x22, #0
+1:
+        cmp     x22, x21
+        b.hs    2f
+        add     x9, x20, x22
+        ldp     q20, q21, [x9]                  // g
+        add     x9, x19, x22
+        ldp     q22, q23, [x9]                  // dst
+        fabs    v0.4s, v20.4s
+        fabs    v1.4s, v21.4s
+        fneg    v0.4s, v0.4s                    // -|g|
+        fneg    v1.4s, v1.4s
+        bl      fast_expf_avx2                  // e
+        cmlt    v2.4s, v20.4s, #0               // sign-bit mask of g
+        cmlt    v3.4s, v21.4s, #0
+        bsl     v2.16b, v0.16b, v19.16b         // num = mask ? e : 1.0
+        bsl     v3.16b, v1.16b, v19.16b
+        fadd    v0.4s, v0.4s, v19.4s            // 1 + e
+        fadd    v1.4s, v1.4s, v19.4s
+        fmul    v2.4s, v2.4s, v22.4s            // num * dst
+        fmul    v3.4s, v3.4s, v23.4s
+        fdiv    v2.4s, v2.4s, v0.4s
+        fdiv    v3.4s, v3.4s, v1.4s
+        add     x9, x19, x22
+        stp     q2, q3, [x9]
+        add     x22, x22, #32
+        b       1b
+2:
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
+        ret
+        .size sigmoid_mul_avx2, . - sigmoid_mul_avx2
+
+// ----------------------------------------------------------------------------
+// void scale_f32_avx2(float *x, uint64 n, float alpha)   x[i] = alpha * x[i]
+// x0 = x, x1 = n (multiple of 8), s0 = alpha
+// ----------------------------------------------------------------------------
+        .type scale_f32_avx2, %function
+scale_f32_avx2:
+        dup     v0.4s, v0.s[0]
+        lsl     x1, x1, #2
+        mov     x9, #0
+1:
+        cmp     x9, x1
+        b.hs    2f
+        add     x10, x0, x9
+        ldp     q1, q2, [x10]
+        fmul    v1.4s, v0.4s, v1.4s
+        fmul    v2.4s, v0.4s, v2.4s
+        stp     q1, q2, [x10]
+        add     x9, x9, #32
+        b       1b
+2:
+        ret
+        .size scale_f32_avx2, . - scale_f32_avx2
+
+// ----------------------------------------------------------------------------
+// void conv4_step_avx2(float *x, float *state, const float *w, uint64 n)
+// x0 = x [n] (pre-conv in, conv out, no activation), x1 = state [3][n] (oldest
+// row first), x2 = w [4][n] tap-major (tap 3 multiplies the current x),
+// x3 = n (multiple of 8).
+// y = ((h0*w0 + h1*w1) + h2*w2) + x*w3, every product and sum rounded on its
+// own (x86 vmulps / vaddps); then state <- [h1, h2, x].
+// ----------------------------------------------------------------------------
+        .type conv4_step_avx2, %function
+conv4_step_avx2:
+        lsl     x9, x3, #2                      // row bytes
+        add     x10, x1, x9                     // state row 1
+        add     x11, x10, x9                    // state row 2
+        add     x12, x2, x9                     // w row 1
+        add     x13, x12, x9                    // w row 2
+        add     x14, x13, x9                    // w row 3
+        mov     x15, #0
+1:
+        cmp     x15, x9
+        b.hs    2f
+        add     x16, x1, x15
+        ldp     q0, q1, [x16]                   // h0
+        add     x17, x10, x15
+        ldp     q2, q3, [x17]                   // h1
+        add     x4, x11, x15
+        ldp     q4, q5, [x4]                    // h2
+        add     x5, x0, x15
+        ldp     q6, q7, [x5]                    // x
+        add     x6, x2, x15
+        ldp     q16, q17, [x6]
+        fmul    v16.4s, v0.4s, v16.4s           // h0 * w0
+        fmul    v17.4s, v1.4s, v17.4s
+        add     x6, x12, x15
+        ldp     q18, q19, [x6]
+        fmul    v18.4s, v2.4s, v18.4s           // h1 * w1
+        fmul    v19.4s, v3.4s, v19.4s
+        fadd    v16.4s, v16.4s, v18.4s
+        fadd    v17.4s, v17.4s, v19.4s
+        add     x6, x13, x15
+        ldp     q18, q19, [x6]
+        fmul    v18.4s, v4.4s, v18.4s           // h2 * w2
+        fmul    v19.4s, v5.4s, v19.4s
+        fadd    v16.4s, v16.4s, v18.4s
+        fadd    v17.4s, v17.4s, v19.4s
+        add     x6, x14, x15
+        ldp     q18, q19, [x6]
+        fmul    v18.4s, v6.4s, v18.4s           // x * w3
+        fmul    v19.4s, v7.4s, v19.4s
+        fadd    v16.4s, v16.4s, v18.4s
+        fadd    v17.4s, v17.4s, v19.4s
+        stp     q2, q3, [x16]                   // history: h1, h2, x
+        stp     q4, q5, [x17]
+        stp     q6, q7, [x4]
+        stp     q16, q17, [x5]
+        add     x15, x15, #32
+        b       1b
+2:
+        ret
+        .size conv4_step_avx2, . - conv4_step_avx2
+
+// ----------------------------------------------------------------------------
+// void deltanet_head_avx2(float *S, const float *q, const float *k, const float *v,
+//                         float *o, float *delta, float dec, float beta)
+// x0 = S [128 key][128 value] f32 row-major, x1 = q (l2-normed, scaled),
+// x2 = k (l2-normed), x3 = v, x4 = o_out [128], x5 = scratch [128],
+// s0 = exp(g), s1 = beta. One Gated DeltaNet step of one head (Dk = Dv = 128):
+//   kv = S_old^T k ; delta = (v - dec*kv) * beta ; S' = dec*S + k (x) delta ;
+//   o = S'^T q
+// As x86: two passes per half of 64 value columns, 16 accumulators of 4 lanes
+// (x86: 8 of 8). A column never mixes with another, and within a column the
+// operations run over the key index in the same order with the same fusion
+// (fmla = vfmadd231ps, fmul = vmulps), so the bytes are those of x86.
+// Leaf; clobbers x9-x13, v0-v7, v16-v31.
+// ----------------------------------------------------------------------------
+.macro  DH_KV a, b, off                         // kv columns += k[i] * S[i][columns]
+        ldp     q4, q5, [x10, #\off]
+        fmla    v\a\().4s, v2.4s, v4.4s
+        fmla    v\b\().4s, v2.4s, v5.4s
+.endm
+.macro  DH_DELTA a, b, off                      // delta = (v - dec*kv) * beta
+        fmul    v\a\().4s, v\a\().4s, v0.4s
+        fmul    v\b\().4s, v\b\().4s, v0.4s
+        ldp     q4, q5, [x12, #\off]
+        fsub    v4.4s, v4.4s, v\a\().4s
+        fsub    v5.4s, v5.4s, v\b\().4s
+        fmul    v4.4s, v4.4s, v1.4s
+        fmul    v5.4s, v5.4s, v1.4s
+        stp     q4, q5, [x13, #\off]
+.endm
+.macro  DH_UPD a, b, off                        // S' = dec*S + k[i]*delta ; o += q[i]*S'
+        ldp     q4, q5, [x10, #\off]
+        ldp     q6, q7, [x13, #\off]
+        fmul    v4.4s, v4.4s, v0.4s
+        fmul    v5.4s, v5.4s, v0.4s
+        fmla    v4.4s, v2.4s, v6.4s
+        fmla    v5.4s, v2.4s, v7.4s
+        stp     q4, q5, [x10, #\off]
+        fmla    v\a\().4s, v3.4s, v4.4s
+        fmla    v\b\().4s, v3.4s, v5.4s
+.endm
+.macro  DH_ZERO
+        movi    v16.2d, #0
+        movi    v17.2d, #0
+        movi    v18.2d, #0
+        movi    v19.2d, #0
+        movi    v20.2d, #0
+        movi    v21.2d, #0
+        movi    v22.2d, #0
+        movi    v23.2d, #0
+        movi    v24.2d, #0
+        movi    v25.2d, #0
+        movi    v26.2d, #0
+        movi    v27.2d, #0
+        movi    v28.2d, #0
+        movi    v29.2d, #0
+        movi    v30.2d, #0
+        movi    v31.2d, #0
+.endm
+.macro  DH_ALL m
+        \m      16, 17, 0
+        \m      18, 19, 32
+        \m      20, 21, 64
+        \m      22, 23, 96
+        \m      24, 25, 128
+        \m      26, 27, 160
+        \m      28, 29, 192
+        \m      30, 31, 224
+.endm
+
+        .type deltanet_head_avx2, %function
+deltanet_head_avx2:
+        dup     v0.4s, v0.s[0]                  // dec
+        dup     v1.4s, v1.s[0]                  // beta
+        mov     x9, #0                          // column-half byte offset (0, 256)
+1:
+        DH_ZERO
+        add     x10, x0, x9                     // S row 0, this half
+        mov     x11, #0                         // key index i
+2:
+        add     x12, x2, x11, lsl #2
+        ld1r    {v2.4s}, [x12]                  // k[i]
+        DH_ALL  DH_KV
+        add     x10, x10, #512
+        add     x11, x11, #1
+        cmp     x11, #128
+        b.lo    2b
+        add     x12, x3, x9                     // v, this half
+        add     x13, x5, x9                     // delta, this half
+        DH_ALL  DH_DELTA
+        DH_ZERO
+        add     x10, x0, x9
+        mov     x11, #0
+3:
+        add     x12, x2, x11, lsl #2
+        ld1r    {v2.4s}, [x12]                  // k[i]
+        add     x12, x1, x11, lsl #2
+        ld1r    {v3.4s}, [x12]                  // q[i]
+        DH_ALL  DH_UPD
+        add     x10, x10, #512
+        add     x11, x11, #1
+        cmp     x11, #128
+        b.lo    3b
+        add     x12, x4, x9                     // o, this half
+        stp     q16, q17, [x12]
+        stp     q18, q19, [x12, #32]
+        stp     q20, q21, [x12, #64]
+        stp     q22, q23, [x12, #96]
+        stp     q24, q25, [x12, #128]
+        stp     q26, q27, [x12, #160]
+        stp     q28, q29, [x12, #192]
+        stp     q30, q31, [x12, #224]
+        add     x9, x9, #256
+        cmp     x9, #512
+        b.lo    1b
+        ret
+        .size deltanet_head_avx2, . - deltanet_head_avx2
+
 // ----------------------------------------------------------------------------
         .type vec_add_avx2, %function
 vec_add_avx2:

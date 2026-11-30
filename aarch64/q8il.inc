@@ -542,8 +542,9 @@ q8_set_keep_source:
 
 // ----------------------------------------------------------------------------
 // void q8_prepare_model(x0 ctx): q8_register every matrix the transformer
-// passes to tp_matmul_q8_0 (same pointer walk as transformer_forward): per
-// layer the fused Q/K/V, o_proj, fused gate/up, down_proj; then the tied
+// passes to tp_matmul_q8_0 (the layer table of model_init): per layer the
+// fused projection (attention: Q/K/V and the output gate rows; DeltaNet:
+// qkv and z), the output projection, fused gate/up, down_proj; then the tied
 // embedding (LM head; dequant_row_q8_0 keeps reading the file mapping).
 // Every layer matrix that got a copy has its file pages released right away
 // (q8_release_src), so peak RSS is about one copy of the weights; the
@@ -595,49 +596,25 @@ q8_prepare_model:
 5:
         .endif
         mov     x20, #0                         // layer
-        ldr     w9, [x19, #CTX_SCALE_SHIFT]
-        mov     x27, x9                         // scale shift
         ldr     x21, [x19, #CTX_DIM]
-        lsr     x9, x21, x27
-        add     x22, x21, x9                    // dim_stride
+        ldr     x22, [x19, #CTX_LAYER_TAB]      // entry (transformer.s model_layer_table)
+        ldr     x24, [x19, #CTX_HIDDEN_DIM]
 1:
         ldr     x9, [x19, #CTX_N_LAYERS]
         cmp     x20, x9
         b.hs    2f
-        ldr     x10, [x19, #CTX_LAYER_STRIDE]
-        ldr     x11, [x19, #CTX_LAYERS_PTR]
-        madd    x23, x20, x10, x11              // in_norm
-        add     x23, x23, x21, lsl #2           // q_norm
-        ldr     x10, [x19, #CTX_HEAD_DIM]
-        add     x23, x23, x10, lsl #2           // k_norm
-        add     x23, x23, x10, lsl #2           // post_norm
-        add     x23, x23, x21, lsl #2
-        QALIGN64 x23                            // q_proj
-        ldr     x24, [x19, #CTX_Q_DIM]
-        ldr     x25, [x19, #CTX_KV_DIM]
-        add     x26, x24, x25, lsl #1           // M = q_dim + 2*kv_dim
+        ldr     x23, [x22, #LT_SLOT + 2*8]      // W_proj: [q | k | v | gate] or [qkv | z]
+        ldr     x26, [x22, #LT_PROJ_M]
         QREGR   x23, x26, x21
-        madd    x23, x24, x22, x23
-        QALIGN64 x23                            // k_proj
-        mul     x26, x25, x22
-        add     x23, x23, x26
-        QALIGN64 x23                            // v_proj
-        add     x23, x23, x26
-        QALIGN64 x23                            // o_proj [dim, q_dim]
-        QREGR   x23, x21, x24
-        lsr     x9, x24, x27
-        add     x9, x24, x9                     // q_dim_stride
-        madd    x23, x9, x21, x23
-        QALIGN64 x23                            // gate_proj (fused with up)
-        ldr     x24, [x19, #CTX_HIDDEN_DIM]
+        ldr     x23, [x22, #LT_SLOT + 3*8]      // W_out [dim, q_dim or DeltaNet value width]
+        ldr     x26, [x22, #LT_OUT_K]
+        QREGR   x23, x21, x26
+        ldr     x23, [x22, #LT_SLOT + 4*8]      // gate_proj rows, then up_proj rows
         lsl     x26, x24, #1
         QREGR   x23, x26, x21
-        mul     x26, x24, x22
-        add     x23, x23, x26
-        QALIGN64 x23                            // up_proj
-        add     x23, x23, x26
-        QALIGN64 x23                            // down_proj [dim, hidden]
+        ldr     x23, [x22, #LT_SLOT + 5*8]      // down_proj [dim, hidden]
         QREGR   x23, x21, x24
+        add     x22, x22, #LT_STRIDE
         add     x20, x20, #1
         b       1b
 2:

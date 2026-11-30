@@ -1,12 +1,20 @@
 // ============================================================================
 // transformer.s -- AArch64 port of shared/transformer.asm (FAST_Q8=1 path).
-// Full Qwen3 transformer forward pass and .asmbin model loader.
+// Qwen3 and Qwen3.5 transformer forward pass and .asmbin model loader
+// (v1 / v2: Qwen3; v3: Qwen3.5, x86 code under %ifdef QWEN35).
 //
 //   - Q8_0 tied embeddings + LM head
-//   - per layer: RMSNorm -> fused Q/K/V matmul -> per-head QK-Norm ->
-//     split-half NeoX RoPE -> head-major KV-cache -> GQA attention ->
-//     O-proj + residual -> RMSNorm -> fused gate/up -> SwiGLU -> down + residual
+//   - full-attention layer: RMSNorm -> fused Q/K/V (+ gate) matmul -> per-head
+//     QK-Norm -> split-half NeoX RoPE on the rotary dims -> head-major KV-cache
+//     -> GQA attention -> (sigmoid output gate) -> O-proj + residual
+//   - Gated DeltaNet layer (v3): RMSNorm -> fused [qkv | z] matmul, fp32 a / b
+//     dots -> causal conv (kernel 4) + SiLU -> per head: l2 norm, decay and
+//     write strength, state update, gated RMSNorm -> out-proj + residual
+//   - both: RMSNorm -> fused gate/up -> SwiGLU -> down + residual
 //   - final RMSNorm -> tied LM head logits
+// model_init turns the file's layer layout (uniform stride in v1 / v2, the
+// descriptor table in v3) into one table of pointers (CTX_LAYER_TAB), which
+// transformer_forward and q8_prepare_model walk.
 //
 // Exports (AAPCS64, same names as x86):
 //   g_ctx                (CTX_SIZE bytes, .bss, layout in constants.inc)
@@ -17,6 +25,12 @@
 //                         x2 (gqa_ratio << 32) | att_scale_bits, x3 h0, x4 h1)
 //                        Thread-safe: reads g_ctx / buf_q / KV cache, writes only
 //                        the per-head slices of buf_att_scr and buf_att_out.
+//                        x2 = 0 selects the DeltaNet head job instead:
+//                        deltanet_heads_range(h0, h1), parameters in g_dn_job
+//                        (this is how the pool runs it: tp_gqa_attn(0, 0, 0, H)).
+//   deltanet_heads_range (x0 h0, x1 h1)  Thread-safe: per head, reads its q / k /
+//                        v slices and a / b, writes its state, q / k slices
+//                        (normalised in place) and its slice of buf_att_out.
 // Never touches x18; sp stays 16-byte aligned.
 // ============================================================================
 
@@ -30,11 +44,20 @@
         .global model_free
         .global transformer_forward
         .global gqa_attn_range
+        .global deltanet_heads_range
 
 .macro  ADDR reg, sym
         adrp    \reg, \sym
         add     \reg, \reg, :lo12:\sym
 .endm
+
+        // g_dn_job: parameters of the DeltaNet head job (deltanet_layer ->
+        // deltanet_heads_range)
+        .equ    DN_LIN_ORD, 0                   // DeltaNet layer ordinal
+        .equ    DN_NEGEXPA, 8                   // f32[H] -exp(A_log)
+        .equ    DN_DT_BIAS, 16                  // f32[H]
+        .equ    DN_GNORM_W, 24                  // f32[128]
+        .equ    DN_QSCALE,  32                  // f32 1 / sqrt(Dk)
 
 // align reg up to 64 bytes
 .macro  ALIGN64 reg
@@ -94,29 +117,35 @@ model_init:
 
         tbnz    x23, #63, .Lmi_err_mmap
 
-        // Verify header magic and version (v1 fp32 scales or v2 fp16 scales)
+        // Verify header magic and version (v1 fp32 scales, v2 fp16 scales,
+        // v3: scales by the header flag, layers through the descriptor table)
         ldr     w9, [x23, #HDR_MAGIC]
         movz    w10, #(ASMBIN_MAGIC & 0xFFFF)
         movk    w10, #(ASMBIN_MAGIC >> 16), lsl #16
         cmp     w9, w10
         b.ne    .Lmi_err_bad_hdr
-        ldr     w9, [x23, #HDR_VERSION]
-        cmp     w9, #ASMBIN_VERSION
-        b.eq    1f
-        cmp     w9, #ASMBIN_VERSION_V2
-        b.ne    .Lmi_err_bad_hdr
-1:
+        ldr     w25, [x23, #HDR_VERSION]        // x25 = version
+        cmp     w25, #ASMBIN_VERSION
+        b.lo    .Lmi_err_bad_hdr
+        cmp     w25, #ASMBIN_VERSION_V3
+        b.hi    .Lmi_err_bad_hdr
         // Shape / layout checks (same order and messages as shared/transformer.asm)
         mov     x0, x23
         mov     x1, x22
+        cmp     w25, #ASMBIN_VERSION_V3
+        b.eq    1f
         bl      model_check
+        b       2f
+1:
+        bl      model_check_v3
+2:
         cbnz    x0, .Lmi_err_shape
-        ldr     w9, [x23, #HDR_VERSION]
+        str     x25, [x19, #CTX_VERSION]
         ldr     w10, [x23, #HDR_FLAGS]
         tst     w10, #HDR_FLAG_FP16_SCALES
         cset    w0, ne
-        cmp     w9, #ASMBIN_VERSION_V2
-        b.lo    2f
+        cmp     w25, #ASMBIN_VERSION_V2         // v2 always has fp16 scales
+        b.ne    2f
         mov     w0, #1
 2:
         str     w0, [x19, #CTX_FP16_SCALES]
@@ -170,6 +199,88 @@ model_init:
         ldr     w9, [x23, #HDR_ROPE_THETA]
         str     w9, [x19, #CTX_ROPE_THETA]
 
+        // What v3 adds. v1 / v2 (the header ends at 128): Qwen3 values, i.e.
+        // rotary dims = head_dim, no output gate, no DeltaNet layers, every
+        // token id may be picked, the Qwen3 template ids.
+        ldr     x9, [x19, #CTX_HEAD_DIM]
+        str     x9, [x19, #CTX_ROT_DIM]
+        str     xzr, [x19, #CTX_FLAGS2]
+        str     xzr, [x19, #CTX_GATE_DIM]
+        str     xzr, [x19, #CTX_LIN_HEADS]
+        str     xzr, [x19, #CTX_LIN_DIM]
+        str     xzr, [x19, #CTX_VAL_DIM]
+        str     xzr, [x19, #CTX_CONV_DIM]
+        str     xzr, [x19, #CTX_N_LIN]
+        str     xzr, [x19, #CTX_TPL_THINK_NL]
+        ldr     x9, [x19, #CTX_N_LAYERS]
+        str     x9, [x19, #CTX_N_FULL]
+        ldr     x9, [x19, #CTX_VOCAB_SIZE]
+        str     x9, [x19, #CTX_SAMPLE_N]
+        add     x12, x23, #HDR_TOK_IM_START     // v3: header ids (0 -> Qwen3 id)
+        cmp     w25, #ASMBIN_VERSION_V3
+        b.eq    4f
+        adr     x12, mi_tok_zero                // v1 / v2: every id is the Qwen3 one
+4:
+        adr     x13, mc_tok_default + 4         // from im_start on
+        add     x14, x19, #CTX_TOK_IM_START
+        mov     x15, #8                         // im_start .. nl2, same order in all three
+5:
+        ldr     w9, [x12], #4
+        ldr     w10, [x13], #4
+        cmp     w9, #0
+        csel    w9, w10, w9, eq
+        str     x9, [x14], #8
+        subs    x15, x15, #1
+        b.ne    5b
+        cmp     w25, #ASMBIN_VERSION_V3
+        b.ne    .Lmi_v3_done
+
+        ldr     w9, [x23, #HDR_ROT_DIM]
+        cbz     w9, 6f
+        str     x9, [x19, #CTX_ROT_DIM]
+6:
+        ldr     w9, [x23, #HDR_FLAGS2]
+        str     x9, [x19, #CTX_FLAGS2]
+        tbz     w9, #0, 7f                      // HDR_FLAG2_ATTN_OUT_GATE
+        ldr     x10, [x19, #CTX_Q_DIM]
+        str     x10, [x19, #CTX_GATE_DIM]
+7:
+        ldr     w9, [x23, #HDR_ARGMAX_LIMIT]
+        cbz     w9, 8f
+        str     x9, [x19, #CTX_SAMPLE_N]
+8:
+        ldr     w9, [x23, #HDR_TOK_IM_START]
+        cmp     w9, #0
+        cset    x9, ne
+        str     x9, [x19, #CTX_TPL_THINK_NL]
+        // layer types (model_check_v3 allowed only 0 and 1)
+        ldr     x9, [x23, #HDR_OFF_LAYER_TABLE]
+        add     x9, x9, x23
+        ldr     x10, [x19, #CTX_N_LAYERS]
+        mov     x11, #0                         // DeltaNet layers
+9:
+        ldr     w12, [x9], #DESC_STRIDE
+        add     x11, x11, x12
+        subs    x10, x10, #1
+        b.ne    9b
+        str     x11, [x19, #CTX_N_LIN]
+        ldr     x10, [x19, #CTX_N_LAYERS]
+        sub     x10, x10, x11
+        str     x10, [x19, #CTX_N_FULL]
+        cbz     x11, .Lmi_v3_done
+        ldr     w9, [x23, #HDR_N_LIN_V_HEADS]
+        str     x9, [x19, #CTX_LIN_HEADS]
+        ldr     w10, [x23, #HDR_LIN_V_DIM]
+        str     x10, [x19, #CTX_LIN_DIM]
+        mul     x9, x9, x10
+        str     x9, [x19, #CTX_VAL_DIM]         // Hv * Dv
+        ldr     w10, [x23, #HDR_N_LIN_K_HEADS]
+        ldr     w11, [x23, #HDR_LIN_K_DIM]
+        mul     x10, x10, x11
+        add     x9, x9, x10, lsl #1
+        str     x9, [x19, #CTX_CONV_DIM]        // 2*Hk*Dk + Hv*Dv
+.Lmi_v3_done:
+
         // Resolve pointers into mmap'd .asmbin
         ldr     x9, [x23, #HDR_OFF_TOKENIZER]
         add     x9, x9, x23                     // tok_base
@@ -204,14 +315,29 @@ model_init:
         ALLOC_BUF CTX_BUF_X, x9
         ALLOC_BUF CTX_BUF_XB, x9
 
-        // buf_q, buf_k, buf_v contiguous (fused Q+K+V matmul)
+        // One projection region, so that each layer's projections are ONE
+        // fused matmul: attention [q | k | v | gate], DeltaNet [qkv | z]
+        // (sized for the larger). buf_k and buf_v point into it.
         ldr     x9, [x19, #CTX_Q_DIM]
-        lsl     x9, x9, #2
-        ALLOC_BUF CTX_BUF_Q, x9
         ldr     x10, [x19, #CTX_KV_DIM]
-        lsl     x10, x10, #2
-        ALLOC_BUF CTX_BUF_K, x10
-        ALLOC_BUF CTX_BUF_V, x10
+        add     x11, x9, x10, lsl #1
+        ldr     x12, [x19, #CTX_GATE_DIM]
+        add     x11, x11, x12
+        ldr     x12, [x19, #CTX_CONV_DIM]
+        ldr     x13, [x19, #CTX_VAL_DIM]
+        add     x12, x12, x13
+        cmp     x11, x12
+        csel    x11, x11, x12, hs
+        lsl     x11, x11, #2
+        ALLOC_BUF CTX_BUF_Q, x11
+        ldr     x11, [x19, #CTX_BUF_Q]
+        add     x11, x11, x9, lsl #2
+        str     x11, [x19, #CTX_BUF_K]          // (arena-relative, like the others)
+        add     x11, x11, x10, lsl #2
+        str     x11, [x19, #CTX_BUF_V]
+        cmp     x9, x13
+        csel    x9, x9, x13, hs
+        lsl     x9, x9, #2                      // max(q_dim, Hv*Dv) * 4
         ALLOC_BUF CTX_BUF_ATT_OUT, x9
 
         ldr     x9, [x19, #CTX_N_HEADS]
@@ -254,8 +380,8 @@ model_init:
         mov     x9, #(MAX_GEN_TOKENS * 4)
         ALLOC_BUF CTX_BUF_GEN, x9
 
-        // KV-cache: n_layers * max_seq * kv_dim * 4 bytes each
-        ldr     x9, [x19, #CTX_N_LAYERS]
+        // KV-cache (full-attention layers only): n_full * max_seq * kv_dim * 4 bytes each
+        ldr     x9, [x19, #CTX_N_FULL]
         ldr     x10, [x19, #CTX_MAX_SEQ]
         mul     x9, x9, x10
         ldr     x10, [x19, #CTX_KV_DIM]
@@ -263,6 +389,31 @@ model_init:
         lsl     x9, x9, #2
         ALLOC_BUF CTX_BUF_K_CACHE, x9
         ALLOC_BUF CTX_BUF_V_CACHE, x9
+
+        // DeltaNet state S [n_lin][H][128][128] f32, then the conv history
+        // [n_lin][3][conv_dim] f32: adjacent, cleared together at pos 0
+        ldr     x9, [x19, #CTX_LIN_HEADS]
+        lsl     x9, x9, #16                     // H * 128 * 128 * 4
+        ldr     x10, [x19, #CTX_N_LIN]
+        mul     x9, x9, x10
+        ALLOC_BUF CTX_BUF_DN_STATE, x9
+        ldr     x9, [x19, #CTX_CONV_DIM]
+        mul     x9, x9, x10
+        mov     x11, #12                        // 3 rows * 4 bytes
+        mul     x9, x9, x11
+        ALLOC_BUF CTX_BUF_DN_CONV, x9
+        ALIGN64 x24
+        ldr     x9, [x19, #CTX_BUF_DN_STATE]
+        sub     x9, x24, x9
+        str     x9, [x19, #CTX_DN_ZERO_BYTES]
+        mov     x9, #1024
+        ALLOC_BUF CTX_BUF_MISC, x9
+        ldr     x9, [x19, #CTX_CONV_DIM]
+        lsl     x9, x9, #2
+        ALLOC_BUF CTX_BUF_ONES, x9
+        ldr     x9, [x19, #CTX_N_LAYERS]
+        lsl     x9, x9, #7                      // LT_STRIDE
+        ALLOC_BUF CTX_LAYER_TAB, x9
 
         ALIGN64 x24
         str     x24, [x19, #CTX_ARENA_SIZE]
@@ -273,7 +424,7 @@ model_init:
         tbnz    x0, #63, .Lmi_err_arena
         str     x0, [x19, #CTX_ARENA_BASE]
 
-        // Relocate all 20 CTX_BUF_* offsets -> absolute pointers
+        // Relocate the CTX_BUF_* offsets -> absolute pointers (20, then the second group)
         add     x9, x19, #CTX_BUF_X
         mov     w10, #20
 4:
@@ -282,12 +433,33 @@ model_init:
         str     x11, [x9], #8
         subs    w10, w10, #1
         b.ne    4b
+        add     x9, x19, #CTX_BUF_DN_STATE
+        mov     w10, #CTX_N_RELOC2
+5:
+        ldr     x11, [x9]
+        add     x11, x11, x0
+        str     x11, [x9], #8
+        subs    w10, w10, #1
+        b.ne    5b
 
-        // Precompute exact FP64 RoPE inverse frequencies
+        // ones[conv_dim] = 1.0f
+        ldr     x9, [x19, #CTX_BUF_ONES]
+        ldr     x10, [x19, #CTX_CONV_DIM]
+        mov     w11, #0x3F800000
+        cbz     x10, 7f
+6:
+        str     w11, [x9], #4
+        subs    x10, x10, #1
+        b.ne    6b
+7:
+        // Precompute exact FP64 RoPE inverse frequencies (over the rotary dims)
         ldr     x0, [x19, #CTX_BUF_INV_FREQ]
-        ldr     x1, [x19, #CTX_HEAD_DIM]
+        ldr     x1, [x19, #CTX_ROT_DIM]
         ldr     s0, [x19, #CTX_ROPE_THETA]
         bl      init_rope_freqs
+
+        mov     x0, x19
+        bl      model_layer_table
 
         // fast tunable repack build: interleaved copies of the matmul weights
         // (a no-op stub in every other build; see matmul.s / q8il.inc)
@@ -334,6 +506,357 @@ model_init:
         ldp     x29, x30, [sp], #MI_FRAME
         ret
         .size model_init, . - model_init
+
+// ----------------------------------------------------------------------------
+// void model_layer_table(x0 ctx): fill CTX_LAYER_TAB, one LT_STRIDE entry per
+// layer: type, the 12 slot pointers (descriptor order), rows of W_proj,
+// columns of W_out. v1 / v2: the pointer walk over the uniform layer layout of
+// export_weights.py (in_norm, q_norm, k_norm, post_norm, then q / k / v / o /
+// gate / up / down, each matrix 64-byte aligned); every layer is type 0 and
+// its q, k, v matrices follow each other like the rows of a v3 W_proj.
+// v3: base + the descriptor's file offsets. Leaf; clobbers x1-x3, x9-x17.
+// ----------------------------------------------------------------------------
+        .type model_layer_table, %function
+model_layer_table:
+        ldr     x9, [x0, #CTX_LAYER_TAB]        // entry
+        ldr     x10, [x0, #CTX_N_LAYERS]
+        ldr     x11, [x0, #CTX_VERSION]
+        ldr     x12, [x0, #CTX_Q_DIM]
+        ldr     x13, [x0, #CTX_KV_DIM]
+        add     x14, x12, x13, lsl #1           // rows of an attention W_proj
+        cmp     x11, #ASMBIN_VERSION_V3
+        b.eq    .Llt_v3
+
+        ldr     x15, [x0, #CTX_LAYERS_PTR]      // layer start
+        ldr     x16, [x0, #CTX_DIM]
+        ldr     w17, [x0, #CTX_SCALE_SHIFT]
+        lsr     x11, x16, x17
+        add     x11, x11, x16                   // x11 = row_stride(dim)
+1:
+        str     xzr, [x9, #LT_TYPE]
+        str     x14, [x9, #LT_PROJ_M]
+        str     x12, [x9, #LT_OUT_K]
+        mov     x1, x15
+        str     x1, [x9, #LT_SLOT + 0*8]        // in_norm
+        add     x1, x1, x16, lsl #2
+        str     x1, [x9, #LT_SLOT + 6*8]        // q_norm
+        ldr     x2, [x0, #CTX_HEAD_DIM]
+        add     x1, x1, x2, lsl #2
+        str     x1, [x9, #LT_SLOT + 7*8]        // k_norm
+        add     x1, x1, x2, lsl #2
+        str     x1, [x9, #LT_SLOT + 1*8]        // post_norm
+        add     x1, x1, x16, lsl #2
+        ALIGN64 x1
+        str     x1, [x9, #LT_SLOT + 2*8]        // q_proj [q_dim, dim]
+        madd    x1, x12, x11, x1
+        ALIGN64 x1                              // k_proj [kv_dim, dim]
+        mul     x2, x13, x11
+        add     x1, x1, x2
+        ALIGN64 x1                              // v_proj [kv_dim, dim]
+        add     x1, x1, x2
+        ALIGN64 x1
+        str     x1, [x9, #LT_SLOT + 3*8]        // o_proj [dim, q_dim]
+        lsr     x2, x12, x17
+        add     x2, x2, x12                     // row_stride(q_dim)
+        madd    x1, x2, x16, x1
+        ALIGN64 x1
+        str     x1, [x9, #LT_SLOT + 4*8]        // gate_proj [hidden_dim, dim]
+        ldr     x2, [x0, #CTX_HIDDEN_DIM]
+        mul     x2, x2, x11
+        add     x1, x1, x2
+        ALIGN64 x1                              // up_proj [hidden_dim, dim]
+        add     x1, x1, x2
+        ALIGN64 x1
+        str     x1, [x9, #LT_SLOT + 5*8]        // down_proj [dim, hidden_dim]
+        ldr     x1, [x0, #CTX_LAYER_STRIDE]
+        add     x15, x15, x1
+        add     x9, x9, #LT_STRIDE
+        subs    x10, x10, #1
+        b.ne    1b
+        ret
+
+.Llt_v3:
+        ldr     x15, [x0, #CTX_MMAP_BASE]
+        ldr     x16, [x15, #HDR_OFF_LAYER_TABLE]
+        add     x16, x16, x15                   // descriptor
+        ldr     x1, [x0, #CTX_GATE_DIM]
+        add     x14, x14, x1                    // attention W_proj rows incl. the gate
+        ldr     x1, [x0, #CTX_CONV_DIM]
+        ldr     x17, [x0, #CTX_VAL_DIM]
+        add     x11, x1, x17                    // DeltaNet W_proj rows
+2:
+        ldr     w1, [x16, #DESC_TYPE]
+        str     x1, [x9, #LT_TYPE]
+        cmp     x1, #LAYER_TYPE_LINEAR_ATTN
+        csel    x2, x11, x14, eq
+        str     x2, [x9, #LT_PROJ_M]
+        csel    x2, x17, x12, eq
+        str     x2, [x9, #LT_OUT_K]
+        mov     x1, #0
+3:
+        add     x2, x16, x1, lsl #3
+        ldr     x2, [x2, #DESC_OFFS]
+        add     x2, x2, x15
+        add     x3, x9, x1, lsl #3
+        str     x2, [x3, #LT_SLOT]
+        add     x1, x1, #1
+        cmp     x1, #N_DESC_SLOTS
+        b.lo    3b
+        add     x16, x16, #DESC_STRIDE
+        add     x9, x9, #LT_STRIDE
+        subs    x10, x10, #1
+        b.ne    2b
+        ret
+        .size model_layer_table, . - model_layer_table
+
+// ----------------------------------------------------------------------------
+// const char *model_check_v3(x0 base, x1 size): model_check for .asmbin v3.
+// 0 if the engine supports the header's shape and every tensor of the layer
+// table lies inside the file, else the "error: ...\n" line. Same checks, order
+// and text as shared/transformer.asm model_check (QWEN35). 64-bit arithmetic.
+// Frame: [sp + 0..95] byte length of slots 0..11 of a type 0 layer (0 = slot
+// not used), [sp + 96..191] the same for a type 1 layer. Leaf; clobbers x0-x17.
+// ----------------------------------------------------------------------------
+.macro  M3_FAIL cond, msg
+        adr     x0, \msg
+        b.\cond .Lmc3_ret
+.endm
+
+// fail unless off <= size && len <= size - off (x14 = size)
+.macro  M3_IN_FILE off, len
+        cmp     \off, x14
+        b.hi    .Lmc3_range
+        sub     x17, x14, \off
+        cmp     \len, x17
+        b.hi    .Lmc3_range
+.endm
+
+        .type model_check_v3, %function
+model_check_v3:
+        sub     sp, sp, #192
+        mov     x15, x0                         // base
+        mov     x14, x1                         // file size
+        ldr     x9, [x15, #HDR_FILE_SIZE]
+        cmp     x9, x14
+        M3_FAIL hi, me_trunc
+        ldr     w16, [x15, #HDR_FLAGS]
+        tst     w16, #HDR_FLAG_TIED_EMB
+        M3_FAIL eq, me_untied
+        tst     w16, #HDR_FLAG_QK_NORM
+        M3_FAIL eq, me_qknorm
+        mov     x6, #3                          // scale shift: 3 fp32, 4 fp16
+        tst     w16, #HDR_FLAG_FP16_SCALES
+        cinc    x6, x6, ne
+        ldr     w9, [x15, #HDR_HT_MASK]
+        movz    w10, #(MODEL_HT_MASK & 0xFFFF)
+        movk    w10, #(MODEL_HT_MASK >> 16), lsl #16
+        cmp     w9, w10
+        M3_FAIL ne, me_ht
+        // dim, hidden_dim, n_layers, n_heads, n_kv_heads, head_dim, vocab, max_seq
+        add     x10, x15, #HDR_DIM
+        mov     x11, #8
+1:
+        ldr     w9, [x10], #4
+        cmp     w9, #0
+        M3_FAIL eq, me_zero
+        subs    x11, x11, #1
+        b.ne    1b
+
+        ldr     w9, [x15, #HDR_DIM]
+        ldr     w10, [x15, #HDR_HIDDEN_DIM]
+        ldr     w11, [x15, #HDR_HEAD_DIM]
+        ldr     w12, [x15, #HDR_N_LAYERS]
+        cmp     x12, #MODEL_MAX_LAYERS
+        M3_FAIL hi, me_layers
+        orr     w13, w9, w10
+        tst     w13, #31
+        M3_FAIL ne, me_mul32
+        tst     w11, #31
+        M3_FAIL ne, me_hd
+        ldr     w13, [x15, #HDR_N_HEADS]
+        ldr     w16, [x15, #HDR_N_KV_HEADS]
+        udiv    w17, w13, w16
+        msub    w17, w17, w16, w13
+        cmp     w17, #0
+        M3_FAIL ne, me_gqa
+        mul     x13, x13, x11                   // q_dim (64-bit)
+        mul     x16, x16, x11                   // kv_dim
+        mov     x17, #MODEL_MAX_K
+        cmp     x9, x17
+        M3_FAIL hi, me_maxk
+        cmp     x10, x17
+        M3_FAIL hi, me_maxk
+        cmp     x13, x17
+        M3_FAIL hi, me_maxk
+        // rotary dims per head (0 = head_dim): whole 8-float steps of each half
+        ldr     w17, [x15, #HDR_ROT_DIM]
+        cmp     w17, #0
+        csel    w17, w11, w17, eq
+        tst     w17, #15
+        M3_FAIL ne, me_rot
+        cmp     w17, w11
+        M3_FAIL hi, me_rot
+        // EOS ids, sampling limit and the template ids (0 = Qwen3 id) inside the vocabulary
+        ldr     w17, [x15, #HDR_VOCAB_SIZE]
+        ldr     w7, [x15, #HDR_EOS_1]
+        cmp     w7, w17
+        M3_FAIL hs, me_tokid
+        ldr     w7, [x15, #HDR_EOS_2]
+        cmp     w7, w17
+        M3_FAIL hs, me_tokid
+        ldr     w7, [x15, #HDR_ARGMAX_LIMIT]
+        cmp     w7, w17
+        M3_FAIL hi, me_tokid
+        add     x1, x15, #HDR_TOK_ENDOFTEXT
+        adr     x2, mc_tok_default
+        mov     x3, #9
+2:
+        ldr     w7, [x1], #4
+        ldr     w4, [x2], #4
+        cmp     w7, #0
+        csel    w7, w4, w7, eq
+        cmp     w7, w17
+        M3_FAIL hs, me_tokid
+        subs    x3, x3, #1
+        b.ne    2b
+
+        lsr     x8, x9, x6
+        add     x8, x8, x9                      // x8 = row_stride(dim)
+
+        // layer table inside the file, then its layer types
+        ldr     x0, [x15, #HDR_OFF_LAYER_TABLE]
+        mov     x1, #DESC_STRIDE
+        mul     x1, x1, x12
+        M3_IN_FILE x0, x1
+        add     x3, x0, x15                     // (M3_FAIL loads x0)
+        mov     x1, x12
+        mov     x5, #0                          // number of DeltaNet layers
+3:
+        ldr     w2, [x3], #DESC_STRIDE
+        cmp     w2, #LAYER_TYPE_LINEAR_ATTN
+        M3_FAIL hi, me_ltype
+        add     x5, x5, x2
+        subs    x1, x1, #1
+        b.ne    3b
+
+        // slot lengths, type 0 at [sp], type 1 at [sp + 96]
+        mov     x0, #0
+4:
+        str     xzr, [sp, x0, lsl #3]
+        add     x0, x0, #1
+        cmp     x0, #24
+        b.lo    4b
+        lsl     x0, x9, #2                      // 0 in_norm, 1 post_norm: dim floats
+        str     x0, [sp, #0]
+        str     x0, [sp, #8]
+        str     x0, [sp, #96 + 0]
+        str     x0, [sp, #96 + 8]
+        add     x0, x10, x10                    // 4 W_gateup: 2*hidden rows of dim
+        mul     x0, x0, x8
+        str     x0, [sp, #32]
+        str     x0, [sp, #96 + 32]
+        lsr     x0, x10, x6                     // 5 W_down: dim rows of hidden
+        add     x0, x0, x10
+        mul     x0, x0, x9
+        str     x0, [sp, #40]
+        str     x0, [sp, #96 + 40]
+        add     x0, x13, x16, lsl #1            // type 0, 2 W_proj: q + k + v (+ gate) rows of dim
+        ldr     w1, [x15, #HDR_FLAGS2]
+        tbz     w1, #0, 5f                      // HDR_FLAG2_ATTN_OUT_GATE
+        add     x0, x0, x13
+5:
+        mul     x0, x0, x8
+        str     x0, [sp, #16]
+        lsr     x0, x13, x6                     // type 0, 3 W_out: dim rows of q_dim
+        add     x0, x0, x13
+        mul     x0, x0, x9
+        str     x0, [sp, #24]
+        lsl     x0, x11, #2                     // type 0, 6 q_norm, 7 k_norm: head_dim floats
+        str     x0, [sp, #48]
+        str     x0, [sp, #56]
+
+        cbz     x5, 6f
+        // DeltaNet shape the kernels implement: Hk == Hv in 1..32, Dk == Dv == 128, conv kernel 4
+        ldr     w2, [x15, #HDR_N_LIN_K_HEADS]
+        ldr     w1, [x15, #HDR_N_LIN_V_HEADS]
+        cmp     w2, w1
+        M3_FAIL ne, me_lin
+        cmp     w2, #0
+        M3_FAIL eq, me_lin
+        cmp     w2, #LIN_MAX_HEADS
+        M3_FAIL hi, me_lin
+        ldr     w1, [x15, #HDR_LIN_K_DIM]
+        cmp     w1, #LIN_DIM
+        M3_FAIL ne, me_lin
+        ldr     w1, [x15, #HDR_LIN_V_DIM]
+        cmp     w1, #LIN_DIM
+        M3_FAIL ne, me_lin
+        ldr     w1, [x15, #HDR_CONV_K]
+        cmp     w1, #LIN_CONV_K
+        M3_FAIL ne, me_lin
+        lsl     x3, x2, #7                      // val_dim = H * 128 (conv_dim = 3 * val_dim)
+        lsl     x0, x3, #2                      // type 1, 2 W_proj: conv_dim + val_dim rows of dim
+        mul     x0, x0, x8
+        str     x0, [sp, #96 + 16]
+        lsr     x0, x3, x6                      // type 1, 3 W_out: dim rows of val_dim
+        add     x0, x0, x3
+        mul     x0, x0, x9
+        str     x0, [sp, #96 + 24]
+        mov     x0, #48                         // type 1, 6 conv_w: 4 taps * conv_dim floats
+        mul     x0, x0, x3
+        str     x0, [sp, #96 + 48]
+        lsl     x0, x2, #2                      // type 1, 7 negExpA, 8 dt_bias: H floats
+        str     x0, [sp, #96 + 56]
+        str     x0, [sp, #96 + 64]
+        mov     x0, #(LIN_DIM * 4)              // type 1, 9 gnorm_w: 128 floats
+        str     x0, [sp, #96 + 72]
+        mul     x0, x2, x9                      // type 1, 10 W_b, 11 W_a: H rows of dim floats
+        lsl     x0, x0, #2
+        str     x0, [sp, #96 + 80]
+        str     x0, [sp, #96 + 88]
+6:
+        ldr     x7, [x15, #HDR_OFF_LAYER_TABLE]
+        add     x7, x7, x15                     // descriptor
+7:
+        ldr     w1, [x7, #DESC_TYPE]
+        mov     x2, #96
+        mul     x1, x1, x2
+        add     x1, sp, x1                      // this type's slot lengths
+        mov     x2, #0                          // slot
+8:
+        ldr     x3, [x1, x2, lsl #3]
+        cbz     x3, 9f
+        add     x4, x7, x2, lsl #3
+        ldr     x4, [x4, #DESC_OFFS]
+        cmp     x4, #0
+        M3_FAIL eq, me_slot
+        M3_IN_FILE x4, x3
+9:
+        add     x2, x2, #1
+        cmp     x2, #N_DESC_SLOTS
+        b.lo    8b
+        add     x7, x7, #DESC_STRIDE
+        subs    x12, x12, #1
+        b.ne    7b
+
+        ldr     w1, [x15, #HDR_VOCAB_SIZE]
+        mul     x1, x1, x8                      // vocab * row_stride(dim)
+        ldr     x0, [x15, #HDR_OFF_EMBED]
+        M3_IN_FILE x0, x1
+        lsl     x1, x9, #2
+        ldr     x0, [x15, #HDR_OFF_FINAL_NORM]
+        M3_IN_FILE x0, x1
+        mov     x1, #TOK_HEADER_BYTES
+        ldr     x0, [x15, #HDR_OFF_TOKENIZER]
+        M3_IN_FILE x0, x1
+        mov     x0, #0
+        b       .Lmc3_ret
+.Lmc3_range:
+        adr     x0, me_range
+.Lmc3_ret:
+        add     sp, sp, #192
+        ret
+        .size model_check_v3, . - model_check_v3
 
 // ----------------------------------------------------------------------------
 // const char *model_check(x0 base, x1 size): 0 if the header's shape is
@@ -499,7 +1022,19 @@ me_maxk:   .asciz "error: dim, hidden_dim and n_heads*head_dim must be at most 1
 me_vocab:  .asciz "error: vocab_size is too small for the Qwen3 special tokens\n"
 me_stride: .asciz "error: layer_stride is smaller than one layer's tensors\n"
 me_range:  .asciz "error: a tensor in the model header lies outside the file\n"
+// model_check_v3 only
+me_rot:    .asciz "error: rotary dims per head must be a multiple of 16 and at most head_dim\n"
+me_tokid:  .asciz "error: a token id or the sampling limit in the model header is outside the vocabulary\n"
+me_ltype:  .asciz "error: unknown layer type in the layer table\n"
+me_lin:    .asciz "error: unsupported Gated DeltaNet shape (needs equal key and value heads, 1 to 32 heads, head dim 128, conv kernel 4)\n"
+me_slot:   .asciz "error: a layer tensor is missing from the layer table\n"
         .balign 4
+// Qwen3 template ids, in the order of the v3 header fields (HDR_TOK_ENDOFTEXT ..)
+mc_tok_default:
+        .word   TOK_ENDOFTEXT, TOK_IM_START, TOK_IM_END, TOK_THINK_START, TOK_THINK_END
+        .word   TOK_USER, TOK_ASSISTANT, TOK_NL, TOK_NL2
+mi_tok_zero:
+        .word   0, 0, 0, 0, 0, 0, 0, 0
 
 // ----------------------------------------------------------------------------
 // void model_free(void)            Unmaps arena and .asmbin file.
@@ -529,25 +1064,17 @@ model_free:
 // void transformer_forward(uint32 token_id, uint64 pos, int compute_logits)
 // x0 = token_id (used as a full 64-bit index, as x86 `imul rdi, rdx`),
 // x1 = pos, x2 = compute_logits (0 during non-final prefill)
+// x19 = g_ctx, x20 = token_id, x27 = this layer's CTX_LAYER_TAB entry.
 // ----------------------------------------------------------------------------
         .equ    TF_POS,    96           // pos
         .equ    TF_CL,     104          // compute_logits
         .equ    TF_L,      112          // layer index l
-        .equ    TF_INN,    120          // p_in_norm
-        .equ    TF_QN,     128          // p_q_norm
-        .equ    TF_KN,     136          // p_k_norm
-        .equ    TF_PN,     144          // p_post_norm
-        .equ    TF_QP,     152          // p_q_proj
-        .equ    TF_KP,     160          // p_k_proj
-        .equ    TF_VP,     168          // p_v_proj
-        .equ    TF_OP,     176          // p_o_proj
-        .equ    TF_GP,     184          // p_gate_proj
-        .equ    TF_UP,     192          // p_up_proj
-        .equ    TF_DP,     200          // p_down_proj
-        .equ    TF_SCALE,  208          // att_scale (f32)
-        .equ    TF_GQA,    212          // gqa_ratio (u32)
-        .equ    TF_KVB,    216          // layer_kv_base_bytes
-        .equ    TF_FRAME,  224
+        .equ    TF_FULL,   120          // full-attention layer ordinal (KV cache index)
+        .equ    TF_LIN,    128          // DeltaNet layer ordinal (state index)
+        .equ    TF_SCALE,  136          // att_scale (f32)
+        .equ    TF_GQA,    140          // gqa_ratio (u32)
+        .equ    TF_KVB,    144          // layer_kv_base_bytes
+        .equ    TF_FRAME,  160
 
         .type transformer_forward, %function
 transformer_forward:
@@ -564,6 +1091,20 @@ transformer_forward:
         mov     x20, x0                         // token_id
         ADDR    x19, g_ctx
 
+        // Start of a sequence: clear the DeltaNet state and conv history
+        // (first token, /clear, context-full reset; 0 bytes without DeltaNet layers)
+        cbnz    x1, 2f
+        ldr     x9, [x19, #CTX_DN_ZERO_BYTES]   // multiple of 64
+        cbz     x9, 2f
+        ldr     x10, [x19, #CTX_BUF_DN_STATE]
+        movi    v0.2d, #0
+1:
+        stp     q0, q0, [x10]
+        stp     q0, q0, [x10, #32]
+        add     x10, x10, #64
+        subs    x9, x9, #64
+        b.ne    1b
+2:
         // att_scale = 1.0f / sqrtf((float)head_dim); gqa_ratio = n_heads / n_kv_heads
         ldr     x9, [x19, #CTX_HEAD_DIM]
         scvtf   s0, x9
@@ -588,98 +1129,51 @@ transformer_forward:
         mov     x2, x9
         bl      dequant_row_q8_0
 
-        // 2. RoPE cos/sin tables once for this position
+        // 2. RoPE cos/sin tables once for this position (rotary dims only)
         ldr     x0, [x19, #CTX_BUF_COS]
         ldr     x1, [x19, #CTX_BUF_SIN]
         ldr     x2, [x19, #CTX_BUF_INV_FREQ]
-        ldr     x3, [x19, #CTX_HEAD_DIM]
-        lsr     x3, x3, #1                      // half_dim
+        ldr     x3, [x19, #CTX_ROT_DIM]
+        lsr     x3, x3, #1                      // half of the rotary dims
         ldr     x4, [sp, #TF_POS]
         bl      compute_rope_cs
 
         // 3. Layer loop
         str     xzr, [sp, #TF_L]
+        str     xzr, [sp, #TF_FULL]
+        str     xzr, [sp, #TF_LIN]
+        ldr     x27, [x19, #CTX_LAYER_TAB]
 .Ltf_layer:
         ldr     x9, [sp, #TF_L]
         ldr     x10, [x19, #CTX_N_LAYERS]
         cmp     x9, x10
         b.hs    .Ltf_layers_done
 
-        // 11 tensor pointers for layer l (export_weights.py layout)
-        ldr     x10, [x19, #CTX_LAYER_STRIDE]
-        ldr     x11, [x19, #CTX_LAYERS_PTR]
-        madd    x9, x9, x10, x11
-        str     x9, [sp, #TF_INN]
-        ldr     x10, [x19, #CTX_DIM]
-        add     x9, x9, x10, lsl #2
-        str     x9, [sp, #TF_QN]
-        ldr     x10, [x19, #CTX_HEAD_DIM]
-        lsl     x10, x10, #2
-        add     x9, x9, x10
-        str     x9, [sp, #TF_KN]
-        add     x9, x9, x10
-        str     x9, [sp, #TF_PN]
-        ldr     x10, [x19, #CTX_DIM]
-        add     x9, x9, x10, lsl #2
-
-        // row_stride(K) = K + (K >> scale_shift)
-        ldr     w11, [x19, #CTX_SCALE_SHIFT]
-        ldr     x12, [x19, #CTX_DIM]
-        lsr     x13, x12, x11
-        add     x12, x12, x13                   // x12 = dim_stride
-
-        ALIGN64 x9
-        str     x9, [sp, #TF_QP]                // q_proj [q_dim, dim]
-        ldr     x10, [x19, #CTX_Q_DIM]
-        madd    x9, x10, x12, x9
-
-        ALIGN64 x9
-        str     x9, [sp, #TF_KP]                // k_proj [kv_dim, dim]
-        ldr     x10, [x19, #CTX_KV_DIM]
-        mul     x10, x10, x12
-        add     x9, x9, x10
-
-        ALIGN64 x9
-        str     x9, [sp, #TF_VP]                // v_proj [kv_dim, dim]
-        add     x9, x9, x10
-
-        ALIGN64 x9
-        str     x9, [sp, #TF_OP]                // o_proj [dim, q_dim]
-        ldr     x13, [x19, #CTX_Q_DIM]
-        lsr     x14, x13, x11
-        add     x13, x13, x14                   // q_dim_stride
-        ldr     x14, [x19, #CTX_DIM]
-        madd    x9, x13, x14, x9
-
-        ALIGN64 x9
-        str     x9, [sp, #TF_GP]                // gate_proj [hidden_dim, dim]
-        ldr     x10, [x19, #CTX_HIDDEN_DIM]
-        mul     x10, x10, x12
-        add     x9, x9, x10
-
-        ALIGN64 x9
-        str     x9, [sp, #TF_UP]                // up_proj [hidden_dim, dim]
-        add     x9, x9, x10
-
-        ALIGN64 x9
-        str     x9, [sp, #TF_DP]                // down_proj [dim, hidden_dim]
-
         // 3a. Input RMSNorm: buf_xb = rmsnorm(buf_x, in_norm)
         ldr     x0, [x19, #CTX_BUF_XB]
         ldr     x1, [x19, #CTX_BUF_X]
-        ldr     x2, [sp, #TF_INN]
+        ldr     x2, [x27, #LT_SLOT + 0*8]
         ldr     x3, [x19, #CTX_DIM]
         ldr     s0, [x19, #CTX_RMS_EPS]
         bl      rmsnorm_avx2
 
-        // 3b. Fused Q + K + V projection
-        ldr     x0, [sp, #TF_QP]
+        ldr     x9, [x27, #LT_TYPE]
+        cmp     x9, #LAYER_TYPE_LINEAR_ATTN
+        b.ne    .Ltf_full_attn
+        // Gated DeltaNet mixer: buf_xb (normed) -> buf_xb (out_proj result)
+        mov     x0, x27
+        ldr     x1, [sp, #TF_LIN]
+        add     x9, x1, #1
+        str     x9, [sp, #TF_LIN]
+        bl      deltanet_layer
+        b       .Ltf_attn_residual
+
+.Ltf_full_attn:
+        // 3b. Fused Q + K + V (+ output gate) projection
+        ldr     x0, [x27, #LT_SLOT + 2*8]       // W_proj rows [q | k | v | gate]
         ldr     x1, [x19, #CTX_BUF_XB]
-        ldr     x2, [x19, #CTX_BUF_Q]
-        ldr     x3, [x19, #CTX_Q_DIM]
-        ldr     x9, [x19, #CTX_KV_DIM]
-        add     x3, x3, x9
-        add     x3, x3, x9                      // M = q_dim + 2*kv_dim
+        ldr     x2, [x19, #CTX_BUF_Q]           // buf_q | buf_k | buf_v | gate
+        ldr     x3, [x27, #LT_PROJ_M]           // M = q_dim + 2*kv_dim (+ q_dim)
         ldr     x4, [x19, #CTX_DIM]             // K = dim
         bl      tp_matmul_q8_0
 
@@ -692,7 +1186,7 @@ transformer_forward:
 1:
         mov     x0, x21
         mov     x1, x21
-        ldr     x2, [sp, #TF_QN]
+        ldr     x2, [x27, #LT_SLOT + 6*8]       // q_norm
         ldr     x3, [x19, #CTX_HEAD_DIM]
         ldr     s0, [x19, #CTX_RMS_EPS]
         bl      rmsnorm_avx2
@@ -705,7 +1199,7 @@ transformer_forward:
 2:
         mov     x0, x21
         mov     x1, x21
-        ldr     x2, [sp, #TF_KN]
+        ldr     x2, [x27, #LT_SLOT + 7*8]       // k_norm
         ldr     x3, [x19, #CTX_HEAD_DIM]
         ldr     s0, [x19, #CTX_RMS_EPS]
         bl      rmsnorm_avx2
@@ -713,23 +1207,18 @@ transformer_forward:
         subs    x22, x22, #1
         b.ne    2b
 
-        // 3d. Split-half RoPE on Q and K
+        // 3d. Split-half RoPE on the first rot_dim dims of every Q and K head
         ldr     x0, [x19, #CTX_BUF_Q]
-        ldr     x1, [x19, #CTX_BUF_COS]
-        ldr     x2, [x19, #CTX_BUF_SIN]
-        ldr     x3, [x19, #CTX_N_HEADS]
-        ldr     x4, [x19, #CTX_HEAD_DIM]
-        bl      rope_apply_avx2
-
+        ldr     x1, [x19, #CTX_N_HEADS]
+        bl      rope_heads
         ldr     x0, [x19, #CTX_BUF_K]
-        ldr     x1, [x19, #CTX_BUF_COS]
-        ldr     x2, [x19, #CTX_BUF_SIN]
-        ldr     x3, [x19, #CTX_N_KV_HEADS]
-        ldr     x4, [x19, #CTX_HEAD_DIM]
-        bl      rope_apply_avx2
+        ldr     x1, [x19, #CTX_N_KV_HEADS]
+        bl      rope_heads
 
-        // 3e. Store K, V at head-major cache[l, kv_h, pos, head_dim]
-        ldr     x9, [sp, #TF_L]
+        // 3e. Store K, V at head-major cache[full_ord, kv_h, pos, head_dim]
+        ldr     x9, [sp, #TF_FULL]
+        add     x10, x9, #1
+        str     x10, [sp, #TF_FULL]
         ldr     x10, [x19, #CTX_MAX_SEQ]
         mul     x9, x9, x10
         ldr     x10, [x19, #CTX_KV_DIM]
@@ -784,14 +1273,26 @@ transformer_forward:
         ldr     x3, [x19, #CTX_N_HEADS]
         bl      tp_gqa_attn
 
-        // 3g. Output projection + residual: buf_x += o_proj @ buf_att_out
-        ldr     x0, [sp, #TF_OP]
+        // 3f'. Output gate (v3 flag): att_out *= sigmoid(gate); the gate rows
+        // follow v in the projection region
+        ldr     x2, [x19, #CTX_GATE_DIM]
+        cbz     x2, 6f
+        ldr     x0, [x19, #CTX_BUF_ATT_OUT]
+        ldr     x1, [x19, #CTX_BUF_V]
+        ldr     x9, [x19, #CTX_KV_DIM]
+        add     x1, x1, x9, lsl #2
+        ldr     x2, [x19, #CTX_Q_DIM]
+        bl      sigmoid_mul_avx2
+6:
+        // 3g. Output projection: buf_xb = o_proj @ buf_att_out
+        ldr     x0, [x27, #LT_SLOT + 3*8]
         ldr     x1, [x19, #CTX_BUF_ATT_OUT]
         ldr     x2, [x19, #CTX_BUF_XB]
         ldr     x3, [x19, #CTX_DIM]
         ldr     x4, [x19, #CTX_Q_DIM]
         bl      tp_matmul_q8_0
 
+.Ltf_attn_residual:
         ldr     x0, [x19, #CTX_BUF_X]
         ldr     x1, [x19, #CTX_BUF_XB]
         ldr     x2, [x19, #CTX_DIM]
@@ -800,12 +1301,12 @@ transformer_forward:
         // 3h. Post-attention RMSNorm + SwiGLU MLP + residual
         ldr     x0, [x19, #CTX_BUF_XB]
         ldr     x1, [x19, #CTX_BUF_X]
-        ldr     x2, [sp, #TF_PN]
+        ldr     x2, [x27, #LT_SLOT + 1*8]       // post_norm
         ldr     x3, [x19, #CTX_DIM]
         ldr     s0, [x19, #CTX_RMS_EPS]
         bl      rmsnorm_avx2
 
-        ldr     x0, [sp, #TF_GP]                // gate_proj (contiguous with up_proj)
+        ldr     x0, [x27, #LT_SLOT + 4*8]       // gate_proj rows, then up_proj rows
         ldr     x1, [x19, #CTX_BUF_XB]
         ldr     x2, [x19, #CTX_BUF_GATE]        // buf_gate (contiguous with buf_up)
         ldr     x3, [x19, #CTX_HIDDEN_DIM]
@@ -818,7 +1319,7 @@ transformer_forward:
         ldr     x2, [x19, #CTX_HIDDEN_DIM]
         bl      silu_mul_avx2
 
-        ldr     x0, [sp, #TF_DP]
+        ldr     x0, [x27, #LT_SLOT + 5*8]       // down_proj
         ldr     x1, [x19, #CTX_BUF_GATE]
         ldr     x2, [x19, #CTX_BUF_XB]
         ldr     x3, [x19, #CTX_DIM]
@@ -833,6 +1334,7 @@ transformer_forward:
         ldr     x9, [sp, #TF_L]
         add     x9, x9, #1
         str     x9, [sp, #TF_L]
+        add     x27, x27, #LT_STRIDE
         b       .Ltf_layer
 
 .Ltf_layers_done:
@@ -865,12 +1367,319 @@ transformer_forward:
         .size transformer_forward, . - transformer_forward
 
 // ----------------------------------------------------------------------------
+// void rope_heads(x0 float *vec, x1 n_heads): split-half RoPE on the first
+// rot_dim dims of each head (stride head_dim); cos / sin from g_ctx. With
+// rot_dim == head_dim (Qwen3) this is rope_apply_avx2 over all the heads.
+// ----------------------------------------------------------------------------
+        .type rope_heads, %function
+rope_heads:
+        stp     x29, x30, [sp, #-48]!
+        mov     x29, sp
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        ADDR    x19, g_ctx
+        mov     x20, x0
+        mov     x21, x1
+        ldr     x22, [x19, #CTX_HEAD_DIM]
+        lsl     x22, x22, #2                    // head_bytes
+1:
+        cbz     x21, 2f
+        mov     x0, x20
+        ldr     x1, [x19, #CTX_BUF_COS]
+        ldr     x2, [x19, #CTX_BUF_SIN]
+        mov     x3, #1
+        ldr     x4, [x19, #CTX_ROT_DIM]
+        bl      rope_apply_avx2
+        add     x20, x20, x22
+        sub     x21, x21, #1
+        b       1b
+2:
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
+        ret
+        .size rope_heads, . - rope_heads
+
+// ----------------------------------------------------------------------------
+// void l2norm128(x0 float *x): x *= 1 / sqrt(sum(x^2) + 1e-6)   (n = 128)
+// ----------------------------------------------------------------------------
+        .type l2norm128, %function
+l2norm128:
+        stp     x29, x30, [sp, #-32]!
+        mov     x29, sp
+        str     x19, [sp, #16]
+        mov     x19, x0
+        mov     x1, x0
+        mov     x2, #LIN_DIM
+        bl      dot_f32_avx2                    // s0 = sum(x^2)
+        ldr     s1, t_l2eps
+        fadd    s0, s0, s1
+        fsqrt   s0, s0
+        fmov    s1, #1.0
+        fdiv    s0, s1, s0
+        mov     x0, x19
+        mov     x1, #LIN_DIM
+        bl      scale_f32_avx2
+        ldr     x19, [sp, #16]
+        ldp     x29, x30, [sp], #32
+        ret
+        .size l2norm128, . - l2norm128
+
+        .balign 4
+t_l2eps:
+        .float  1.0e-6
+        .balign 8
+d_twenty:
+        .double 20.0
+
+// ----------------------------------------------------------------------------
+// void deltanet_layer(x0 layer-table entry, x1 lin_ord)
+// Gated DeltaNet mixer, calling thread only. In: buf_xb = normed input. Out:
+// buf_xb = out_proj result (the residual is added by the caller).
+// Slots: 2 W_proj [qkv | z], 3 W_out, 6 conv_w, 7 negExpA, 8 dt_bias,
+// 9 gnorm_w, 10 W_b, 11 W_a.
+// x19 = g_ctx, x20 = entry, x21 = lin_ord, x22 / x23 = W_a / W_b row,
+// x24 = head, x25 = row bytes, x26 = z.
+// ----------------------------------------------------------------------------
+        .type deltanet_layer, %function
+deltanet_layer:
+        stp     x29, x30, [sp, #-80]!
+        mov     x29, sp
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        stp     x25, x26, [sp, #64]
+        ADDR    x19, g_ctx
+        mov     x20, x0
+        mov     x21, x1
+
+        // [qkv | z] = W_proj @ xb  (one fused matmul)
+        ldr     x0, [x20, #LT_SLOT + 2*8]
+        ldr     x1, [x19, #CTX_BUF_XB]
+        ldr     x2, [x19, #CTX_BUF_Q]
+        ldr     x3, [x20, #LT_PROJ_M]           // conv_dim + val_dim
+        ldr     x4, [x19, #CTX_DIM]
+        bl      tp_matmul_q8_0
+
+        // a[h] = W_a[h] . xb, b[h] = W_b[h] . xb (fp32 weights, fp32 dots)
+        // -> misc[0..], misc[128..]
+        ldr     x22, [x20, #LT_SLOT + 11*8]     // W_a
+        ldr     x23, [x20, #LT_SLOT + 10*8]     // W_b
+        ldr     x25, [x19, #CTX_DIM]
+        lsl     x25, x25, #2
+        mov     x24, #0
+1:
+        ldr     x9, [x19, #CTX_LIN_HEADS]
+        cmp     x24, x9
+        b.hs    2f
+        mov     x0, x22
+        ldr     x1, [x19, #CTX_BUF_XB]
+        ldr     x2, [x19, #CTX_DIM]
+        bl      dot_f32_avx2
+        ldr     x9, [x19, #CTX_BUF_MISC]
+        str     s0, [x9, x24, lsl #2]
+        mov     x0, x23
+        ldr     x1, [x19, #CTX_BUF_XB]
+        ldr     x2, [x19, #CTX_DIM]
+        bl      dot_f32_avx2
+        ldr     x9, [x19, #CTX_BUF_MISC]
+        add     x9, x9, #128
+        str     s0, [x9, x24, lsl #2]
+        add     x22, x22, x25
+        add     x23, x23, x25
+        add     x24, x24, #1
+        b       1b
+2:
+        // causal depthwise conv (kernel 4) over the qkv channels, then SiLU
+        ldr     x9, [x19, #CTX_CONV_DIM]
+        mul     x1, x9, x21
+        mov     x10, #12                        // 3 history rows * 4 bytes
+        mul     x1, x1, x10
+        ldr     x10, [x19, #CTX_BUF_DN_CONV]
+        add     x1, x1, x10
+        ldr     x0, [x19, #CTX_BUF_Q]
+        ldr     x2, [x20, #LT_SLOT + 6*8]
+        mov     x3, x9
+        bl      conv4_step_avx2
+        ldr     x0, [x19, #CTX_BUF_Q]
+        ldr     x1, [x19, #CTX_BUF_ONES]
+        ldr     x2, [x19, #CTX_CONV_DIM]
+        bl      silu_mul_avx2
+
+        // heads are independent: l2 norms, decay and write strength, state
+        // update, gated-norm rmsnorm -> buf_att_out. Runs on the pool as an
+        // attention-kind job whose packed argument is 0 (gqa_attn_range).
+        ADDR    x9, g_dn_job
+        str     x21, [x9, #DN_LIN_ORD]
+        ldr     x10, [x20, #LT_SLOT + 7*8]
+        str     x10, [x9, #DN_NEGEXPA]
+        ldr     x10, [x20, #LT_SLOT + 8*8]
+        str     x10, [x9, #DN_DT_BIAS]
+        ldr     x10, [x20, #LT_SLOT + 9*8]
+        str     x10, [x9, #DN_GNORM_W]
+        // q scale = (float)(1.0 / sqrt((double)Dk))
+        ldr     x10, [x19, #CTX_LIN_DIM]
+        scvtf   d0, x10
+        fsqrt   d0, d0
+        fmov    d1, #1.0
+        fdiv    d1, d1, d0
+        fcvt    s1, d1
+        str     s1, [x9, #DN_QSCALE]
+        mov     x0, #0
+        mov     x1, #0
+        mov     x2, #0
+        ldr     x3, [x19, #CTX_LIN_HEADS]
+        bl      tp_gqa_attn
+
+        // z = silu(z) * (rmsnorm(o) * w), then out_proj
+        ldr     x26, [x19, #CTX_BUF_Q]
+        ldr     x9, [x19, #CTX_CONV_DIM]
+        add     x26, x26, x9, lsl #2            // z
+        mov     x0, x26
+        ldr     x1, [x19, #CTX_BUF_ATT_OUT]
+        ldr     x2, [x19, #CTX_VAL_DIM]
+        bl      silu_mul_avx2
+
+        ldr     x0, [x20, #LT_SLOT + 3*8]       // out_proj
+        mov     x1, x26
+        ldr     x2, [x19, #CTX_BUF_XB]
+        ldr     x3, [x19, #CTX_DIM]
+        ldr     x4, [x19, #CTX_VAL_DIM]
+        bl      tp_matmul_q8_0
+
+        ldp     x25, x26, [sp, #64]
+        ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #80
+        ret
+        .size deltanet_layer, . - deltanet_layer
+
+// ----------------------------------------------------------------------------
+// void deltanet_heads_range(x0 h0, x1 h1)      (thread-safe: heads are independent)
+// Per head h in [h0, h1): l2-normalise q and k (q also scaled); g and beta;
+// state update; gated-norm rmsnorm -> buf_att_out[h * 128].
+// Job parameters in g_dn_job (written by deltanet_layer before the dispatch),
+// the rest in g_ctx. The scalar math is f64 through exp_f64 / log_f64, in the
+// order of the x86 code.
+// x19 = g_ctx, x20 = g_dn_job, x21 = h, x22 = h1, x23 = lin_ord, x24 = q_h,
+// x25 = k_h, x26 = o_h. Frame: saved registers, dec / beta, 512 bytes of delta.
+// ----------------------------------------------------------------------------
+        .equ    DH_DEC,    80           // f32
+        .equ    DH_BETA,   84           // f32
+        .equ    DH_DELTA,  96           // 128 f32
+        .equ    DH_FRAME,  96 + 512
+
+        .type deltanet_heads_range, %function
+deltanet_heads_range:
+        sub     sp, sp, #DH_FRAME
+        stp     x29, x30, [sp]
+        mov     x29, sp
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        stp     x25, x26, [sp, #64]
+        ADDR    x19, g_ctx
+        ADDR    x20, g_dn_job
+        mov     x21, x0
+        mov     x22, x1
+        ldr     x23, [x20, #DN_LIN_ORD]
+.Ldn_head:
+        cmp     x21, x22
+        b.hs    .Ldn_done
+        ldr     x24, [x19, #CTX_BUF_Q]
+        add     x24, x24, x21, lsl #9           // q_h = buf_q + h * 128 * 4
+        ldr     x9, [x19, #CTX_VAL_DIM]         // key width == value width
+        add     x25, x24, x9, lsl #2            // k_h
+        mov     x0, x24
+        bl      l2norm128
+        mov     x0, x24
+        mov     x1, #LIN_DIM
+        ldr     s0, [x20, #DN_QSCALE]
+        bl      scale_f32_avx2
+        mov     x0, x25
+        bl      l2norm128
+
+        // sp = a + dt_bias ; softplus = sp > 20 ? sp : log(1 + exp(sp))  (f64)
+        ldr     x9, [x19, #CTX_BUF_MISC]
+        ldr     s0, [x9, x21, lsl #2]
+        fcvt    d0, s0
+        ldr     x9, [x20, #DN_DT_BIAS]
+        ldr     s1, [x9, x21, lsl #2]
+        fcvt    d1, s1
+        fadd    d0, d0, d1
+        ldr     d1, d_twenty
+        fcmp    d0, d1
+        b.gt    1f                              // softplus(sp) = sp (x86 ja: false on NaN)
+        bl      exp_f64
+        fmov    d1, #1.0
+        fadd    d0, d0, d1
+        bl      log_f64
+1:
+        ldr     x9, [x20, #DN_NEGEXPA]
+        ldr     s1, [x9, x21, lsl #2]
+        fcvt    d1, s1                          // -exp(A_log)
+        fmul    d0, d0, d1                      // g
+        bl      exp_f64
+        fcvt    s0, d0
+        str     s0, [sp, #DH_DEC]               // dec = exp(g)
+        ldr     x9, [x19, #CTX_BUF_MISC]
+        add     x9, x9, #128
+        ldr     s0, [x9, x21, lsl #2]
+        fcvt    d0, s0
+        fneg    d0, d0
+        bl      exp_f64                         // exp(-b)
+        fmov    d1, #1.0
+        fadd    d0, d0, d1
+        fdiv    d1, d1, d0
+        fcvt    s1, d1
+        str     s1, [sp, #DH_BETA]              // beta = sigmoid(b)
+
+        ldr     x9, [x19, #CTX_LIN_HEADS]
+        madd    x9, x23, x9, x21
+        ldr     x0, [x19, #CTX_BUF_DN_STATE]
+        add     x0, x0, x9, lsl #16             // S of (lin_ord, h): 64 KiB each
+        mov     x1, x24                         // q
+        mov     x2, x25                         // k
+        ldr     x9, [x19, #CTX_VAL_DIM]
+        add     x3, x25, x9, lsl #2             // v_h
+        ldr     x26, [x19, #CTX_BUF_ATT_OUT]
+        add     x26, x26, x21, lsl #9           // o_h
+        mov     x4, x26
+        add     x5, sp, #DH_DELTA
+        ldr     s0, [sp, #DH_DEC]
+        ldr     s1, [sp, #DH_BETA]
+        bl      deltanet_head_avx2
+
+        // gated norm, first part: o_h = rmsnorm(o_h) * w (the silu(z) factor
+        // is applied by deltanet_layer after the join)
+        mov     x0, x26
+        mov     x1, x26
+        ldr     x2, [x20, #DN_GNORM_W]
+        mov     x3, #LIN_DIM
+        ldr     s0, [x19, #CTX_RMS_EPS]
+        bl      rmsnorm_avx2
+        add     x21, x21, #1
+        b       .Ldn_head
+.Ldn_done:
+        ldp     x25, x26, [sp, #64]
+        ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp]
+        add     sp, sp, #DH_FRAME
+        ret
+        .size deltanet_heads_range, . - deltanet_heads_range
+
+// ----------------------------------------------------------------------------
 // void gqa_attn_range(uint64 layer_kv_base, uint64 pos, uint64 scale_gqa_packed,
 //                     uint64 h0, uint64 h1)
 // x0 = layer_kv_base, x1 = pos, x2 = (gqa_ratio << 32) | att_scale_bits,
 // x3 = h0, x4 = h1. Heads [h0, h1) over contiguous cache[l, kv_h, pos, hd].
 // x19 = g_ctx, x20 = head_bytes, x21 = h, x22 = kv base of head,
 // x23 = q_head / att_head, x24 = k / v pointer, x25 = scr_h, x26 = t
+// x2 == 0 (never a valid packed value: gqa_ratio >= 1) is the DeltaNet head
+// job of deltanet_layer: heads [h0, h1) go to deltanet_heads_range.
 // ----------------------------------------------------------------------------
         .equ    GA_BASE,   80
         .equ    GA_POS,    88
@@ -882,6 +1691,11 @@ transformer_forward:
 
         .type gqa_attn_range, %function
 gqa_attn_range:
+        cbnz    x2, 1f                          // packed 0: the DeltaNet head job
+        mov     x0, x3
+        mov     x1, x4
+        b       deltanet_heads_range
+1:
         stp     x29, x30, [sp, #-GA_FRAME]!
         mov     x29, sp
         stp     x19, x20, [sp, #16]
@@ -996,3 +1810,6 @@ g_ctx:
         .skip   CTX_SIZE
 g_model_err:                                    // message of the last model_init -5
         .skip   8
+        .balign 64
+g_dn_job:                                       // deltanet_layer -> deltanet_heads_range
+        .skip   64

@@ -836,13 +836,12 @@ run_tokens:
         ldr     x11, [x24, #CTX_MAX_SEQ]
         cmp     x10, x11
         b.hs    .Lsave_chat_pos
-        movz    w0, #(TOK_IM_END & 0xFFFF)
-        movk    w0, #(TOK_IM_END >> 16), lsl #16
+        ldr     w0, [x24, #CTX_TOK_IM_END]      // header ids (v3) or the Qwen3 ids
         mov     x1, x21
         mov     x2, #0
         bl      transformer_forward
         add     x21, x21, #1
-        mov     x0, #TOK_NL
+        ldr     w0, [x24, #CTX_TOK_NL]
         mov     x1, x21
         mov     x2, #0
         bl      transformer_forward
@@ -1042,12 +1041,12 @@ pick_next_token:
         fcmp    s0, #0.0
         b.gt    1f
         ldr     x0, [x10, #CTX_BUF_LOGITS]
-        ldr     x1, [x10, #CTX_VOCAB_SIZE]
+        ldr     x1, [x10, #CTX_SAMPLE_N]        // v3: ids below the header's argmax_limit
         b       argmax_f32                      // tail call
 1:
         ldr     x0, [x10, #CTX_BUF_LOGITS]
         ldr     x1, [x10, #CTX_BUF_PROBS]
-        ldr     x2, [x10, #CTX_VOCAB_SIZE]
+        ldr     x2, [x10, #CTX_SAMPLE_N]
         LDQ     s1, opt_topp
         ADDR    x3, opt_rng
         b       sample_top_p                    // tail call
@@ -1109,7 +1108,7 @@ worker_main:
         STQ     xzr, g_chat_pos
 
         // READY: {u32 version, vocab, max_seq, max_prompt, max_gen, eos1,
-        //         eos2, threads (as threads=), pool threads}
+        //         eos2, threads (as threads=), pool threads} (36 bytes)
         ADDR    x24, w_tx
         mov     w10, #W_VERSION
         str     w10, [x24, #8]
@@ -1129,8 +1128,29 @@ worker_main:
         str     w10, [x24, #36]
         bl      tp_get_nthreads
         str     w0, [x24, #40]
-        mov     w0, #WT_READY
         mov     x1, #36
+        // .asmbin v3: 40 more bytes, what a front end needs to build the chat
+        // template: ids of <|im_start|>, <|im_end|>, <think>, </think>,
+        // "user", "assistant", "\n", "\n\n", then the sampling limit and
+        // 1 if --think / THINK appends "<think>\n" to the prompt
+        ldr     x10, [x23, #CTX_VERSION]
+        cmp     x10, #ASMBIN_VERSION_V3
+        b.ne    2f
+        add     x11, x23, #CTX_TOK_IM_START
+        add     x12, x24, #44
+        mov     x13, #8
+1:
+        ldr     x10, [x11], #8
+        str     w10, [x12], #4
+        subs    x13, x13, #1
+        b.ne    1b
+        ldr     x10, [x23, #CTX_SAMPLE_N]
+        str     w10, [x24, #76]
+        ldr     x10, [x23, #CTX_TPL_THINK_NL]
+        str     w10, [x24, #80]
+        mov     x1, #76
+2:
+        mov     w0, #WT_READY
         bl      w_send_tx
 
 .Lw_loop:

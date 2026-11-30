@@ -72,6 +72,48 @@
 .equ HDR_OFF_FINAL_NORM,    96
 .equ HDR_FILE_SIZE,         104
 
+// --- .asmbin v3 (Qwen3.5; scripts/ASMBIN_V3.md): 256-byte header, same fields
+// up to 111, then the extension below; layers are found through a table of
+// per-layer descriptors instead of a uniform stride ---
+.equ ASMBIN_VERSION_V3,     3
+.equ HDR_OFF_LAYER_TABLE,   128         // u64 file offset of the descriptor table
+.equ HDR_LAYER_TYPE_MASK,   136         // u64 bit l = 1 -> layer l is type 1 (info only)
+.equ HDR_N_LIN_K_HEADS,     144         // u32 Gated DeltaNet dims
+.equ HDR_N_LIN_V_HEADS,     148
+.equ HDR_LIN_K_DIM,         152
+.equ HDR_LIN_V_DIM,         156
+.equ HDR_CONV_K,            160         // u32 DeltaNet conv kernel size
+.equ HDR_ROT_DIM,           164         // u32 rotary dims per head (0 = head_dim)
+.equ HDR_FLAGS2,            168         // u32, HDR_FLAG2_*
+.equ HDR_FLAG2_ATTN_OUT_GATE, 1         // attention W_proj also carries the sigmoid output gate rows
+.equ HDR_FLAG2_NORMS_1PW_BAKED, 2       // norm vectors already hold 1 + w
+// template token ids and sampling limit (0 = the Qwen3 id below / vocab_size)
+.equ HDR_TOK_ENDOFTEXT,     176
+.equ HDR_TOK_IM_START,      180
+.equ HDR_TOK_IM_END,        184
+.equ HDR_TOK_THINK_START,   188
+.equ HDR_TOK_THINK_END,     192
+.equ HDR_TOK_USER,          196
+.equ HDR_TOK_ASSISTANT,     200
+.equ HDR_TOK_NL,            204
+.equ HDR_TOK_NL2,           208
+.equ HDR_ARGMAX_LIMIT,      212         // token ids below this may be picked
+.equ ASMBIN_V3_HEADER,      256
+
+// Descriptor: u32 type, u32 reserved, 16 x u64 absolute file offsets (0 = unused)
+.equ DESC_STRIDE,           136
+.equ DESC_TYPE,             0
+.equ DESC_OFFS,             8
+.equ LAYER_TYPE_FULL_ATTN,  0           // full attention (Qwen3; Qwen3.5 with gate / partial RoPE)
+.equ LAYER_TYPE_LINEAR_ATTN, 1          // Gated DeltaNet
+.equ N_DESC_SLOTS,          12          // slots in use
+// slot: 0 in_norm, 1 post_norm, 2 W_proj, 3 W_out, 4 W_gateup, 5 W_down;
+// type 0: 6 q_norm, 7 k_norm; type 1: 6 conv_w, 7 negExpA, 8 dt_bias,
+// 9 gnorm_w, 10 W_b, 11 W_a
+.equ LIN_DIM,               128         // DeltaNet key / value head dim (deltanet_head_avx2)
+.equ LIN_MAX_HEADS,         32          // a / b scratch in CTX_BUF_MISC
+.equ LIN_CONV_K,            4           // conv4_step_avx2
+
 // --- Tokenizer Section Header Offsets (relative to base + off_tokenizer) ---
 .equ TOKH_OFF_B2T,          0
 .equ TOKH_OFF_OFFSETS,      8
@@ -111,7 +153,7 @@
 .equ MAX_PROMPT_TOKENS,     8192
 .equ MAX_GEN_TOKENS,        8192
 
-// --- Runtime Context Struct (g_ctx, 384 bytes in .bss) ---
+// --- Runtime Context Struct (g_ctx, CTX_SIZE bytes in .bss) ---
 .equ CTX_MMAP_BASE,         0
 .equ CTX_MMAP_SIZE,         8
 .equ CTX_ARENA_BASE,        16
@@ -165,4 +207,40 @@
 .equ CTX_BUF_PROBS,         360
 .equ CTX_FP16_SCALES,       368         // uint32: 0 = v1 fp32 scales, 1 = v2 fp16 scales
 .equ CTX_SCALE_SHIFT,       372         // uint32: 3 = fp32 (K>>3), 4 = fp16 (K>>4)
-.equ CTX_SIZE,              384
+// 376: unused. Second group of arena pointers (relocated like the first):
+.equ CTX_BUF_DN_STATE,      384         // DeltaNet S [n_lin][H][128][128] f32 (zeroed at pos 0)
+.equ CTX_BUF_DN_CONV,       392         // conv history [n_lin][3][conv_dim] f32, right after DN_STATE
+.equ CTX_BUF_MISC,          400         // 1 KiB scratch: +0 a[H], +128 b[H]
+.equ CTX_BUF_ONES,          408         // conv_dim x 1.0f (silu(x) = silu_mul(x, ones))
+.equ CTX_LAYER_TAB,         416         // n_layers x LT_STRIDE bytes, see LT_* below
+.equ CTX_N_RELOC2,          5
+.equ CTX_N_FULL,            424         // full-attention layers (KV cache layers)
+.equ CTX_N_LIN,             432         // DeltaNet layers
+.equ CTX_ROT_DIM,           440         // rotary dims per head
+.equ CTX_FLAGS2,            448
+.equ CTX_LIN_HEADS,         456         // Hk == Hv
+.equ CTX_LIN_DIM,           464         // Dk == Dv == LIN_DIM
+.equ CTX_CONV_DIM,          472         // 2*Hk*Dk + Hv*Dv
+.equ CTX_VAL_DIM,           480         // Hv*Dv
+.equ CTX_GATE_DIM,          488         // q_dim with the attention output gate, else 0
+.equ CTX_SAMPLE_N,          496         // argmax / sampling limit
+.equ CTX_DN_ZERO_BYTES,     504         // DN_STATE + DN_CONV bytes
+.equ CTX_TOK_IM_START,      512         // template ids: header (v3) or the Qwen3 ids
+.equ CTX_TOK_IM_END,        520
+.equ CTX_TOK_THINK_START,   528
+.equ CTX_TOK_THINK_END,     536
+.equ CTX_TOK_USER,          544
+.equ CTX_TOK_ASSISTANT,     552
+.equ CTX_TOK_NL,            560
+.equ CTX_TOK_NL2,           568
+.equ CTX_TPL_THINK_NL,      576         // 1: --think appends "<think>\n" (Qwen3.5), 0: nothing (Qwen3)
+.equ CTX_VERSION,           584         // .asmbin version (1, 2, 3)
+.equ CTX_SIZE,              640
+
+// Layer table entry (built by model_init for every file version): absolute
+// pointers of the layer's tensors and the two shapes that depend on its type.
+.equ LT_STRIDE,             128
+.equ LT_TYPE,               0           // LAYER_TYPE_*
+.equ LT_SLOT,               8           // 12 pointers, descriptor slot order
+.equ LT_PROJ_M,             104         // rows of W_proj
+.equ LT_OUT_K,              112         // columns of W_out

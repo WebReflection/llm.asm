@@ -159,12 +159,14 @@ tok_build_chat_prompt:
         b       .Lcp_ret
 
 1:
+        // Template ids from g_ctx: the v3 header's, or the Qwen3 ids (model_init)
         // Prefix: <|im_start|> user \n
-        MOVW    w9, TOK_IM_START
+        ADDR    x12, g_ctx
+        ldr     w9, [x12, #CTX_TOK_IM_START]
         str     w9, [x20, #0]
-        mov     w9, #TOK_USER
+        ldr     w9, [x12, #CTX_TOK_USER]
         str     w9, [x20, #4]
-        mov     w9, #TOK_NL
+        ldr     w9, [x12, #CTX_TOK_NL]
         str     w9, [x20, #8]
 
         // Encode user message into out_toks + 3 (max_toks - 16)
@@ -174,33 +176,44 @@ tok_build_chat_prompt:
         sub     x3, x21, #16
         bl      tok_encode_bpe
         add     x9, x0, #3                      // current count
+        ADDR    x12, g_ctx
 
         // Suffix: <|im_end|> \n <|im_start|> assistant \n
         add     x10, x20, x9, lsl #2
-        MOVW    w11, TOK_IM_END
+        ldr     w11, [x12, #CTX_TOK_IM_END]
         str     w11, [x10, #0]
-        mov     w11, #TOK_NL
+        ldr     w11, [x12, #CTX_TOK_NL]
         str     w11, [x10, #4]
-        MOVW    w11, TOK_IM_START
+        ldr     w11, [x12, #CTX_TOK_IM_START]
         str     w11, [x10, #8]
-        MOVW    w11, TOK_ASSISTANT
+        ldr     w11, [x12, #CTX_TOK_ASSISTANT]
         str     w11, [x10, #12]
-        mov     w11, #TOK_NL
+        ldr     w11, [x12, #CTX_TOK_NL]
         str     w11, [x10, #16]
         add     x9, x9, #5
 
-        // think_mode == 0: append empty think block <think>\n\n</think>\n\n
-        cbnz    x23, 2f
+        // think_mode == 0: append the empty think block <think>\n\n</think>\n\n.
+        // think_mode != 0: Qwen3.5 appends "<think>\n", Qwen3 nothing.
         add     x10, x20, x9, lsl #2
-        MOVW    w11, TOK_THINK_START
+        cbnz    x23, 3f
+        ldr     w11, [x12, #CTX_TOK_THINK_START]
         str     w11, [x10, #0]
-        mov     w11, #TOK_NL2
+        ldr     w11, [x12, #CTX_TOK_NL2]
         str     w11, [x10, #4]
-        MOVW    w11, TOK_THINK_END
+        ldr     w11, [x12, #CTX_TOK_THINK_END]
         str     w11, [x10, #8]
-        mov     w11, #TOK_NL2
+        ldr     w11, [x12, #CTX_TOK_NL2]
         str     w11, [x10, #12]
         add     x9, x9, #4
+        b       2f
+3:
+        ldr     x11, [x12, #CTX_TPL_THINK_NL]
+        cbz     x11, 2f
+        ldr     w11, [x12, #CTX_TOK_THINK_START]
+        str     w11, [x10, #0]
+        ldr     w11, [x12, #CTX_TOK_NL]
+        str     w11, [x10, #4]
+        add     x9, x9, #2
 2:
         mov     x0, x9
 .Lcp_ret:
