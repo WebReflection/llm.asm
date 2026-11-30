@@ -7,7 +7,7 @@ or clang). It serves the same chat-completions API as `server/`, with the
 same engine objects as the Linux binary and the same output.
 
 It runs on AWS Graviton (c7g: 4 and 64 vCPU), on an Azure ARM64 VM (Hyper-V;
-Standard_D2pls_v5, model-free engine so far: [Azure](#azure)) and under
+Standard_D2pls_v5: [Azure](#azure)) and under
 QEMU. What was checked where: [Verified on hardware](#verified-on-hardware),
 [Verified under QEMU](#verified-under-qemu),
 [Not tested and limits](#not-tested-and-limits).
@@ -485,7 +485,9 @@ What differs from AWS, and what the image does about it:
   image now repeats after 0.25, 0.5 and 1 s, then every 2 s, prints which
   DISCOVER was answered, and `netvsc.s` prints the media state RNDIS reports
   at the probe and every status indication (media connect / disconnect), so
-  the next run shows which it is. Not run on Azure since.
+  a run shows which it is. In the two runs since, the first DISCOVER was
+  answered and the media was connected at the probe; the wait has not been
+  seen again and its cause is not known.
 
 ### The accelerated path is not used
 
@@ -598,21 +600,12 @@ What the serial log shows, in order, and what a stop at each point means:
 
 ### Not tested on Azure, and limits
 
-- Whether Azure's stop and restart requests arrive on the shutdown channel.
-  On the run, `az vm stop` returned after 32 s with the VM stopped and
-  `az vm restart` after 42 s, and the serial log kept afterwards held only
-  the lines of the last boot, so it shows neither that the image was asked
-  nor that it was not. `7-stop-test.sh` as it is now settles it.
 - The Cobalt sizes (v6: NVMe disk controller, marking the disk for NVMe
   with `az rest`, `--disk-controller-type NVMe`) and the v7 sizes: the
   subscription used was not offered v6. Only Standard_D2pls_v5 ran.
-- The inference engine and a real model on Azure: the run used the echo
-  engine.
-- The changes made after the run: the Hyper-V source in the rewritten
-  `power.s` and its routes, the DHCP repeat schedule, the media state
-  lines, and the scripts' provider check, size choice, stop test and
-  NetworkWatcherRG removal. All run against the host model or a stand-in
-  only.
+- A restart request as such: Azure's restart reached the image as a
+  shutdown request, so the `Hyper-V restart` path (action `reset`) has run
+  against the host model only.
 - The fallbacks the run did not need: SINT2 without the polling bit, VMBus
   versions below 5.3, NVSP below 6.1, the console default without an SPCR.
 - Accelerated networking left on.
@@ -687,6 +680,24 @@ over the reworked `power.s`, and passed to `1-make-vhd.sh` as a ready
 | `azure/5-http-test.sh`: `/healthz`; `/v1/models` 401 without the token, 200 with it; chat completion equal to the prompt in upper case; streamed completion ending in `[DONE]` | pass |
 | `az vm stop`, `start`, `restart` (the earlier `7-stop-test.sh`) | stop returned after 32 s with the VM stopped; start after 11 s and restart after 42 s, `/healthz` answering at once after each. Whether the image was asked over the shutdown channel is **not known**: the serial log kept held one boot only, with no `power:` request line |
 | Scripts | `0-check.sh` to `7-stop-test.sh` and `6-cleanup.sh` ran; the storage and network resource providers had to be registered by hand first, and `NetworkWatcherRG` deleted by hand afterwards (both now handled) |
+
+Two later runs the same day, commit c50ec69 (the reworked `power.s`, the
+decisive `7-stop-test.sh`), same size:
+
+| | model-free engine | Qwen3-0.6B Q8_0 (643 MB, real weights) |
+|---|---|---|
+| Image built by | this project's build, passed as `disk.img` | `1-make-vhd.sh` in a `debian:bookworm-slim` arm64 container on the workstation |
+| Engine | 2 threads | 1 thread (2 cores), 3450 MiB free |
+| DHCP | first DISCOVER answered; `media connected` at the probe | first DISCOVER answered |
+| Listening after the image's entry | 125 ms | 12.9 s, of which 12.7 s is the firmware reading the model (48 MiB/s) |
+| `azure/5-http-test.sh` | pass | pass; the chat completion equals the answer of the Linux binary on Graviton3 |
+| `az vm stop` | the image answered `Hyper-V shutdown -> poweroff` 1.3 s after the command; `/healthz` gone after 2.3 s; `az` returned after 33.8 s | 1.7 s; 2.9 s; 31.7 s |
+| `az vm restart` | arrives as `Hyper-V shutdown -> poweroff` too (42.6 s after the command); Azure starts the VM again; `az` returned after 72.2 s | 16.1 s; `az` returned after 41.8 s |
+| Memory in use (model run) | | payload 613 MiB + 1068 MiB |
+
+The 6 s wait for DHCP of the first run did not come back in either run. The
+serial log Azure keeps still showed no `power:` request lines; the image's
+answer on `/v1/internal/power/event` is the record.
 
 ### Cold start, against Linux
 
@@ -812,8 +823,8 @@ measures speed.
   run under QEMU on synthetic models.
 - Cold-start and Linux-baseline measurements: two instance types
   (c7g.xlarge, c7g.16xlarge), one day, 3 runs each.
-- Azure: one size (Standard_D2pls_v5), the model-free engine, one round of
-  requests; whether its stop request reaches the image is not confirmed.
+- Azure: one size (Standard_D2pls_v5), three runs, one of them with a real
+  model; no Cobalt size, no timing against Linux there.
   The list is in [Azure](#not-tested-on-azure-and-limits).
 - Other clouds: no gVNIC (Google) driver.
 - More than 64 cores are not used (`MAX_CPUS`, and the engine's 64-thread

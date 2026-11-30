@@ -174,7 +174,8 @@ The UEFI image of [BAREMETAL.md](BAREMETAL.md), which has the full tables. AMI b
 | The same image under QEMU: console output and HTTP answers against the Linux binary, Qwen3 Q8 / Q4 and Qwen3.5 synthetic models, 1 and 4 cores, EL1 and EL2; ENA driver against a device model (`make test-baremetal-a64`, `test-baremetal-big-a64`) | development host | 2026-11-30 | pass |
 | Linux binaries with the bare-metal sources in the tree | development host | 2026-11-30 | `build/a64/exact` and `fast` identical to a build of the parent commit |
 | The image on Azure (Hyper-V), model-free engine, VHD made by `scripts/baremetal/azure/`: console, hypercalls, VMBus 5.3, netvsc (NVSP 6.1), DHCP, HTTP listening; `azure/5-http-test.sh` | Azure westus2, Standard_D2pls_v5 (Ampere, 2 vCPU) | 2026-11-30 | booted and served on the first try; all requests pass; the address took 6 s (fourth DHCP DISCOVER) |
-| Azure stop, start and restart of that VM | Standard_D2pls_v5 | 2026-11-30 | the VM stopped (32 s) and came back; whether the image was asked over the Hyper-V shutdown channel is not known |
+| Azure stop and restart, asked of the image over `/v1/internal/power/event` (`azure/7-stop-test.sh`) | Standard_D2pls_v5 | 2026-11-30 | 2 runs: the image answered `Hyper-V shutdown -> poweroff` 1.3 and 1.7 s after `az vm stop`; a restart arrives as the same request and Azure starts the VM again |
+| The image on Azure with real Qwen3-0.6B Q8_0 weights: `azure/5-http-test.sh` | Standard_D2pls_v5 | 2026-11-30 | pass; the chat completion equals the Linux binary's answer recorded on Graviton3 |
 | Hyper-V code against a model of the host (`make test-hyperv-a64`) | development host | 2026-11-30 | pass in 6 host variants |
 
 The first boot on c7g.xlarge, of an earlier commit, stopped at the network card: the ENA driver sent placement policy 2 for the TX queue where a queue in device memory needs 3, and the device model used for testing had accepted it. The model now refuses it.
@@ -191,7 +192,7 @@ Deployment and platforms:
 Bare-metal image (the full list is in [BAREMETAL.md](BAREMETAL.md#not-tested-and-limits)):
 
 - Graviton generations other than Graviton3, `.metal` types, Google's network card.
-- Azure beyond one size (Standard_D2pls_v5) and the model-free engine: the Cobalt sizes, a real model there, and whether Azure's stop request reaches the image.
+- Azure beyond one size (Standard_D2pls_v5): the Cobalt sizes, accelerated networking left on, timing against Linux.
 - Sustained load; more than 8 connections; packet loss.
 - Real Q4_0 and Qwen3.5 weights on the image (synthetic models under QEMU only; Q8_0 and Q4_K ran on c7g.xlarge).
 - Stop and reboot requests on anything but c7g.xlarge and c7g.16xlarge (9 stops and 9 reboots), and the sleep button's pin on EC2.
