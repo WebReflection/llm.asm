@@ -182,6 +182,16 @@ model_init:
     cmp     eax, ASMBIN_VERSION_V2
 %endif
     jne     .err_bad_hdr
+%ifdef QWEN35
+%ifndef BARE_METAL
+    ; Shape / layout checks (same order and messages as aarch64/transformer.s, v3 part)
+    mov     rdi, r15
+    mov     rsi, r14
+    call    model_check
+    test    rax, rax
+    jnz     .err_shape
+%endif
+%endif
 %ifndef QWEN35
 .ver_ok:
     ; Shape / layout checks (same order and messages as aarch64/transformer.s)
@@ -598,6 +608,10 @@ model_init:
     jmp     .ret
 %ifdef QWEN35
 .err_layer_type:
+%ifndef BARE_METAL
+    lea     rax, [rel me_lin]
+    mov     [rel g_model_err], rax
+%endif
     mov     rdi, r15
     mov     rsi, r14
     call    sys_munmap
@@ -793,6 +807,289 @@ model_check:
 .mc_out:
     add     rsp, 8
     jmp     .mc_ret
+%endif
+%ifdef QWEN35
+%ifndef BARE_METAL
+; ----------------------------------------------------------------------------
+; const char *model_check(const void *base, uint64 size)        (.asmbin v3)
+; rdi = mapped .asmbin (magic and version already checked), rsi = file size.
+; Returns 0 if the engine supports the header's shape and every tensor of the
+; layer table lies inside the file, else a NUL-terminated "error: ...\n" line
+; (model_init then returns -5 and main prints it). Same checks, order and text
+; as the v3 part of aarch64/transformer.s model_check. 64-bit arithmetic.
+; Frame: [rsp + 0..95] byte length of slots 0..11 of a type 0 layer (0 = slot
+; not used), [rsp + 96..191] the same for a type 1 layer.
+; ----------------------------------------------------------------------------
+%define MC_FRAME 200
+model_check:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, MC_FRAME
+    mov     r14, rsi                    ; file size
+
+    lea     rax, [rel me_trunc]
+    cmp     [rdi + HDR_FILE_SIZE], r14
+    ja      .mc_ret
+    mov     edx, [rdi + HDR_FLAGS]
+    lea     rax, [rel me_untied]
+    test    edx, HDR_FLAG_TIED_EMB
+    jz      .mc_ret
+    lea     rax, [rel me_qknorm]
+    test    edx, HDR_FLAG_QK_NORM
+    jz      .mc_ret
+    mov     ebp, 3                      ; scale shift: 3 fp32, 4 fp16
+    test    edx, HDR_FLAG_FP16_SCALES
+    jz      .mc_sh
+    inc     ebp
+.mc_sh:
+    lea     rax, [rel me_ht]
+    cmp     dword [rdi + HDR_HT_MASK], MODEL_HT_MASK
+    jne     .mc_ret
+    ; dim, hidden_dim, n_layers, n_heads, n_kv_heads, head_dim, vocab, max_seq
+    lea     rax, [rel me_zero]
+    xor     ecx, ecx
+.mc_zero:
+    cmp     dword [rdi + HDR_DIM + rcx*4], 0
+    je      .mc_ret
+    inc     ecx
+    cmp     ecx, 8
+    jb      .mc_zero
+
+    mov     r9d, [rdi + HDR_DIM]
+    mov     r10d, [rdi + HDR_HIDDEN_DIM]
+    mov     r11d, [rdi + HDR_HEAD_DIM]
+    mov     r12d, [rdi + HDR_N_LAYERS]
+    lea     rax, [rel me_layers]
+    cmp     r12, MODEL_MAX_LAYERS
+    ja      .mc_ret
+    lea     rax, [rel me_mul32]
+    test    r9d, 31
+    jnz     .mc_ret
+    test    r10d, 31
+    jnz     .mc_ret
+    lea     rax, [rel me_hd]
+    test    r11d, 31
+    jnz     .mc_ret
+    mov     eax, [rdi + HDR_N_HEADS]
+    xor     edx, edx
+    div     dword [rdi + HDR_N_KV_HEADS]
+    lea     rax, [rel me_gqa]
+    test    edx, edx
+    jnz     .mc_ret
+    mov     ebx, [rdi + HDR_N_HEADS]
+    imul    rbx, r11                    ; q_dim (64-bit)
+    mov     r13d, [rdi + HDR_N_KV_HEADS]
+    imul    r13, r11                    ; kv_dim
+    lea     rax, [rel me_maxk]
+    cmp     r9, MODEL_MAX_K
+    ja      .mc_ret
+    cmp     r10, MODEL_MAX_K
+    ja      .mc_ret
+    cmp     rbx, MODEL_MAX_K
+    ja      .mc_ret
+    ; rotary dims per head (0 = head_dim): whole 8-float steps of each half
+    lea     rax, [rel me_rot]
+    mov     edx, [rdi + HDR_ROT_DIM]
+    test    edx, edx
+    jnz     .mc_rot
+    mov     edx, r11d
+.mc_rot:
+    test    edx, 15
+    jnz     .mc_ret
+    cmp     edx, r11d
+    ja      .mc_ret
+    ; EOS ids, sampling limit and the template ids (0 = Qwen3 id) inside the vocabulary
+    lea     rax, [rel me_tokid]
+    mov     edx, [rdi + HDR_VOCAB_SIZE]
+    cmp     [rdi + HDR_EOS_1], edx
+    jae     .mc_ret
+    cmp     [rdi + HDR_EOS_2], edx
+    jae     .mc_ret
+    cmp     [rdi + HDR_ARGMAX_LIMIT], edx
+    ja      .mc_ret
+    xor     ecx, ecx
+    lea     r8, [rel mc_tok_default]
+.mc_tok:
+    mov     esi, [rdi + HDR_TOK_ENDOFTEXT + rcx*4]
+    test    esi, esi
+    jnz     .mc_tok_cmp
+    mov     esi, [r8 + rcx*4]
+.mc_tok_cmp:
+    cmp     esi, edx
+    jae     .mc_ret
+    inc     ecx
+    cmp     ecx, 9
+    jb      .mc_tok
+
+    mov     ecx, ebp
+    mov     r8, r9
+    shr     r8, cl
+    add     r8, r9                      ; r8 = row_stride(dim)
+
+    ; layer table inside the file, then its layer types
+    lea     rax, [rel me_range]
+    mov     rdx, [rdi + HDR_OFF_LAYER_TABLE]
+    imul    rsi, r12, DESC_STRIDE
+    call    .mc_in_file
+    mov     rsi, [rdi + HDR_OFF_LAYER_TABLE]
+    add     rsi, rdi
+    mov     rdx, r12
+    xor     r15d, r15d                  ; number of DeltaNet layers
+    lea     rax, [rel me_ltype]
+.mc_type:
+    mov     ecx, [rsi + DESC_TYPE]
+    cmp     ecx, LAYER_TYPE_LINEAR_ATTN
+    ja      .mc_ret
+    add     r15, rcx
+    add     rsi, DESC_STRIDE
+    dec     rdx
+    jnz     .mc_type
+
+    ; slot lengths, type 0 at [rsp], type 1 at [rsp + 96]
+    xor     ecx, ecx
+.mc_clr:
+    mov     qword [rsp + rcx*8], 0
+    inc     ecx
+    cmp     ecx, 24
+    jb      .mc_clr
+    lea     rax, [r9*4]                 ; 0 in_norm, 1 post_norm: dim floats
+    mov     [rsp + 0], rax
+    mov     [rsp + 8], rax
+    mov     [rsp + 96 + 0], rax
+    mov     [rsp + 96 + 8], rax
+    lea     rax, [r10 + r10]            ; 4 W_gateup: 2*hidden rows of dim
+    imul    rax, r8
+    mov     [rsp + 32], rax
+    mov     [rsp + 96 + 32], rax
+    mov     ecx, ebp
+    mov     rax, r10                    ; 5 W_down: dim rows of hidden
+    shr     rax, cl
+    add     rax, r10
+    imul    rax, r9
+    mov     [rsp + 40], rax
+    mov     [rsp + 96 + 40], rax
+    lea     rax, [rbx + r13*2]          ; type 0, 2 W_proj: q + k + v (+ gate) rows of dim
+    test    dword [rdi + HDR_FLAGS2], HDR_FLAG2_ATTN_OUT_GATE
+    jz      .mc_nogate
+    add     rax, rbx
+.mc_nogate:
+    imul    rax, r8
+    mov     [rsp + 16], rax
+    mov     rax, rbx                    ; type 0, 3 W_out: dim rows of q_dim
+    shr     rax, cl
+    add     rax, rbx
+    imul    rax, r9
+    mov     [rsp + 24], rax
+    lea     rax, [r11*4]                ; type 0, 6 q_norm, 7 k_norm: head_dim floats
+    mov     [rsp + 48], rax
+    mov     [rsp + 56], rax
+
+    test    r15, r15
+    jz      .mc_layers
+    ; DeltaNet shape the kernels implement: Hk == Hv in 1..32, Dk == Dv == 128, conv kernel 4
+    lea     rax, [rel me_lin]
+    mov     edx, [rdi + HDR_N_LIN_K_HEADS]
+    cmp     edx, [rdi + HDR_N_LIN_V_HEADS]
+    jne     .mc_ret
+    test    edx, edx
+    jz      .mc_ret
+    cmp     edx, 32
+    ja      .mc_ret
+    cmp     dword [rdi + HDR_LIN_K_DIM], 128
+    jne     .mc_ret
+    cmp     dword [rdi + HDR_LIN_V_DIM], 128
+    jne     .mc_ret
+    cmp     dword [rdi + HDR_CONV_K], 4
+    jne     .mc_ret
+    mov     rsi, rdx
+    shl     rsi, 7                      ; val_dim = H * 128 (conv_dim = 3 * val_dim)
+    lea     rax, [rsi*4]                ; type 1, 2 W_proj: conv_dim + val_dim rows of dim
+    imul    rax, r8
+    mov     [rsp + 96 + 16], rax
+    mov     rax, rsi                    ; type 1, 3 W_out: dim rows of val_dim
+    shr     rax, cl
+    add     rax, rsi
+    imul    rax, r9
+    mov     [rsp + 96 + 24], rax
+    imul    rax, rsi, 48                ; type 1, 6 conv_w: 4 taps * conv_dim floats
+    mov     [rsp + 96 + 48], rax
+    lea     rax, [rdx*4]                ; type 1, 7 negExpA, 8 dt_bias: H floats
+    mov     [rsp + 96 + 56], rax
+    mov     [rsp + 96 + 64], rax
+    mov     qword [rsp + 96 + 72], 512  ; type 1, 9 gnorm_w: 128 floats
+    mov     rax, rdx                    ; type 1, 10 W_b, 11 W_a: H rows of dim floats
+    imul    rax, r9
+    shl     rax, 2
+    mov     [rsp + 96 + 80], rax
+    mov     [rsp + 96 + 88], rax
+
+.mc_layers:
+    mov     r15, [rdi + HDR_OFF_LAYER_TABLE]
+    add     r15, rdi                    ; descriptor
+.mc_layer:
+    mov     eax, [r15 + DESC_TYPE]
+    imul    eax, eax, 96
+    lea     rbx, [rsp + rax]            ; this type's slot lengths
+    xor     r13d, r13d                  ; slot
+.mc_slot:
+    mov     rsi, [rbx + r13*8]
+    test    rsi, rsi
+    jz      .mc_slot_next
+    mov     rdx, [r15 + DESC_OFFS + r13*8]
+    lea     rax, [rel me_slot]
+    test    rdx, rdx
+    jz      .mc_ret
+    lea     rax, [rel me_range]
+    call    .mc_in_file
+.mc_slot_next:
+    inc     r13d
+    cmp     r13d, N_DESC_SLOTS
+    jb      .mc_slot
+    add     r15, DESC_STRIDE
+    dec     r12
+    jnz     .mc_layer
+
+    lea     rax, [rel me_range]
+    mov     esi, [rdi + HDR_VOCAB_SIZE]
+    imul    rsi, r8                     ; vocab * row_stride(dim)
+    mov     rdx, [rdi + HDR_OFF_EMBED]
+    call    .mc_in_file
+    lea     rsi, [r9 * 4]
+    mov     rdx, [rdi + HDR_OFF_FINAL_NORM]
+    call    .mc_in_file
+    mov     esi, TOK_HEADER_BYTES
+    mov     rdx, [rdi + HDR_OFF_TOKENIZER]
+    call    .mc_in_file
+    xor     eax, eax
+.mc_ret:
+    add     rsp, MC_FRAME
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; rdx = offset, rsi = length, r14 = file size, rax = me_range. Returns if the
+; range lies inside the file; otherwise drops its return address and leaves
+; model_check through .mc_ret with rax = me_range. Clobbers rcx.
+.mc_in_file:
+    cmp     rdx, r14
+    ja      .mc_out
+    mov     rcx, r14
+    sub     rcx, rdx
+    cmp     rsi, rcx
+    ja      .mc_out
+    ret
+.mc_out:
+    add     rsp, 8
+    jmp     .mc_ret
+%endif
 %endif
 
 ; ----------------------------------------------------------------------------
@@ -1913,6 +2210,30 @@ me_maxk:   db "error: dim, hidden_dim and n_heads*head_dim must be at most 16384
 me_vocab:  db "error: vocab_size is too small for the Qwen3 special tokens", 10, 0
 me_stride: db "error: layer_stride is smaller than one layer's tensors", 10, 0
 me_range:  db "error: a tensor in the model header lies outside the file", 10, 0
+%endif
+%ifdef QWEN35
+%ifndef BARE_METAL
+; model_check messages, .asmbin v3 (byte-identical in aarch64/transformer.s)
+me_trunc:  db "error: model file is shorter than its header says (truncated or incomplete copy)", 10, 0
+me_untied: db "error: model has an untied lm_head (tie_word_embeddings false), which is not supported", 10, 0
+me_qknorm: db "error: model header lacks the QK-norm flag: not a Qwen3 .asmbin", 10, 0
+me_ht:     db "error: tokenizer merge table is not 2^19 slots", 10, 0
+me_zero:   db "error: model header has a zero dimension", 10, 0
+me_layers: db "error: model has more than 255 layers", 10, 0
+me_mul32:  db "error: dim and hidden_dim must be multiples of 32", 10, 0
+me_hd:     db "error: head_dim must be a multiple of 32", 10, 0
+me_gqa:    db "error: n_heads must be a multiple of n_kv_heads", 10, 0
+me_maxk:   db "error: dim, hidden_dim and n_heads*head_dim must be at most 16384", 10, 0
+me_rot:    db "error: rotary dims per head must be a multiple of 16 and at most head_dim", 10, 0
+me_tokid:  db "error: a token id or the sampling limit in the model header is outside the vocabulary", 10, 0
+me_ltype:  db "error: unknown layer type in the layer table", 10, 0
+me_lin:    db "error: unsupported Gated DeltaNet shape (needs equal key and value heads, 1 to 32 heads, head dim 128, conv kernel 4)", 10, 0
+me_slot:   db "error: a layer tensor is missing from the layer table", 10, 0
+me_range:  db "error: a tensor in the model header lies outside the file", 10, 0
+align 4
+mc_tok_default: dd TOK_ENDOFTEXT, TOK_IM_START, TOK_IM_END, TOK_THINK_START, TOK_THINK_END
+                dd TOK_USER, TOK_ASSISTANT, TOK_NL, TOK_NL2
+%endif
 %endif
 
 section .bss

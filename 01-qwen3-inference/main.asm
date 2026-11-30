@@ -1168,12 +1168,20 @@ run_tokens:
     lea     rax, [r13 + 2]
     cmp     rax, [rbp + CTX_MAX_SEQ]
     jae     .save_chat_pos
+%ifdef QWEN35
+    mov     edi, [rbp + CTX_TOK_IM_END]
+%else
     mov     edi, TOK_IM_END
+%endif
     mov     rsi, r13
     xor     edx, edx
     call    transformer_forward
     inc     r13
+%ifdef QWEN35
+    mov     edi, [rbp + CTX_TOK_NL]
+%else
     mov     edi, TOK_NL
+%endif
     mov     rsi, r13
     xor     edx, edx
     call    transformer_forward
@@ -1385,12 +1393,20 @@ pick_next_token:
     vucomiss xmm0, xmm1
     ja      .sample
     mov     rdi, [rax + CTX_BUF_LOGITS]
+%ifdef QWEN35
+    mov     rsi, [rax + CTX_SAMPLE_N]   ; ids below the header's argmax_limit
+%else
     mov     rsi, [rax + CTX_VOCAB_SIZE]
+%endif
     jmp     argmax_f32
 .sample:
     mov     rdi, [rax + CTX_BUF_LOGITS]
     mov     rsi, [rax + CTX_BUF_PROBS]
+%ifdef QWEN35
+    mov     rdx, [rax + CTX_SAMPLE_N]
+%else
     mov     rdx, [rax + CTX_VOCAB_SIZE]
+%endif
     vmovss  xmm1, [rel opt_topp]
     lea     rcx, [rel opt_rng]
     jmp     sample_top_p

@@ -84,6 +84,12 @@ TEST_OBJS := \
 	$(BUILD)/matmul.o \
 	$(BUILD)/test_math.o
 
+# Qwen3.5 build of the same engine (x86_64 hosts; rules in the Phase 1 section)
+Q35_BUILD  := $(BUILD)/q35
+Q35_TARGET := $(BUILD)/asm-llm-qwen35
+Q35_AFLAGS := -f elf64 -DFAST_Q8=1 -DQWEN35=1 -I$(SHARED_DIR)/
+Q35_OBJS   := $(foreach o,syscalls math matmul threads tokenizer transformer main,$(Q35_BUILD)/$(o).o)
+
 # --- Phase 2: Bare-Metal Bootable LLM OS (Multiboot 1 kernel) ---
 P2_DIR     := 02-baremetal-os
 OS_BUILD   := $(BUILD)/os$(OS_SUFFIX)
@@ -122,14 +128,19 @@ TRAIN_OBJS := \
 	$(TRAIN_BUILD)/tui.o \
 	$(TRAIN_BUILD)/main.o
 
-.PHONY: all inference test-math check os os-qwen35 os-check os-iso os-iso-dual os-run train train-check check-all clean
+.PHONY: all inference inference-qwen35 test-math check os os-qwen35 os-check os-iso os-iso-dual os-run train train-check check-all clean
 
 ifneq ($(HOST_ARCH),aarch64)
 
 all: inference $(TEST) os train
 
 # --- Phase 1 Targets ---
+# MODEL_ARCH=qwen35 builds the Qwen3.5 engine (build/asm-llm-qwen35, below) instead.
+ifeq ($(MODEL_ARCH),qwen35)
+inference: $(Q35_TARGET)
+else
 inference: $(TARGET)
+endif
 
 test-math: $(TEST)
 
@@ -159,6 +170,23 @@ check: $(TARGET)
 	file $(TARGET)
 	readelf -d $(TARGET) || true
 	wc -l $(SHARED_DIR)/*.asm $(SHARED_DIR)/*.inc $(P1_DIR)/*.asm
+
+# Qwen3.5 build of the Linux engine: the same sources with -DQWEN35=1 (reads
+# .asmbin v3 only), objects in build/q35. FAST_Q8=1 only.
+#   make inference-qwen35   or   make inference MODEL_ARCH=qwen35
+$(Q35_BUILD):
+	mkdir -p $(Q35_BUILD)
+
+$(Q35_BUILD)/%.o: $(SHARED_DIR)/%.asm $(SHARED_DIR)/constants.inc | $(Q35_BUILD)
+	$(NASM) $(Q35_AFLAGS) $< -o $@
+
+$(Q35_BUILD)/main.o: $(P1_DIR)/main.asm $(SHARED_DIR)/constants.inc | $(Q35_BUILD)
+	$(NASM) $(Q35_AFLAGS) $< -o $@
+
+$(Q35_TARGET): $(Q35_OBJS)
+	$(LD) $(LDFLAGS) $(Q35_OBJS) -o $@
+
+inference-qwen35: $(Q35_TARGET)
 
 # --- Phase 2 Targets ---
 $(OS_BUILD):
