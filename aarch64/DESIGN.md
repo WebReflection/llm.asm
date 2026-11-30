@@ -2240,6 +2240,63 @@ both Q4 kernels forced (360 runs), and with `--numa-interleave=1`. The test
 suites: docs/VERIFICATION.md. On the bare-metal image: docs/BAREMETAL.md.
 Not run on hardware.
 
+### Token ids past the vocabulary
+
+`--tokens` takes any number. The x86 engine, with the file mapped, reads the
+embedding row of an id past the vocabulary from whatever follows the
+embedding in the file, or faults. To keep the output the same for ids just
+past the end (two e2e cases), the loader reads up to 64 rows behind an
+`.asmbin` embedding along with it (`LD_EMB_EXTRA`, `CTX_EMB_ROWS`); an id
+past those, and any id past the vocabulary of a GGUF file, gets a zero
+embedding instead of a read outside the model's memory.
+
+## GGUF (`aarch64/gguf.s`)
+
+`model_load` sees the magic `GGUF` in the header and calls three entry
+points of `gguf.s` at the places where an `.asmbin` has its header, its
+layer table and its tokenizer section. Everything else (kernel layouts,
+allocation, the matrix loop, the checks of `model_check`) is the loader's
+own code.
+
+- `gg_parse`: a cursor over the file with a 4 MiB read window (the first
+  half of the scratch buffer). Key / value table: sixteen keys are acted on
+  (`gg_keys`), each with one accepted type; the three tokenizer arrays are
+  only walked and their file positions kept; other keys are skipped by
+  type. Tensor table: a name is `token_embd.weight`, `output_norm.weight` or
+  `blk.N.<one of eleven suffixes>`, anything else is ignored;
+  `output.weight` is the untied-head refusal. Then the header copy is
+  rewritten as the `.asmbin` v2 header of the model (section offsets are
+  placeholders, and `model_check` is given a file size that lets its range
+  checks pass), so dimensions are checked and stored by the same code.
+- `gg_plan`: per layer the four norm vectors become items and the four
+  matrices entries of the matrix list, each tensor checked for type, shape
+  and place in the file (`gg_tensor`). A fused matrix is a list of runs:
+  q | k | v are three tensors, gate | up two (`ME_NSEG`, `ME_SEG`).
+- Matrix loop: rows arrive as GGUF Q8_0 blocks (fp16 scale, 32 int8) and
+  `gg_q8_rows` writes them as `.asmbin` rows (K int8, K/32 scales): for a
+  plain kernel straight into place, for an interleaved one into the second
+  half of the scratch buffer, from where the kernel's repack function takes
+  them. Same bytes per row in both layouts.
+- `gg_tokenizer`: the four tables of an `.asmbin` tokenizer section, the way
+  `export_weights.py` builds them. Token text: a NORMAL token's characters
+  are the GPT-2 byte alphabet (U+0021..U+00FF printable as themselves,
+  U+0100..U+0143 for the other 68 bytes), CONTROL and USER_DEFINED tokens
+  are their text, UNUSED entries are empty. A hash of token string -> first
+  id (2^21 slots, FNV-1a) resolves the merges' left, right and joined
+  strings; the merge table is filled in rank order with the exporter's
+  Fibonacci hash and linear probing, so it is the same table. The ids the
+  engine has built in (the nine of the chat template) must have their
+  texts. Working memory (the tokens array, a pointer per token, the types,
+  the hash: about 12 MB for Qwen3) is given back.
+- Errors unwind to the entry point (`gg_fail`) with one line; the messages
+  are in `gg_e_*` / `gg_m_*`.
+
+`scripts/gguf_to_asmbin.py` does the same conversion in Python and writes
+the `.asmbin`; the tests require the engine to print the same bytes for
+both (`make test-gguf-a64`: generated files, every kernel, fourteen files
+that must be refused; `make test-gguf-real-a64`: a real file). Results with
+the stock Qwen3-0.6B file: docs/MODELS.md, "GGUF".
+
 ## Bare-metal UEFI image (`aarch64/baremetal/`)
 
 User documentation, the engine interface and the test results are in

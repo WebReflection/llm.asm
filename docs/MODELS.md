@@ -1,6 +1,6 @@
 # Models and weight files
 
-The engines read `.asmbin` files written by `scripts/export_weights.py`. Every dimension comes from the file header.
+The engines read `.asmbin` files written by `scripts/export_weights.py`. Every dimension comes from the file header. The ARM64 engine also reads a stock Qwen3 GGUF file with Q8_0 weights directly ([GGUF](#gguf)).
 
 ## Qwen3
 
@@ -98,6 +98,30 @@ The format, the exporter support and the x86 implementation are an upstream pull
 - tests on synthetic Qwen3.5-shaped models, and a numpy reference of the model that reads the `.asmbin` file.
 
 Implementation notes: [aarch64/DESIGN.md](../aarch64/DESIGN.md), "Qwen3.5 (`.asmbin` v3)".
+
+## GGUF
+
+The ARM64 engine (Linux binary and bare-metal image) loads a GGUF file as it is published, with `-m model.gguf`; no export step, no intermediate file. The x86 engine does not read GGUF.
+
+| | |
+|---|---|
+| Container | GGUF version 3: header, key / value table, tensor table |
+| Architecture | `general.architecture` = `qwen3`; dimensions from `qwen3.block_count`, `embedding_length`, `feed_forward_length`, `attention.head_count`, `head_count_kv`, `key_length`, `layer_norm_rms_epsilon`, `rope.freq_base`, `context_length` |
+| Tensors | Q8_0 matrices, F32 norm vectors. Any other type is refused with one line naming the tensor and the type (`error: GGUF tensor blk.1.ffn_up.weight has type Q4_K, which is not supported`) |
+| Tokenizer | built at load from `tokenizer.ggml.tokens`, `token_type` and `merges` (`tokenizer.ggml.model` must be `gpt2`): the same tables an export has |
+| Chat template | not interpreted. The engine's built-in Qwen template is used, and a file whose `tokenizer.chat_template` is not a known Qwen template (by its hash; one entry: Qwen3) is refused |
+| Context | the smaller of `qwen3.context_length` and 4096 (the exporter's default), then `-c` |
+| Exact mode | allowed: the Q8_0 values are moved, not recomputed |
+
+What a stock file holds, recorded from `Qwen3-0.6B-Q8_0.gguf` (Qwen/Qwen3-0.6B-GGUF, 639,446,688 bytes): 28 metadata keys (`general.architecture`, `type`, `name`, `finetune`, `basename`, `size_label`, `quantization_version`, `file_type`; the ten `qwen3.*` keys above and `attention.value_length`; `tokenizer.ggml.model`, `pre` = `qwen2`, `tokens` (151,936), `token_type`, `merges` (151,387), `eos_token_id`, `padding_token_id`, `bos_token_id`, `add_bos_token`; `tokenizer.chat_template`, 4100 bytes), 310 tensors: 197 Q8_0, 113 F32; tensor data from byte 5,951,136.
+
+Checked with that file under emulation (2026-11-30, `make test-gguf-real-a64`):
+
+- The engine prints the same text and token ids and writes the same logits for the GGUF as for the `.asmbin` that `scripts/gguf_to_asmbin.py` (the Python reference of the conversion) makes from it, in exact mode and in fast mode with `il16sdot`.
+- The header and the whole tokenizer section built from the GGUF are byte-identical with those of the project's own export of Qwen3-0.6B, so prompts get the same token ids.
+- The weights are not the same numbers as the project's export: the two files were quantized separately (0.8% of the embedding's int8 values differ by one; in the layer matrices a third of the values and half of the block scales differ). The two prompts tried gave the same generated ids and text from both files, with different logits. Byte-identical output between a stock GGUF and an export is not to be expected in general.
+
+Not done: Q4_K_M files (Q4_K, Q6_K, F16 tensors), Qwen3.5, the regex pre-tokenizer (`tokenizer.ggml.pre` is not acted on), GGUF on hardware, GGUF versions 1 and 2, big-endian files.
 
 ## Format versions
 
