@@ -159,6 +159,7 @@
 .equ LD_ALLOC_HUGE,         1           // weights of an interleaved kernel: huge pages welcome
 .equ LD_MAP_MIN,            0x100000    // items from this size on are mapped where the platform can
 .equ LD_SCRATCH_BYTES,      0x800000    // rows on their way into a kernel layout
+.equ LD_EMB_EXTRA,          64          // rows read behind an .asmbin embedding, see ld_add_mat
 // g_ld (loader state)
 .equ LD_READ,               0           // the three functions above
 .equ LD_ALLOC,              8
@@ -178,8 +179,30 @@
 .equ LD_TOKLEN,             120         // length of the token bytes (last token offset)
 .equ LD_HDR,                128         // copy of the file header (ASMBIN_V3_HEADER bytes)
 .equ LD_TOKH,               384         // copy of the tokenizer section header
-.equ LD_MAP,                448         // optional: void *map(x0 offset, x1 length), or 0
-.equ LD_END,                456
+.equ LD_GGUF,               448         // 1: the file is a GGUF container (gguf.s)
+.equ LD_TOKBLK,             456         // tokenizer tables built from a GGUF file, and their size
+.equ LD_TOKBLK_BYTES,       464
+.equ LD_TMP,                472         // working memory of the tokenizer build, and its size
+.equ LD_TMP_BYTES,          480
+.equ LD_MAP,                488         // optional: void *map(x0 offset, x1 length), or 0
+.equ LD_END,                496
+// matrix list entry (ld_mats): one matrix the transformer passes to a matmul
+.equ ME_OFF,                0           // file offset (of the first segment)
+.equ ME_BYTES,              8           // bytes in the file: M * row stride
+.equ ME_M,                  16
+.equ ME_K,                  24
+.equ ME_TYPE,               32          // 0 Q8_0, 1 Q4_0, 2 Q4_K
+.equ ME_SLOT,               40          // where the engine keeps its pointer
+.equ ME_DBYTES,             48          // bytes in the kernel layout
+.equ ME_RP,                 56          // repack function, 0: file layout
+.equ ME_DST,                64          // offset in the weights block
+.equ ME_THP,                72
+.equ ME_FMT,                80          // rows in the file: 0 .asmbin layout, 1 GGUF Q8_0 blocks
+.equ ME_NSEG,               88          // 1 to 3 runs of rows (a fused matrix is several GGUF tensors)
+.equ ME_SEG,                96          // per run: file offset, rows
+.equ ME_XROWS,              144         // rows read behind the matrix's own (embedding only)
+.equ ME_SIZE,               152
+.equ LD_MAX_MATS,           4 * MODEL_MAX_LAYERS + 1
 
 // --- Limits ---
 .equ MAX_THREADS,           64
@@ -242,7 +265,8 @@
 .equ CTX_BUF_PROBS,         360
 .equ CTX_FP16_SCALES,       368         // uint32: 0 = v1 fp32 scales, 1 = v2 fp16 scales
 .equ CTX_SCALE_SHIFT,       372         // uint32: 3 = fp32 (K>>3), 4 = fp16 (K>>4)
-// 376: unused. Second group of arena pointers (relocated like the first):
+.equ CTX_EMB_ROWS,          376         // rows of the embedding in memory (the loader reads a few past the vocabulary)
+// Second group of arena pointers (relocated like the first):
 .equ CTX_BUF_DN_STATE,      384         // DeltaNet S [n_lin][H][128][128] f32 (zeroed at pos 0)
 .equ CTX_BUF_DN_CONV,       392         // conv history [n_lin][3][conv_dim] f32, right after DN_STATE
 .equ CTX_BUF_MISC,          400         // 1 KiB scratch: +0 a[H], +128 b[H]

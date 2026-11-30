@@ -52,7 +52,7 @@
         .global model_check_v3
         .global model_layer_table
         .global g_slot_len
-        .global me_range, me_v3_q35q4, me_v3_q4tab
+        .global me_range, me_untied, me_v3_q35q4, me_v3_q4tab
         .global mc_tok_default, mi_tok_zero
 
 .macro  ADDR reg, sym
@@ -1005,6 +1005,16 @@ transformer_forward:
         ldr     w13, [x19, #CTX_Q4_EMBED]
         lsr     x14, x9, x13
         add     x11, x11, x14                   // emb_row_stride = (dim >> q4_embed) + (dim >> shift)
+        ldr     x12, [x19, #CTX_EMB_ROWS]       // an id with no row in memory: a zero vector
+        cmp     x20, x12
+        b.lo    3f
+        ldr     x1, [x19, #CTX_BUF_X]
+4:
+        str     wzr, [x1], #4
+        subs    x9, x9, #1
+        b.ne    4b
+        b       2f
+3:
         ldr     x0, [x19, #CTX_EMB_PTR]
         mov     x1, x20
         mov     x2, x9

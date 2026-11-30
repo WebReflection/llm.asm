@@ -49,25 +49,14 @@
         .global model_load
         .global ld_linux_load
         .global g_ld
+        // for gguf.s
+        .global ld_read, ld_alloc, ld_free, ld_add_item, ld_scratch, ld_mats, ld_msg
 
 .macro  ADDR reg, sym
         adrp    \reg, \sym
         add     \reg, \reg, :lo12:\sym
 .endm
 
-        // matrix list entry (ld_mats)
-        .equ    ME_OFF,     0                   // file offset
-        .equ    ME_BYTES,   8                   // bytes in the file: M * row stride
-        .equ    ME_M,       16
-        .equ    ME_K,       24
-        .equ    ME_TYPE,    32                  // 0 Q8_0, 1 Q4_0, 2 Q4_K
-        .equ    ME_SLOT,    40                  // where the engine keeps its pointer
-        .equ    ME_DBYTES,  48                  // bytes in the kernel layout
-        .equ    ME_RP,      56                  // repack function, 0: file layout
-        .equ    ME_DST,     64                  // offset in the weights block
-        .equ    ME_THP,     72
-        .equ    ME_SIZE,    80
-        .equ    LD_MAX_MATS, 4 * MODEL_MAX_LAYERS + 1
         // item list entry (ld_items)
         .equ    IT_OFF,     0                   // file offset
         .equ    IT_LEN,     8
@@ -82,8 +71,11 @@
 // table (v3), x20 = 0 (the context length is model_init's business).
 // ----------------------------------------------------------------------------
         .type model_load, %function
+        .equ    L_SEG, 96                       // locals of the matrix loop
+        .equ    L_SROW, 104
+        .equ    L_CNT, 112
 model_load:
-        stp     x29, x30, [sp, #-96]!
+        stp     x29, x30, [sp, #-128]!
         mov     x29, sp
         stp     x19, x20, [sp, #16]
         stp     x21, x22, [sp, #32]
@@ -120,6 +112,22 @@ model_load:
         bl      ld_read
         cbnz    x0, .Lml_err_io
 
+        // A GGUF container (gguf.s): its metadata and tensor table are parsed,
+        // then the header copy is rewritten as the .asmbin v2 header of the
+        // same model, so the checks and fields below are the same code. The
+        // section offsets in it mean nothing; the checks get a file size
+        // that lets them pass.
+        ldr     w9, [x23]
+        movz    w10, #0x4747
+        movk    w10, #0x4655, lsl #16           // "GGUF"
+        cmp     w9, w10
+        b.ne    1f
+        mov     x9, #1
+        str     x9, [x21, #LD_GGUF]
+        bl      gg_parse
+        cbnz    x0, .Lml_err_shape
+        mov     x22, #(1 << 62)
+1:
 
         // ---- header (x23 = its copy, x24 = the layer table of a v3 file).
         // Checks, order and messages as shared/transformer.asm.
@@ -364,6 +372,13 @@ model_load:
         str     x9, [x19, #CTX_CONV_DIM]        // 2*Hk*Dk + Hv*Dv
 .Lml_v3_done:
 
+        ldr     x22, [x21, #LD_SIZE]
+        ldr     x9, [x21, #LD_GGUF]
+        cbz     x9, 1f
+        bl      gg_plan                         // layer table, matrices, items of a GGUF file
+        cbnz    x0, .Lml_err_shape
+        b       .Lml_planned
+1:
         // ---- the layer table, in file offsets ----
         ADDR    x9, ld_layer_tab
         str     x9, [x19, #CTX_LAYER_TAB]
@@ -435,6 +450,7 @@ model_load:
         add     x4, x19, #CTX_EMB_PTR
         bl      ld_add_mat
         bl      ld_sort_mats
+.Lml_planned:
 
         // ---- every matrix inside the file, none overlapping another.
         // x12 = end of the previous matrix, x15 = bytes of the weights block.
@@ -445,6 +461,8 @@ model_load:
         mov     x5, #0                          // huge pages wanted
 4:
         cbz     x10, 6f
+        ldr     x16, [x21, #LD_GGUF]            // (gg_plan checked every tensor's place)
+        cbnz    x16, 5f
         ldp     x16, x17, [x9, #ME_OFF]         // offset, bytes
         cmp     x16, x12
         b.lo    .Lml_err_overlap
@@ -454,6 +472,11 @@ model_load:
         cmp     x17, x0
         b.hi    .Lml_err_range
         add     x12, x16, x17
+        ldp     x0, x1, [x9, #ME_M]             // (the rows behind an embedding belong to what follows)
+        udiv    x17, x17, x0
+        ldr     x0, [x9, #ME_XROWS]
+        msub    x12, x17, x0, x12
+5:
         str     x15, [x9, #ME_DST]
         ldr     x0, [x9, #ME_DBYTES]
         add     x0, x0, #63
@@ -468,6 +491,8 @@ model_load:
         mov     x25, x15                        // weights bytes
         mov     x26, x5
 
+        ldr     x9, [x21, #LD_GGUF]             // (its items are listed; the tokenizer is built)
+        cbnz    x9, .Lml_items_done
         // ---- everything else the engine reads: the items. Tokenizer
         // section: header, byte table, merges, offsets, token bytes ----
         ldr     x27, [x23, #HDR_OFF_TOKENIZER]
@@ -551,6 +576,7 @@ model_load:
         subs    x20, x20, #1
         b.ne    11b
 
+.Lml_items_done:
         // ---- memory: the small block, the weights block ----
         ldr     x27, [x21, #LD_SMALL_BYTES]     // (the items' bytes so far)
         mov     x0, x27
@@ -592,6 +618,12 @@ model_load:
         sub     x26, x26, #1
         b       8b
 9:
+        ldr     x9, [x21, #LD_GGUF]
+        cbz     x9, 91f
+        bl      gg_tokenizer                    // the tables, from the file's tokens and merges
+        cbnz    x0, .Lml_err_shape
+        b       92f
+91:
         ldr     x0, [x19, #CTX_TOK_OFFS_PTR]    // token offsets ascend, up to the length
         ldr     x9, [x19, #CTX_VOCAB_SIZE]
         mov     w10, #0
@@ -603,34 +635,44 @@ model_load:
         subs    x9, x9, #1
         b.pl    10b
 
-        // ---- the matrices, in file order ----
+92:
+        // ---- the matrices, in file order. A matrix in the .asmbin layout
+        // whose kernel reads that layout is read straight into place. The
+        // others come through the scratch buffer a piece at a time: GGUF
+        // blocks are turned into .asmbin rows (gg_q8_rows), in place for a
+        // plain kernel; an interleaved kernel's repack function writes its
+        // layout. x24 = row of the matrix, x28 = row stride, x20 = rows per
+        // piece, x27 = destination. ----
         ADDR    x25, ld_mats
         ldr     x26, [x21, #LD_NMAT]
 14:
         cbz     x26, 19f
         ldr     x27, [x21, #LD_WBLK]
         ldr     x9, [x25, #ME_DST]
-        add     x27, x27, x9                    // destination
+        add     x27, x27, x9
         ldr     x9, [x25, #ME_RP]
-        cbnz    x9, 15f
-        ldp     x0, x1, [x25, #ME_OFF]          // the kernel reads the file layout
+        ldr     x10, [x25, #ME_FMT]
+        orr     x11, x9, x10
+        cbnz    x11, 15f
+        ldp     x0, x1, [x25, #ME_OFF]
         mov     x2, x27
         bl      ld_read
         cbnz    x0, .Lml_err_read
         b       18f
 15:
-        ldr     x0, [x21, #LD_SCR]
-        cbnz    x0, 16f
-        mov     x0, #LD_SCRATCH_BYTES
-        mov     x1, #0
-        bl      ld_alloc
+        bl      ld_scratch
         cbz     x0, .Lml_err_mem
-        str     x0, [x21, #LD_SCR]
-16:
         ldp     x9, x10, [x25, #ME_BYTES]       // bytes, M
-        udiv    x28, x9, x10                    // row stride
+        udiv    x28, x9, x10                    // row stride (at most 17408 bytes)
         mov     x20, #LD_SCRATCH_BYTES
-        udiv    x20, x20, x28                   // rows per piece (a row is at most 17408 bytes)
+        ldr     x9, [x25, #ME_FMT]
+        ldr     x11, [x25, #ME_RP]
+        cbz     x9, 151f
+        cbz     x11, 151f
+        lsr     x20, x20, #1                    // converted, then repacked: half the buffer each
+151:
+        udiv    x20, x20, x28
+        cbz     x11, 161f
         tst     x10, #3                         // the last group's padding rows are zero
         b.eq    161f
         ldr     x1, [x25, #ME_DBYTES]
@@ -642,41 +684,75 @@ model_load:
         mov     x1, x10
         bl      ld_zero
 161:
-        mov     x24, #0                         // row
+        mov     x24, #0
+        str     xzr, [sp, #L_SEG]
+16:
+        ldr     x9, [sp, #L_SEG]
+        ldr     x10, [x25, #ME_NSEG]
+        cmp     x9, x10
+        b.hs    175f
+        str     xzr, [sp, #L_SROW]
 17:
-        ldr     x9, [x25, #ME_M]
-        sub     x9, x9, x24
-        cmp     x9, x20
-        csel    x9, x9, x20, lo                 // rows of this piece
-        add     x10, x24, x9
-        str     x10, [sp, #-16]!                // (next row)
-        ldr     x0, [x25, #ME_OFF]
-        madd    x0, x24, x28, x0
-        mul     x1, x9, x28
+        ldr     x9, [sp, #L_SEG]
+        add     x11, x25, x9, lsl #4
+        ldp     x12, x13, [x11, #ME_SEG]        // file offset, rows of this run
+        ldr     x14, [sp, #L_SROW]
+        subs    x15, x13, x14
+        b.eq    173f
+        cmp     x15, x20
+        csel    x15, x15, x20, lo
+        str     x15, [sp, #L_CNT]
+        madd    x0, x14, x28, x12
+        mul     x1, x15, x28
         ldr     x2, [x21, #LD_SCR]
         bl      ld_read
-        cbnz    x0, 171f
+        cbnz    x0, .Lml_err_read
         ldr     x0, [x21, #LD_SCR]
+        ldr     x9, [x25, #ME_FMT]
+        cbz     x9, 172f
+        ldr     x10, [x25, #ME_RP]
+        cbnz    x10, 171f
+        madd    x1, x24, x28, x27               // plain kernel: rows straight into place
+        ldr     x2, [sp, #L_CNT]
+        ldr     x3, [x25, #ME_K]
+        bl      gg_q8_rows
+        b       174f
+171:
+        add     x1, x0, #(LD_SCRATCH_BYTES / 2)
+        ldr     x2, [sp, #L_CNT]
+        ldr     x3, [x25, #ME_K]
+        bl      gg_q8_rows
+        ldr     x0, [x21, #LD_SCR]
+        add     x0, x0, #(LD_SCRATCH_BYTES / 2)
+172:
         msub    x0, x24, x28, x0                // where row 0 would be
         mov     x1, x24
-        ldr     x2, [sp]
+        ldr     x9, [sp, #L_CNT]
+        add     x2, x24, x9
         ldr     x3, [x25, #ME_K]
         mov     x4, x27
         mov     x5, #0
         ldr     x9, [x25, #ME_RP]
         blr     x9
-        ldr     x24, [sp], #16
-        ldr     x9, [x25, #ME_M]
-        cmp     x24, x9
-        b.lo    17b
+174:
+        ldr     x9, [sp, #L_CNT]
+        add     x24, x24, x9
+        ldr     x10, [sp, #L_SROW]
+        add     x10, x10, x9
+        str     x10, [sp, #L_SROW]
+        b       17b
+173:
+        ldr     x9, [sp, #L_SEG]
+        add     x9, x9, #1
+        str     x9, [sp, #L_SEG]
+        b       16b
+175:
+        ldr     x9, [x25, #ME_RP]
+        cbz     x9, 18f
         mov     x0, x27                         // the kernel finds it under its own address
         mov     x1, x27
         bl      q8_tab_add
         cbnz    x0, .Lml_err_mem
-        b       18f
-171:
-        add     sp, sp, #16
-        b       .Lml_err_read
 18:
         ldr     x9, [x25, #ME_SLOT]
         str     x27, [x9]
@@ -727,7 +803,7 @@ model_load:
         ldp     x23, x24, [sp, #48]
         ldp     x25, x26, [sp, #64]
         ldp     x27, x28, [sp, #80]
-        ldp     x29, x30, [sp], #96
+        ldp     x29, x30, [sp], #128
         ret
         .size model_load, . - model_load
 
@@ -756,6 +832,7 @@ ld_add_mat:
         tst     w11, w3
         csel    w10, w10, wzr, ne
 1:
+        str     xzr, [x19, #ME_XROWS]
         stp     x0, xzr, [x19, #ME_OFF]
         stp     x1, x2, [x19, #ME_M]
         stp     x10, x4, [x19, #ME_TYPE]
@@ -767,6 +844,29 @@ ld_add_mat:
         cset    w11, ne
         lsr     x13, x2, x11
         add     x12, x12, x13
+        // The embedding takes up to LD_EMB_EXTRA rows of whatever follows it
+        // in the file along: the x86 engine, which maps the file, reads those
+        // bytes for a token id just past the vocabulary (--tokens), and the
+        // output for such ids stays the same. Ids past them get a zero row
+        // (transformer_forward) where a mapping would read on or fault.
+        cbnz    w3, 11f
+        ADDR    x13, g_ld
+        ldr     x13, [x13, #LD_SIZE]
+        subs    x13, x13, x0
+        b.lo    11f
+        udiv    x13, x13, x12                   // rows from the offset to the end of the file
+        subs    x13, x13, x1
+        b.lo    11f
+        mov     x14, #LD_EMB_EXTRA
+        cmp     x13, x14
+        csel    x13, x13, x14, lo
+        str     x13, [x19, #ME_XROWS]
+        add     x1, x1, x13
+        str     x1, [x19, #ME_M]
+11:
+        cbnz    w3, 12f
+        str     x1, [x9, #CTX_EMB_ROWS]
+12:
         mul     x12, x12, x1
         str     x12, [x19, #ME_BYTES]
         mov     x0, x1
@@ -779,6 +879,11 @@ ld_add_mat:
 2:
         stp     x1, x0, [x19, #ME_DBYTES]
         str     x2, [x19, #ME_THP]
+        mov     x9, #1                          // .asmbin rows, one run: all M rows at ME_OFF
+        stp     xzr, x9, [x19, #ME_FMT]
+        ldr     x9, [x19, #ME_OFF]
+        ldr     x10, [x19, #ME_M]
+        stp     x9, x10, [x19, #ME_SEG]
         ldr     x19, [sp, #16]
         ldp     x29, x30, [sp], #32
         ret
@@ -793,41 +898,45 @@ ld_sort_mats:
         ADDR    x9, g_ld
         ldr     x10, [x9, #LD_NMAT]
         ADDR    x11, ld_mats
+        ADDR    x14, ld_mat_tmp
         mov     x12, #1                         // entry to insert
 1:
         cmp     x12, x10
         b.hs    9f
         mov     x13, #ME_SIZE
         madd    x13, x12, x13, x11              // entry
-        ldp     x0, x1, [x13]
-        ldp     x2, x3, [x13, #16]
-        ldp     x4, x5, [x13, #32]
-        ldp     x6, x7, [x13, #48]
-        ldp     x14, x15, [x13, #64]
+        mov     x15, #0
+11:
+        ldr     x16, [x13, x15]
+        str     x16, [x14, x15]
+        add     x15, x15, #8
+        cmp     x15, #ME_SIZE
+        b.lo    11b
+        ldr     x0, [x14, #ME_OFF]
 2:
         cmp     x13, x11
         b.ls    3f
-        ldr     x16, [x13, #ME_OFF - ME_SIZE]
+        sub     x17, x13, #ME_SIZE
+        ldr     x16, [x17, #ME_OFF]
         cmp     x16, x0
         b.ls    3f
-        ldp     x16, x17, [x13, #-ME_SIZE]
-        stp     x16, x17, [x13]
-        ldp     x16, x17, [x13, #16 - ME_SIZE]
-        stp     x16, x17, [x13, #16]
-        ldp     x16, x17, [x13, #32 - ME_SIZE]
-        stp     x16, x17, [x13, #32]
-        ldp     x16, x17, [x13, #48 - ME_SIZE]
-        stp     x16, x17, [x13, #48]
-        ldp     x16, x17, [x13, #64 - ME_SIZE]
-        stp     x16, x17, [x13, #64]
-        sub     x13, x13, #ME_SIZE
+        mov     x15, #0
+21:
+        ldr     x16, [x17, x15]
+        str     x16, [x13, x15]
+        add     x15, x15, #8
+        cmp     x15, #ME_SIZE
+        b.lo    21b
+        mov     x13, x17
         b       2b
 3:
-        stp     x0, x1, [x13]
-        stp     x2, x3, [x13, #16]
-        stp     x4, x5, [x13, #32]
-        stp     x6, x7, [x13, #48]
-        stp     x14, x15, [x13, #64]
+        mov     x15, #0
+31:
+        ldr     x16, [x14, x15]
+        str     x16, [x13, x15]
+        add     x15, x15, #8
+        cmp     x15, #ME_SIZE
+        b.lo    31b
         add     x12, x12, #1
         b       1b
 9:
@@ -934,6 +1043,24 @@ ld_free:
         ret
         .size ld_free, . - ld_free
 
+// ld_scratch() -> x0 = the scratch buffer (allocated on first use), or 0
+        .type ld_scratch, %function
+ld_scratch:
+        ADDR    x9, g_ld
+        ldr     x0, [x9, #LD_SCR]
+        cbnz    x0, 1f
+        stp     x29, x30, [sp, #-16]!
+        mov     x29, sp
+        mov     x0, #LD_SCRATCH_BYTES
+        mov     x1, #0
+        bl      ld_alloc
+        ADDR    x9, g_ld
+        str     x0, [x9, #LD_SCR]
+        ldp     x29, x30, [sp], #16
+1:
+        ret
+        .size ld_scratch, . - ld_scratch
+
 // ld_free_scratch(): give the scratch buffer back
         .type ld_free_scratch, %function
 ld_free_scratch:
@@ -957,6 +1084,14 @@ ld_release:
         ADDR    x9, g_ld
         ldp     x0, x1, [x9, #LD_WBLK]
         stp     xzr, xzr, [x9, #LD_WBLK]
+        bl      ld_free
+        ADDR    x9, g_ld
+        ldp     x0, x1, [x9, #LD_TOKBLK]
+        stp     xzr, xzr, [x9, #LD_TOKBLK]
+        bl      ld_free
+        ADDR    x9, g_ld
+        ldp     x0, x1, [x9, #LD_TMP]
+        stp     xzr, xzr, [x9, #LD_TMP]
         bl      ld_free
         ldp     x29, x30, [sp], #16
         ret
@@ -1107,6 +1242,7 @@ g_ld:
 ld_linux_fd:
         .skip   8
         .balign 64
+        .global ld_layer_tab
 ld_layer_tab:                                   // CTX_LAYER_TAB of a loaded model
         .skip   MODEL_MAX_LAYERS * LT_STRIDE
 ld_desc:                                        // layer table of a v3 file
@@ -1115,3 +1251,7 @@ ld_mats:
         .skip   LD_MAX_MATS * ME_SIZE
 ld_items:
         .skip   LD_MAX_ITEMS * IT_SIZE
+ld_mat_tmp:
+        .skip   ME_SIZE
+ld_msg:                                         // an error line put together at run time
+        .skip   256
