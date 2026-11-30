@@ -68,6 +68,7 @@ Shapes, file sizes, format versions, export commands, load-time limits and memor
 - **x86-64 engine** (`01-qwen3-inference/`, `shared/`): upstream's engine, with a CPU feature check, a thread count that respects cgroup CPU quotas, load-time model checks and a Qwen3.5 build. See [docs/USAGE.md](docs/USAGE.md#x86-64-engine).
 - **Server** (`server/`): a Go HTTP front end for either engine, driving it through `--worker` mode: OpenAI-compatible chat completions with SSE streaming, `/healthz`, `/readyz`, `/metrics`. See [server/README.md](server/README.md).
 - **Images** (`Dockerfile`, `docker/`, `deploy/aws/`): one `Dockerfile` builds an `eval` image and a `server` image for linux/amd64 and linux/arm64, also as a single multi-arch tag; ECS task and service files are untested templates. See [docker/README.md](docker/README.md) and [deploy/aws/README.md](deploy/aws/README.md).
+- **Bare-metal image** (`aarch64/baremetal/`, `scripts/baremetal/`): a UEFI application of about 100 KB that boots an ARM64 machine straight into the same engine and serves the same API with no operating system; runs on AWS Graviton (ENA network driver) and under QEMU. See [docs/BAREMETAL.md](docs/BAREMETAL.md).
 
 The exporter (`scripts/export_weights.py`) is upstream's, extended for sharded checkpoints, streaming and Qwen3.5: [docs/MODELS.md](docs/MODELS.md#exporter).
 

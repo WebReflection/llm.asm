@@ -2145,3 +2145,45 @@ exits 0 (`tp_shutdown`, `model_free`). A write error on stdout exits 5.
   mutated, truncated, oversized and garbage frames that fails on any exit
   other than 0 or 5 (a signal shows as a negative status, also under qemu)
   or on a malformed response frame.
+
+## Bare-metal UEFI image (`aarch64/baremetal/`)
+
+User documentation, the engine interface and the test results are in
+`docs/BAREMETAL.md`. Internals:
+
+- `platform/efi.s`: PE32+ image linked as a PIE at address 0 (`link.ld`,
+  header in `pe.s`), relocates itself (R_AARCH64_RELATIVE), reads `LLM.CFG`
+  and the model through Loaded Image / Simple File System, then
+  ExitBootServices. Boot services are left so that cores, vectors and timing
+  belong to the image: no firmware timer or watchdog runs under the engine.
+- `platform/kernel.s`, `mmu.s`, `smp.s`: an identity map of the whole physical
+  address space replaces the firmware's (1 GiB blocks, 2 MiB where RAM and
+  devices share a GiB; RAM from the UEFI memory map, the rest device memory),
+  so device registers are reachable wherever they are. Only
+  EfiConventionalMemory is handed out (bump allocator). EL1 or EL2 as found.
+  Interrupts stay masked; everything is polled. Cores come from the MADT and
+  are started with PSCI CPU_ON (conduit from the FADT); a started core copies
+  the boot core's translation registers, runs one function at a time and
+  parks in WFE between them.
+- `platform/ena.s`: AWS ENA, written from the Linux headers and iPXE's
+  polled driver (sources named in the file): admin queue, async events
+  disabled, one TX and one RX queue. The TX queue is the first the device
+  accepts of: low-latency queue with 32 entries, with 256, host memory with
+  32, with 256. `smmu.s` installs a bypass entry when the IORT routes the card
+  through an enabled SMMUv3; `pci.s` places a BAR the firmware left
+  unassigned. `ena_mmio.s` holds the only code that touches the device, so
+  `tests/ena_mock.s` can stand in for it.
+- `platform/net.s`, `tcp.s`, `http.s`, `api.s`: the boot core runs the whole
+  network stack. While the engine generates, it polls the network once per
+  token through the request's poll callback; the other cores compute.
+- `engine/linux_abi.s`: the engine objects are linked unchanged and run as a
+  guest with SPSel = 0; `svc` traps to the platform, which serves the sixteen
+  system calls the engine makes (files are memory, `mmap` is the allocator,
+  `clone` puts a thread on its own core, `futex` is WFE/SEV on a global
+  sequence number). The guest's main thread and the platform switch stacks
+  when the guest blocks reading fd 0.
+- `engine/asmllm.s`: other end of the worker protocol; renders the chat
+  template of `server/template.go` into GENERATE frames, with Qwen3's token
+  ids or, for an `.asmbin` v3 model, the ids of its READY frame.
+- `platform/boot.s`: milliseconds since entry at each boot milestone and the
+  allocator's byte counts, on the console and at `GET /v1/internal/boot`.

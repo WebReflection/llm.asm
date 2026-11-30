@@ -28,6 +28,20 @@ Run as `make <target>`. On x86-64 they run the A64 binaries under `qemu-aarch64`
 | `test-bigfile` | a model file larger than 4 GiB (sparse) on the x86 engine, exact mode and every fast kernel |
 | `test-export` | the exporter on fabricated single-file and sharded checkpoints, byte-identical to upstream's exporter (Qwen3 and Qwen3.5) |
 
+## Bare-metal image
+
+Needs `qemu-system-aarch64`, AArch64 UEFI firmware (`qemu-efi-aarch64`), `mtools`, `dosfstools` and `gdisk`; Go for the HTTP comparison. Each test boots the image under QEMU (emulation: behaviour, not speed). See [BAREMETAL.md](BAREMETAL.md).
+
+| Target | Covers |
+|---|---|
+| `test-baremetal-console-a64` | console output of the image against the Linux binary's stdout, exact and fast builds, 1 and 4 cores, GICv2 / GICv3 / EL2; the 16550 console on a `pci-serial` card |
+| `test-baremetal-server-a64` | the image's HTTP API against `server/` driving the Linux binary, request by request; then the HTTP server alone (large and split bodies, parallel clients, a client that goes away, bearer token, boot figures) |
+| `test-baremetal-models-a64` | Q4_K, Q4_0 and Qwen3.5 models on the image: console output, and the HTTP comparison on the Qwen3.5 model |
+| `test-baremetal-echo-a64` | the model-free engine: platform, HTTP and the parallel-for pool without a model; answers larger than the TCP send buffer |
+| `test-baremetal-big-a64` | a synthetic model of Qwen3-0.6B's shape and size (644 MB) on the image |
+| `test-ena-a64` | the ENA driver linked against a device model (`aarch64/baremetal/tests/ena_mock.s`): admin commands, descriptors and rings checked against the reference layouts; runs under `qemu-aarch64` or natively |
+| `test-baremetal-a64` | all of the above except the 644 MB model |
+
 ## Q4 targets
 
 Synthetic Qwen3 models with Q4_0 and Q4_K tensors; the x86 reference is the default `build/asm-llm`. The Q4 kernel vectors and Q4 models are also part of `test-kernels-a64`, `test-e2e-a64`, `test-fast-a64`, `test-rt-a64`, `test-worker-a64` and `test-export`.

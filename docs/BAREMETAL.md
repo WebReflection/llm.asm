@@ -1,0 +1,390 @@
+# Bare-metal UEFI image (ARM64)
+
+`aarch64/baremetal/` builds `BOOTAA64.EFI`: a UEFI application of about
+100 KB that boots an ARM64 machine straight into the inference server. There
+is no operating system under it: no Linux, no libc, A64 assembly only (GNU as
+or clang). It serves the same chat-completions API as `server/`, with the
+same engine objects as the Linux binary and the same output.
+
+It runs on AWS Graviton (c7g: 4 and 64 vCPU) and under QEMU. What was checked
+where: [Verified on hardware](#verified-on-hardware),
+[Verified under QEMU](#verified-under-qemu),
+[Not tested and limits](#not-tested-and-limits).
+
+    platform/   model-agnostic: UEFI entry and file loading, page tables,
+                memory, serial console, ACPI, cores (PSCI) and a parallel-for
+                pool, clock, network card interface and drivers (ENA,
+                virtio-net), ARP/IPv4/ICMP/DHCP, TCP, HTTP server,
+                chat-completions API, console prompt loop
+    engine/     what answers a request; one engine is linked in
+                  asmllm.s + linux_abi.s   the engine of aarch64/*.s, unchanged
+                  echo.s                   no model; platform test
+
+## Build and boot under QEMU
+
+Needs `binutils-aarch64-linux-gnu`, `qemu-system-arm`, `qemu-efi-aarch64`,
+`mtools`, `dosfstools`, `gdisk` (on an aarch64 host: the native binutils).
+
+    make baremetal-a64 [A64_EXACT=1]                  # build/a64/bm/asmllm-{fast,exact}/BOOTAA64.EFI
+    make baremetal-a64 BM_ENGINE=echo                 # build/a64/bm/echo/BOOTAA64.EFI
+    make baremetal-image-a64 MODEL=x.asmbin [BM_CFG=file]   # .../disk.img
+    make baremetal-run-a64 MODEL=x.asmbin [BM_SMP=4 BM_RAM=2G BM_PORT=8080]
+
+`baremetal-run-a64` starts `qemu-system-aarch64 -M virt -cpu max` with the
+image on an NVMe disk and a virtio-net card (user networking, host port
+`BM_PORT` forwarded to the guest's 8080); the serial console is on stdio.
+The API is then on `127.0.0.1:BM_PORT`, path `/v1/chat/completions`.
+Platform objects are assembled once; `BM_ENGINE` picks the engine at link
+time.
+
+The disk image is GPT with one FAT32 EFI system partition:
+
+    \EFI\BOOT\BOOTAA64.EFI
+    \LLM.CFG
+    \MODEL.BIN            the model (any name; see model=)
+
+Models: any `.asmbin` the ARM64 engine reads. Qwen3 with Q8_0, Q4_0 and Q4_K
+weights and Qwen3.5 (`.asmbin` v3) run in the same image; the chat template
+ids of a v3 model come from the engine.
+
+Boot sequence: UEFI loads the image; it reads `LLM.CFG` and the model with
+the firmware's file protocols (no disk driver of its own), leaves boot
+services, builds its own identity map, finds the console (ACPI SPCR), the
+cores (MADT, PSCI) and the network card, starts the engine, then serves HTTP.
+With no usable network card, or one that does not start, it says why and runs
+a prompt loop on the serial console instead.
+
+Before leaving boot services it prints, through the firmware's console, what
+the ACPI tables say (SPCR UART type and address, MCFG, IORT), so that output
+exists even if the platform's own console does not come up.
+
+## LLM.CFG
+
+`key=value` lines, `#` comments. All keys are optional.
+
+| key | default | |
+|---|---|---|
+| `mode` | `server` | `server` or `console` |
+| `model` | `MODEL.BIN` | payload file in the volume root |
+| `threads` | engine's choice | the engine picks usable cores minus one, at most 32 |
+| `ctx` | engine's choice | context length |
+| `port` | 8080 | HTTP listen port |
+| `token` | none | require `Authorization: Bearer <token>` on `/v1/*` |
+| `name` | engine's id | model id reported by the API |
+| `max_tokens` | 512 (console: 128) | completion length when the request has none |
+| `prompt` | | console mode: answer this prompt once, then exit |
+| `engine` | | passed to the engine untouched (asmllm: extra CLI words, e.g. `--kernel il16sdot`) |
+| `ip`, `gw` | DHCP | static `a.b.c.d/len` and gateway |
+| `onexit` | `poweroff` | `poweroff`, `reboot` or `halt` when the engine exits or faults |
+| `trace` | 0 | 1: list the PCI devices and print every step of network bring-up (registers, admin commands in full, DHCP messages) |
+| `uart` | from the SPCR | console override: `pl011:ADDR`, `8250:ADDR` (byte registers), `8250w:ADDR` (32-bit registers), `pciserial:IOBASE` (16550 PCI card; QEMU test) |
+
+HTTP routes: `GET /healthz`, `GET /readyz`, `GET /v1/models`,
+`POST /v1/chat/completions` (JSON or `"stream": true` server-sent events;
+same request fields and answers as `server/`), `GET /v1/internal/boot`.
+Nothing else listens; ICMP echo is answered.
+
+### Boot timings and memory
+
+The image counts milliseconds from its entry point (generic timer) and
+prints them when it starts listening and after the first request:
+
+    boot ms since entry: model_loaded 27 exit_boot_services 28 platform_up 88 engine_ready 93 nic_up 97 address_bound 106 listening 109
+    model read: 758 MiB/s through the firmware
+    memory bytes: payload 20681472, page tables 2101248, engine 3014656, in use besides the payload 14852096, free 996446208
+    first request ms since entry: received 406, first token 426, done 452
+
+(The example is a QEMU run with a 20 MB model; emulated time means nothing.)
+`GET /v1/internal/boot` returns the same figures as JSON (`boot_ms`,
+`uptime_ms`, `model_read_bytes_per_s`, `memory_bytes`, `cpus`, `threads`),
+behind the bearer token like the rest of `/v1/`. Time before the image's
+entry (firmware, instance provisioning) is not in these numbers. "engine"
+memory includes the engine's own copy of the weights in its kernel layout,
+about the size of the model.
+
+The model is read with the firmware's file protocol in 8 MiB pieces. If that
+read dominates a boot, the options are larger pieces, the Block I/O protocol,
+or reading after ExitBootServices with an NVMe driver of the image's own;
+none of these is built.
+
+## Engine interface
+
+Three functions, AAPCS64 (arguments x0.., result x0, x19-x28 and the low
+halves of v8-v15 preserved, x18 never touched). They are called on the boot
+core, one call at a time, with interrupts masked. Structure offsets are the
+`ENV_*`, `EI_*`, `GR_*`, `MSG_*` constants of `platform/bm.inc`.
+
+**`engine_init(env) -> 0 or negative`**, once, before anything else.
+
+| field | meaning |
+|---|---|
+| `ENV_PAYLOAD`, `ENV_PAYLOAD_LEN` | the `model=` file, whole, in memory (0, 0 if the file is absent) |
+| `ENV_NAME` | its file name |
+| `ENV_THREADS` | `threads=`, 0 = the engine's choice |
+| `ENV_CTX` | `ctx=`, 0 = the engine's choice |
+| `ENV_OPTIONS` | the `engine=` string or 0; meaning is the engine's |
+
+**`engine_info(info)`** fills `EI_NAME` (model id for the API,
+NUL-terminated), `EI_CTX`, `EI_MAX_TOKENS` (largest completion), `EI_THREADS`.
+
+**`engine_generate(req) -> GEN_OK | GEN_BAD_REQUEST | GEN_TOO_LONG | negative`**
+(negative: the engine cannot continue).
+
+| field | in/out | meaning |
+|---|---|---|
+| `GR_NMSG`, `GR_MSGS` | in | chat messages, `MSG_SIZE` bytes each: `MSG_ROLE` (`ROLE_SYSTEM`, `ROLE_USER`, `ROLE_ASSISTANT`), `MSG_TEXT`, `MSG_LEN` (UTF-8, not terminated) |
+| `GR_MAX_TOKENS` | in | 1 .. `EI_MAX_TOKENS` |
+| `GR_TEMP`, `GR_TOP_P` | in | float32; temperature 0 = greedy |
+| `GR_SEED` | in | sampler seed |
+| `GR_FLAGS` | in | `GRF_THINK`: reasoning on |
+| `GR_EMIT`, `GR_CTX` | in | `emit(ctx, bytes, n)` for each piece of output, as soon as it exists; nonzero return = stop |
+| `GR_POLL` | in | `poll(ctx)`, or 0. Call it between pieces of work (at least once per token): it keeps the network alive and returns nonzero when the request should be cancelled |
+| `GR_STOP` | out | `GS_STOP`, `GS_LENGTH`, `GS_CANCELLED` |
+| `GR_NPROMPT`, `GR_NGEN` | out | token counts for `usage` |
+| `GR_PREFILL_NS`, `GR_DECODE_NS` | out | timings |
+| `GR_ERRMSG` | out | text for `GEN_BAD_REQUEST`, or 0 |
+
+The messages are the conversation as the client sent it. Templating,
+tokenization, sampling and what a "token" is belong to the engine. Output
+bytes need not end on UTF-8 boundaries; the HTTP layer holds back incomplete
+sequences.
+
+## Platform services an engine may call
+
+| function | |
+|---|---|
+| `plat_alloc(bytes) -> block or 0` | zeroed, page aligned (2 MiB aligned from 2 MiB up) |
+| `plat_free(block, bytes)` | returns memory only if it was the latest allocation |
+| `plat_clock_ns()`, `plat_unix_time()` | monotonic time, wall clock |
+| `plat_ncpus()` | usable cores |
+| `plat_parallel_for(fn, arg, n)` | `fn(arg, i, worker)` for i in 0..n-1 on all free cores and the caller |
+| `plat_cpu_start(fn, arg) -> cpu or -1` | run one function on a free core; `plat_cpu_park()` |
+| `plat_event_seq()`, `plat_event_wait(seq)`, `plat_event_wake()` | sleep until signalled (WFE / SEV) |
+| `plat_set_trap_hook(fn)`, `plat_frame_resume(frame)` | for engines that run guest code (SVC traps) |
+| `kputs`, `kwrite`, `kputu`, `kputx` | serial console |
+
+## The two platforms of the asm-llm engine
+
+The engine in `aarch64/*.s` is a Linux program: argv on the stack, sixteen
+system calls made with `svc #0`, and in `--worker` mode a framed protocol on
+fd 0/1 (aarch64/DESIGN.md, "Worker mode"). That triple is its platform
+interface, and both platforms provide it to the same object files:
+
+| | Linux | bare metal |
+|---|---|---|
+| process start, system calls | the kernel | `engine/linux_abi.s`: `svc` traps served from `plat_*` (files in memory, `mmap` = `plat_alloc`, `clone` = one core per thread, `futex` = WFE/SEV) |
+| other end of the worker protocol | `server/` (Go) | `engine/asmllm.s`: chat template (Qwen3 ids, or a v3 model's own), GENERATE/TOKEN/DONE frames |
+| HTTP | `server/` (Go) | `platform/http.s`, `api.s` |
+
+No engine source was changed for this, so the Linux binaries are bit-for-bit
+what they were. `linux_abi.s` has no model knowledge either: it is "run a
+static Linux AArch64 program as the engine" and is reusable by any engine
+built the same way.
+
+## Adding another model
+
+- **A model the ARM64 engine reads** needs nothing: put the `.asmbin` on the
+  image. Qwen3 (Q8_0, Q4_0, Q4_K) and Qwen3.5 are that case.
+- **Another engine of the same program shape** (a Linux binary with a
+  `--worker` mode): link its objects instead of `aarch64/*.o`; `linux_abi.s`
+  is unchanged. If its chat template differs in more than token ids, copy
+  `engine/asmllm.s` and change `engine_generate`. Add `BM_ENG_<name>` and the
+  name to the `BM_IMAGE_RULES` list in the Makefile. A system call that
+  `la_trap` does not serve returns `-ENOSYS`; add the case there.
+- **A native engine** (no Linux shape, or not an LLM at all): write
+  `engine/<name>.s` with the three functions on top of `plat_*`, as
+  `engine/echo.s` does in about 150 lines, and add the same two Makefile
+  lines. The HTTP API stays chat-completions shaped; a payload with another
+  API replaces `platform/api.s`, not the layers under it.
+
+## Adding a network card or cloud
+
+A driver is four entries (`platform/nic.s`): `probe()`, `tx(frame, len)`,
+`rx(buffer) -> len`, and the MAC, all polled. Write `platform/<card>.s`, add
+one line to `nic_drivers` and the file to `BM_PLAT_SRC`. `platform/pci.s`
+finds a PCI device and its BARs; `smmu.s` handles an SMMUv3 in front of it.
+DHCP, TCP and HTTP are unchanged.
+
+| cloud | card | state |
+|---|---|---|
+| AWS | ENA | `platform/ena.s`; runs on c7g |
+| QEMU, KVM hosts | virtio-net (modern PCI) | `platform/virtio_net.s` |
+| Google Cloud (Arm machine types take gVNIC; virtio-net is not offered there) | gVNIC | not written |
+| Azure | netvsc on VMBus (MANA is the accelerated path beside it) | not written; also needs VMBus device discovery |
+
+## AWS
+
+What the image finds on a Graviton instance (c7g.xlarge and c7g.16xlarge):
+
+| | QEMU virt | EC2 c7g |
+|---|---|---|
+| boot | UEFI (AAVMF) | UEFI, the default boot mode on Graviton |
+| disk | NVMe, read through the firmware | EBS as NVMe, read through the firmware |
+| console | PL011 named by the SPCR | 16550 with byte registers at 0x90a0000 (SPCR interface type 0) |
+| exception level | EL1; EL2 with `virtualization=on` | EL1 (`.metal` types are not tried) |
+| cores | PSCI, conduit from the FADT | PSCI, conduit from the FADT; 4 and 64 cores started |
+| interrupt controller | GICv2 or GICv3; unused | unused: everything is polled |
+| PCI | ECAM from the MCFG table | ECAM at 0x20000000 from the MCFG table |
+| network | virtio-net | ENA 1d0f:ec20 at 00:05.0, both BARs assigned by the firmware |
+| IOMMU | none, or SMMUv3 disabled | IORT present, no SMMU in front of the ENA function |
+| TX queue | | low-latency queue, 32 entries (the first of: LLQ 32, LLQ 256, host memory 32, host memory 256) |
+| firmware network stack | present after `ConnectController` on every handle | absent (`SNP no, TCP4 no`); the image does not use it |
+| model file | 20 MB and 644 MB synthetic | Qwen3-0.6B Q8_0, 643 MB; any file under 4 GiB (FAT32) |
+
+The ENA driver is written from the Linux headers and iPXE's polled driver
+(sources named in `platform/ena.s`). Two paths in it have not met hardware
+that needs them: placing a BAR the firmware left unassigned, and the SMMU
+bypass entry.
+
+### EC2 scripts (`scripts/baremetal/`)
+
+Run from a workstation with the AWS CLI; defaults in `config.sh` (profile,
+region, bucket, `MODEL_KEY` of the `.asmbin` in the bucket, `LAUNCH` script
+for helper instances). Ids of what exists are kept in `.state/`, results in
+`out/`.
+
+    cd scripts/baremetal
+    MODEL_KEY=in/<model>.asmbin ./1-upload-source.sh   # git archive HEAD + LLM.CFG (trace=1, random token) to S3
+    MODEL_KEY=in/<model>.asmbin ./2-make-ami.sh        # helper builds, writes an EBS volume; snapshot; AMI
+    ./3-launch.sh c7g.xlarge                           # instance from the AMI, port 8080 open to this address only
+    ./4-console.sh 10                                  # poll the serial console into out/console-<id>.txt
+    ./5-http-test.sh                                   # /healthz, /v1/models, chat (plain and streamed)
+    ./6-cleanup.sh                                     # terminate, deregister, delete snapshots / volume / group
+
+- `2-make-ami.sh` starts an arm64 Amazon Linux 2023 helper with
+  `helper-userdata.sh` as user data (through `$LAUNCH TYPE arm64 FILE`, or
+  `HELPER_ID=` for one started by hand). The helper needs S3 read and write
+  on the bucket; all EC2 calls are made from the workstation. On the helper:
+  build the image natively, run the ENA model test, record what the Linux
+  binary prints for `PROMPT` / `MAX_TOKENS` with the same model
+  (`expected.txt`), build `disk.img`, `dd` it to the volume the script
+  attaches.
+- `5-http-test.sh` passes only if the completion's content equals
+  `expected.txt` byte for byte.
+- The image has no SSH and no key pair. A power-off inside the instance
+  terminates it (`--instance-initiated-shutdown-behavior terminate`).
+  `6-cleanup.sh --keep-ami` keeps the AMI for another `3-launch.sh`.
+
+Measurements (written; not yet run on AWS):
+
+    ./7-coldstart.sh c7g.xlarge 3        # bare-metal AMI: launch, restart, 256-token requests
+    ./8-linux-baseline.sh c7g.xlarge 3   # the same for Amazon Linux 2023 + server/ + the same engine and model
+
+- `7-coldstart.sh` (`coldstart.py`): N fresh launches timed from
+  `run-instances` to state `running`, to the first 200 from `/healthz` and
+  to the first completed chat completion (polled every 150 ms; the time to
+  `running` is a column of its own, so provisioning is not counted as boot).
+  Then N stop / start cycles of one instance, timed the same way from
+  `start-instances`. The image does not handle the ACPI power button, so the
+  stop is forced. Then N requests of 256 generated tokens, and the image's
+  own figures from `/v1/internal/boot`.
+- `8-linux-baseline.sh`: a helper instance installs the Go server, the
+  Linux engine and the model as a systemd service enabled at boot
+  (`linux-userdata.sh`); an AMI is made from it, so the measured boots
+  install nothing. Same launch / restart / request timings on the same
+  instance type. The thread count is the engine's own rule on both sides
+  (usable cores minus one, at most 32) and is recorded for both. Memory:
+  `MemTotal - MemAvailable` of the whole system and the resident size of the
+  two processes, read from a small service on port 8081, next to what the
+  bare-metal image reports. The first boot of a launch from the baked AMI
+  includes cloud-init's first-boot work, as for any AMI; a restart does not.
+- Both append to `out/coldstart.csv`; `summary.py` prints medians,
+  `memory.py` the memory comparison. Everything the two scripts start is
+  terminated and the baked AMI and its snapshots are deleted before they
+  return; `6-cleanup.sh` removes anything an interrupted run leaves.
+- `coldstart.py url` and `bench` have been run against a QEMU guest.
+
+Cost, at on-demand prices of about $0.15/h (c7g.xlarge), $2.3/h
+(c7g.16xlarge) and $0.07/h (c7g.large helper), from memory, not looked up:
+
+| run | c7g.xlarge | c7g.16xlarge |
+|---|---|---|
+| AMI build and one test round (scripts 1 to 6) | under $0.10 | about $0.40 |
+| `7-coldstart.sh TYPE 3` (about 20 instance-minutes) | about $0.05 | about $0.80 |
+| `8-linux-baseline.sh TYPE 3` (helper 15 minutes, then about 20 instance-minutes) | about $0.07 | about $0.80 |
+
+What the console shows, in order, and what a stop at each point means:
+
+| last line seen | meaning |
+|---|---|
+| nothing | the AMI did not boot: boot mode, GPT or ESP |
+| `acpi: SPCR ...`, `leaving boot services`, then nothing | the platform console does not work: compare the SPCR line with `platform/console.s`; `uart=8250:ADDR` or `8250w:ADDR` in `LLM.CFG` overrides it |
+| `platform: EL1, N cpus, ...` | console, page tables and core discovery work |
+| `engine: ..., threads N` | cores started (PSCI) and the model loaded |
+| `pci: ...` lines | what the bus holds; the ENA function is `1d0f:ec20` or `ec21` |
+| `smmu: ...` | whether an SMMU is in front of the card and what was done |
+| `ena: admin command refused, status N`, then two hex lines | the command and the device's completion, 64 bytes each; the image then says `no network: serial console` |
+| `ena: up ...`, `dhcp: ...`, `net: address ...` | the card sends and receives |
+| `http: listening on A.B.C.D:8080`, `boot ms since entry: ...` | ready |
+
+## Verified on hardware
+
+AWS, us-west-2, 2026-11-30, real Qwen3-0.6B Q8_0 weights (643 MB), AMI built
+by `scripts/baremetal/` from commit c2b747b (the ENA driver as it is here).
+Timings are single requests from a workstation over the internet, end to
+end: rough figures, not benchmarks.
+
+| | c7g.xlarge (Graviton3, 4 vCPU) | c7g.16xlarge (Graviton3, 64 vCPU) |
+|---|---|---|
+| Boot to the engine | EL1, 4 cores, 7380 MiB free, 3 engine threads | EL1, 64 cores, 128340 MiB free, 32 engine threads |
+| Console | 16550 at the SPCR's address | same |
+| ENA | low-latency TX queue of 32 entries on the first try; RX queue; DHCP | same |
+| `5-http-test.sh`: `/healthz`; `/v1/models` 401 without the token, 200 with it; chat completion equal to the Linux binary's answer byte for byte (25 prompt + 48 completion tokens); streamed completion ending in `[DONE]` | pass | pass |
+| One request, end to end | 25 prompt + 63 completion tokens in 0.86 s (2 requests) | 22 prompt + 256 completion tokens in 1.10 s (3 requests) |
+
+A first boot of an earlier commit (61477ab) on c7g.xlarge reached the engine
+and the console prompt without a network: the device refused the TX queue.
+The driver sent placement policy 2 in CREATE_SQ where a queue in device
+memory needs 3.
+
+## Verified under QEMU
+
+`qemu-system-aarch64` 8.2 (TCG) with AAVMF 2024.02, synthetic models
+(`make test-baremetal-a64` and the targets in
+[TESTING.md](TESTING.md#bare-metal-image)). TCG is emulation: none of this
+measures speed.
+
+| | result |
+|---|---|
+| Console output against the Linux binary, exact and fast builds, 2 Qwen3 Q8 models x 3 prompts x {1, 4} cores x {GICv2, GICv3, EL2} | 36 boots per build, generated bytes identical |
+| The same for Q4_K and Q4_0 weights and for Qwen3.5 (`.asmbin` v3), fast build, 1 and 4 cores; Q4_K and Qwen3.5 also on the exact build | identical |
+| HTTP against `server/` driving the Linux binary (fast build, 4 cores), on a Qwen3 model and on a Qwen3.5 model: 36 chat requests (plain, streamed, sampling, history, system role, content parts, escapes, thinking, refusals) and the other routes | same status, content, finish reason, usage, error type / code / param |
+| HTTP server alone: 200 kB body, oversized body, request in 7-byte pieces, 6 clients at once, client gone mid-stream, idle connection, curl with `Expect: 100-continue`, curl streaming, bearer token, static address, `/v1/internal/boot` | pass |
+| `BM_ENGINE=echo`, 4 cores: parallel-for pool, 119 kB answer, 1.5 MB event stream | pass |
+| 16550 console code on a QEMU `pci-serial` card | same bytes as the Linux binary |
+| Synthetic model of Qwen3-0.6B's shape and size (644 MB; 664 MB disk image, 3 GiB guest, 2 cores) | identical to the Linux binary |
+| ENA driver against a device model (`make test-ena-a64`): every admin command, TX / RX / LLQ descriptor and ring step decoded with layouts transcribed from the Linux headers; the model refuses malformed queue creations and drives each rung of the TX queue ladder | pass in 4 modes |
+| IORT lookup of the SMMU in front of a PCI function (`-M virt,iommu=smmuv3`) | finds it; SMMU disabled there, so no bypass is written |
+| Console fallback without a network card, prompt loop with typed input | works |
+| Linux build: engine sources untouched; `build/a64/exact` and `fast` binaries identical to a build of the parent commit; `test-e2e-a64` (381 cases), `test-fast-e2e-a64` (380 cases) | pass |
+| Sources assemble with clang | yes |
+
+## Not tested and limits
+
+- Graviton generations other than Graviton3 (c6g, c8g, c9g); `.metal`
+  instance types (EL2 runs under QEMU only); instance types with an SMMU in
+  front of the ENA or with unassigned BARs.
+- Sustained load, long uptimes, many clients. Requests are answered one at a
+  time; a request behind a long one waits without being told; at most 8
+  connections are open at once; one request per connection.
+- No TLS. The bearer token crosses the network in clear text; put the
+  instance behind a load balancer or in a private subnet.
+- TCP has no congestion control, no out-of-order reassembly and no window
+  scaling; packet loss and reordering are untested beyond what the EC2 runs
+  met. DHCP renewal has not been observed (it comes at half the lease).
+- A model file must be under 4 GiB (FAT32): Qwen3-4B Q8_0 does not fit as
+  one file.
+- Real weights on the image: Qwen3-0.6B Q8_0 only. Q4 and Qwen3.5 run under
+  QEMU on synthetic models.
+- Cold-start and Linux-baseline measurements (`7-coldstart.sh`,
+  `8-linux-baseline.sh`) have not been run on AWS.
+- Other clouds: no gVNIC (Google) and no VMBus / netvsc (Azure) driver.
+- More than 64 cores are not used (`MAX_CPUS`, and the engine's 64-thread
+  pool).
+- Page tables are one identity map, read/write/execute for RAM: no W^X, no
+  guard pages. Memory the engine gives back is reused only in stack order.
+- The ACPI power button is not handled: an EC2 stop has to be forced.
+- Differences from `server/`: no `/metrics`, no queue-full answer; the error
+  `param` for a bad content part names the message, not the part; invalid
+  UTF-8 inside a JSON string is passed through.
+- Console mode keeps no conversation history.

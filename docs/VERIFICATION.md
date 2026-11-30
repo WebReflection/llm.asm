@@ -162,6 +162,20 @@ Commit 871f81b, built on each instance; c6g / c7g / c8g / c9g `.16xlarge`, 2026-
 | Round 18: the Graviton5 speed sweep repeated with every llama.cpp run under `numactl --interleave=all`, threads 8 to 64, same source, files and llama.cpp builds; kernel agreement and stdout hashes as above | Graviton5 (one c9g.16xlarge) | 2026-11-30 | [BENCHMARKS.md](BENCHMARKS.md#graviton5-with-llamacpp-interleaved); no kernel disagreement, the same hashes as in the round above |
 | Q4 kernel table after the change of the Graviton5 threshold from 4 to 8 threads: `check-a64-clang`, `test-kernels-a64`, `test-rt-a64`, `test-q4-a64`, `test-rt-plant-a64`, `test-q4-plant-a64`, `test-v3-cross` | development host only | 2026-11-30 | pass |
 
+## Bare-metal image
+
+The UEFI image of [BAREMETAL.md](BAREMETAL.md), which has the full tables. AMI built by `scripts/baremetal/` from commit c2b747b with real Qwen3-0.6B Q8_0 weights; AWS us-west-2.
+
+| Check | Where | Date | Result |
+|---|---|---|---|
+| Boot with no operating system to the engine: UEFI load of the 643 MB model, console, cores by PSCI, ENA network card, DHCP, HTTP listening | c7g.xlarge (4 vCPU), c7g.16xlarge (64 vCPU) | 2026-11-30 | 4 cores / 3 engine threads; 64 cores / 32 engine threads |
+| `scripts/baremetal/5-http-test.sh`: `/healthz`, `/v1/models` with and without the bearer token, a chat completion compared byte for byte with the Linux binary's answer for the same model and prompt (25 prompt + 48 completion tokens), a streamed completion | c7g.xlarge, c7g.16xlarge | 2026-11-30 | pass on both |
+| One request timed end to end from a workstation over the internet (rough, not a benchmark) | c7g.xlarge; c7g.16xlarge | 2026-11-30 | 25 + 63 tokens in 0.86 s; 22 + 256 tokens in 1.10 s |
+| The same image under QEMU: console output and HTTP answers against the Linux binary, Qwen3 Q8 / Q4 and Qwen3.5 synthetic models, 1 and 4 cores, EL1 and EL2; ENA driver against a device model (`make test-baremetal-a64`, `test-baremetal-big-a64`) | development host | 2026-11-30 | pass |
+| Linux binaries with the bare-metal sources in the tree | development host | 2026-11-30 | `build/a64/exact` and `fast` identical to a build of the parent commit |
+
+The first boot on c7g.xlarge, of an earlier commit, stopped at the network card: the ENA driver sent placement policy 2 for the TX queue where a queue in device memory needs 3, and the device model used for testing had accepted it. The model now refuses it.
+
 ## Not tested
 
 Deployment and platforms:
@@ -170,6 +184,13 @@ Deployment and platforms:
 - Real pre-AVX2 x86 hardware: the CPU check was only exercised under qemu.
 - The amd64 image under x86 emulation on Apple silicon: with Docker Desktop the engine dies with SIGSEGV there. It runs on real x86.
 - Assemblers other than those used here: GNU binutils 2.41 and 2.42 and clang 18 for A64, nasm 2.16 for x86, and the Debian bookworm packages the Dockerfile installs.
+
+Bare-metal image (the full list is in [BAREMETAL.md](BAREMETAL.md#not-tested-and-limits)):
+
+- Graviton generations other than Graviton3, `.metal` types, other clouds' network cards.
+- Sustained load; more than 8 connections; packet loss.
+- Real Q4 and Qwen3.5 weights on the image (synthetic models under QEMU only).
+- Cold-start and Linux-baseline measurements: scripted, not run.
 
 Threads, quotas and NUMA:
 
