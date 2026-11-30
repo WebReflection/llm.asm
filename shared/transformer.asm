@@ -235,7 +235,11 @@ model_init:
 %ifndef QWEN35
     ; Verify header magic and version:
     ;   v1 = Q8_0 + fp32 scales, v2 = Q8_0 + fp16 scales,
-    ;   v3 = v2 + Q4 tensors (HDR_FLAG_Q4_LAYERS / HDR_FLAG_Q4_EMBED; FAST_Q8=1 only)
+    ;   v4 = v2 + Q4 tensors (HDR_FLAG_Q4_LAYERS / HDR_FLAG_Q4_EMBED, projection
+    ;        mask at 120; FAST_Q8=1 only). In these three offset 112 is the place
+    ;        of an untied output head and must be 0.
+    ;   v3 with a layer stride = the Q4 files this tree wrote before version 4:
+    ;        the v4 fields with the projection mask at 112.
     cmp     dword [r15 + HDR_MAGIC], ASMBIN_MAGIC
     jne     .err_bad_hdr
     xor     r8d, r8d                    ; q4_layers = 0
@@ -243,12 +247,26 @@ model_init:
     xor     r11d, r11d                  ; q4_type   = 0
     mov     eax, [r15 + HDR_VERSION]
     cmp     eax, ASMBIN_VERSION
-    je      .ver_ok
-    cmp     eax, ASMBIN_VERSION_V2
-    je      .ver_ok
-%if Q4_ON
+    jb      .err_bad_hdr
+    cmp     eax, ASMBIN_VERSION_V4
+    ja      .err_bad_hdr
+    mov     r10d, HDR_Q4_MASK_V3        ; where the projection mask is
     cmp     eax, ASMBIN_VERSION_V3
-    jne     .err_bad_hdr
+    je      .ver_v3
+    lea     rax, [rel me_untied]
+    cmp     qword [r15 + HDR_OFF_LM_HEAD], 0
+    jne     .err_shape
+    mov     eax, [r15 + HDR_VERSION]
+    cmp     eax, ASMBIN_VERSION_V4
+    jne     .ver_ok
+%if Q4_ON
+    mov     r10d, HDR_Q4_MASK
+    jmp     .ver_q4
+%else
+    jmp     .err_bad_hdr
+%endif
+.ver_v3:
+%if Q4_ON
     ; version 3 is also the Qwen3.5 layout (256-byte header, layer table,
     ; layer_stride == 0): that one needs the qwen35 build
     lea     rax, [rel me_v3_q35]
@@ -257,7 +275,7 @@ model_init:
     lea     rax, [rel me_v3_q4tab]
     cmp     qword [r15 + HDR_OFF_TOKENIZER], 256
     jae     .err_shape
-    mov     eax, ASMBIN_VERSION_V3
+.ver_q4:
     mov     edx, [r15 + HDR_FLAGS]
     test    edx, HDR_FLAG_FP16_SCALES
     jz      .err_bad_hdr                ; Q4_0 always uses fp16 block scales
@@ -270,7 +288,7 @@ model_init:
 .q4_type:
     test    edx, HDR_FLAG_Q4_LAYERS
     jz      .ver_ok
-    mov     ecx, [r15 + HDR_Q4_MASK]    ; per-projection Q4_0 mask (q,k,v,o,gate,up,down)
+    mov     ecx, [r15 + r10]            ; per-projection Q4 mask (q,k,v,o,gate,up,down)
     and     ecx, 0x7F
     jnz     .q4_mask_ok
     mov     ecx, 0x7F                   ; 0 = all seven

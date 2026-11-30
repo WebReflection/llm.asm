@@ -51,8 +51,9 @@
 %else
 %define ASMBIN_VERSION      1
 %define ASMBIN_VERSION_V2   2
-%define ASMBIN_VERSION_V3   3           ; v2 + Q4 tensors (see HDR_FLAG_Q4_*); layer_stride != 0
+%define ASMBIN_VERSION_V3   3           ; the earlier Q4 files (as v4, mask at 112); layer_stride != 0
 %endif
+%define ASMBIN_VERSION_V4   4           ; v2 + Q4 tensors (see HDR_FLAG_Q4_*)
 ; Two layouts carry version 3. Qwen3.5 (the QWEN35 build): 256-byte header,
 ; layer table, HDR_LAYER_STRIDE == 0. Q4 (the default build): the 128-byte v2
 ; header with Q4 flags, HDR_LAYER_STRIDE != 0. Each build rejects the other.
@@ -119,8 +120,11 @@
 ; 216..255 reserved (zero)
 %endif
 %ifndef QWEN35
-%define HDR_Q4_MASK         112         ; Q4 v3 u32: bit i = projection i (q,k,v,o,gate,up,down)
+%define HDR_OFF_LM_HEAD     112         ; v1, v2, v4 uint64: untied output head, 0 = tied (refused otherwise)
+%define HDR_Q4_MASK         120         ; v4 u32: bit i = projection i (q,k,v,o,gate,up,down)
                                         ; is Q4; 0 = all seven (if HDR_FLAG_Q4_LAYERS)
+                                        ; bytes 124..127 reserved
+%define HDR_Q4_MASK_V3      112         ; the same in a version 3 file with Q4 tensors
 %endif
 
 %ifdef QWEN35

@@ -49,9 +49,10 @@
 .equ HDR_FLAG_TIED_EMB,     1
 .equ HDR_FLAG_QK_NORM,      2
 .equ HDR_FLAG_FP16_SCALES,  4
-.equ HDR_FLAG_Q4_LAYERS,    8           // v3: per-layer projections are Q4 (HDR_Q4_MASK)
-.equ HDR_FLAG_Q4_EMBED,     16          // v3: tied embedding / LM head is Q4_0
-.equ HDR_FLAG_Q4K,          32          // v3: the Q4 projections use the Q4_K layout
+.equ ASMBIN_VERSION_V4,     4           // v2 + Q4 tensors (HDR_FLAG_Q4_*, HDR_Q4_MASK)
+.equ HDR_FLAG_Q4_LAYERS,    8           // v4, Q4 v3: per-layer projections are Q4 (HDR_Q4_MASK)
+.equ HDR_FLAG_Q4_EMBED,     16          // v4, Q4 v3: tied embedding / LM head is Q4_0
+.equ HDR_FLAG_Q4K,          32          // v4, Q4 v3: the Q4 projections use the Q4_K layout
 
 .equ HDR_MAGIC,             0
 .equ HDR_VERSION,           4
@@ -75,12 +76,15 @@
 .equ HDR_LAYER_STRIDE,      88
 .equ HDR_OFF_FINAL_NORM,    96
 .equ HDR_FILE_SIZE,         104
-.equ HDR_Q4_MASK,           112         // v3 u32: bit i = projection i (q,k,v,o,gate,up,down) is Q4; 0 = all
+.equ HDR_OFF_LM_HEAD,       112         // v1, v2, v4 u64: an untied output head (0 = tied; refused otherwise)
+.equ HDR_Q4_MASK,           120         // v4 u32: bit i = projection i (q,k,v,o,gate,up,down) is Q4; 0 = all
+.equ HDR_Q4_MASK_V3,        112         // the same in a version 3 file with Q4 tensors (this tree's earlier
+                                        // files, from before upstream gave Q4 version 4)
 
 // --- .asmbin v3 (Qwen3.5; scripts/ASMBIN_V3.md): 256-byte header, same fields
 // up to 111, then the extension below; layers are found through a table of
 // per-layer descriptors instead of a uniform stride ---
-.equ ASMBIN_VERSION_V3,     3           // two layouts: layer stride 0 = Qwen3.5, else v2 + Q4 tensors
+.equ ASMBIN_VERSION_V3,     3           // two layouts: layer stride 0 = Qwen3.5, else the earlier Q4 files
 .equ HDR_OFF_LAYER_TABLE,   128         // u64 file offset of the descriptor table
 .equ HDR_LAYER_TYPE_MASK,   136         // u64 bit l = 1 -> layer l is type 1 (info only)
 .equ HDR_N_LIN_K_HEADS,     144         // u32 Gated DeltaNet dims

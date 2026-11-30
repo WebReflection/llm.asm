@@ -134,11 +134,14 @@ model_load:
 
         // ---- header (x23 = its copy, x24 = the layer table of a v3 file).
         // Checks, order and messages as shared/transformer.asm.
-        // Verify header magic and version: v1 fp32 scales, v2 fp16 scales.
-        // Version 3 is two layouts, told apart by the layer stride:
+        // Verify header magic and version: v1 fp32 scales, v2 fp16 scales,
+        // v4 = v2 + Q4 tensors (HDR_FLAG_Q4_*, projection mask at 120). In
+        // these three offset 112 is the place of an untied output head and
+        // must be 0. Version 3 is two layouts, told apart by the layer stride:
         //   stride == 0: Qwen3.5, layers through the descriptor table
-        //   stride != 0: Qwen3 with Q4 tensors (v2 header + HDR_FLAG_Q4_*,
-        //                same rules as shared/transformer.asm)
+        //   stride != 0: Qwen3 with Q4 tensors as this tree wrote them before
+        //                version 4 (the v4 fields, projection mask at 112)
+        // Same rules as shared/transformer.asm.
         // x25 = layout (1, 2, 3; a Q4 file counts as 2), w26 = Q4C_* groups,
         // w27 = Q4 embedding, w28 = Q4 type.
         ldr     w9, [x23, #HDR_MAGIC]
@@ -152,10 +155,21 @@ model_load:
         ldr     w25, [x23, #HDR_VERSION]
         cmp     w25, #ASMBIN_VERSION
         b.lo    .Lml_err_bad_hdr
-        cmp     w25, #ASMBIN_VERSION_V3
+        cmp     w25, #ASMBIN_VERSION_V4
         b.hi    .Lml_err_bad_hdr
-        b.ne    1f
         ldr     w10, [x23, #HDR_FLAGS]
+        mov     w13, #HDR_Q4_MASK_V3            // where the projection mask is
+        cmp     w25, #ASMBIN_VERSION_V3
+        b.eq    3f
+        // v1, v2, v4: offset 112 is the place of an untied output head
+        ldr     x9, [x23, #HDR_OFF_LM_HEAD]
+        ADDR    x0, me_untied
+        cbnz    x9, .Lml_err_shape
+        cmp     w25, #ASMBIN_VERSION_V4
+        b.ne    1f
+        mov     w13, #HDR_Q4_MASK               // v4: Q4 tensors, mask at 120
+        b       4f
+3:
         ldr     x9, [x23, #HDR_LAYER_STRIDE]
         cbnz    x9, 4f
         // Qwen3.5 layout: no Q4 tensors
@@ -180,7 +194,7 @@ model_load:
         cinc    w28, w28, ne
         tst     w10, #HDR_FLAG_Q4_LAYERS
         b.eq    1f
-        ldr     w11, [x23, #HDR_Q4_MASK]        // bit i: q,k,v,o,gate,up,down
+        ldr     w11, [x23, x13]                 // bit i: q,k,v,o,gate,up,down
         ands    w11, w11, #0x7F
         mov     w12, #0x7F
         csel    w11, w12, w11, eq               // 0 = all seven
