@@ -34,6 +34,7 @@ Usage:
 """
 
 import argparse
+import json
 import os
 import random
 import re
@@ -56,9 +57,14 @@ D_CTX_RESET, D_KV_DISCARDED = 1, 2
  E_PROMPT_LEN, E_EMPTY, E_PROTOCOL, E_TRUNCATED) = range(1, 12)
 EXIT_WORKER = 5
 MAX_PAYLOAD = 65536
+# Qwen3 ids (.asmbin v1 / v2). --arch qwen35 replaces VOCAB, EOS and the
+# model names and fills MODEL_IDS from the fixtures' models.json: a v3 model
+# has its own ids, and its READY frame carries them.
 IM_START, IM_END, USER, ASSISTANT, NL, NL2 = 151644, 151645, 872, 77091, 198, 271
 THINK_START, THINK_END = 151667, 151668
 VOCAB = 151936
+EOS = (151645, 151643)
+MODEL_IDS = {}   # model file -> ids (v3 fixtures)
 
 FAILS = []
 
@@ -98,8 +104,14 @@ def generate_payload(segments, max_tokens=16, temp=0.0, top_p=0.95, seed=None,
     return hdr + b"".join(segments)
 
 
-def template_segments(text, think=False):
-    """The HTTP front end's single-user-turn template (server/template.go)."""
+def template_segments(text, think=False, model=None):
+    """The HTTP front end's single-user-turn template (server/template.go).
+    A v3 model: its own ids, and thinking appends "<think>\\n"."""
+    i = MODEL_IDS.get(model)
+    if i:
+        tail = [i["im_end"], i["nl"], i["im_start"], i["assistant"], i["nl"]]
+        tail += [i["think_start"], i["nl"]] if think else [i["think_start"], i["nl2"], i["think_end"], i["nl2"]]
+        return [seg_tokens([i["im_start"], i["user"], i["nl"]]), seg_text(text), seg_tokens(tail)]
     tail = [IM_END, NL, IM_START, ASSISTANT, NL]
     if not think:
         tail += [THINK_START, NL2, THINK_END, NL2]
@@ -169,9 +181,13 @@ class Worker:
         f = self.read_frame()
         if f is None or f[0] != T_READY:
             raise AssertionError("no READY frame (got %r)" % (f,))
-        v = struct.unpack("<9I", f[1])
+        if len(f[1]) not in (36, 76):
+            raise AssertionError("READY payload of %d bytes" % len(f[1]))
+        v = struct.unpack("<9I", f[1][:36])
         self.ready = dict(version=v[0], vocab=v[1], max_seq=v[2], max_prompt=v[3], max_gen=v[4],
                           eos1=v[5], eos2=v[6], threads=v[7], pool=v[8])
+        # v3 models: template ids, sampling limit, "<think>\n" flag
+        self.ready["ids"] = struct.unpack("<10I", f[1][36:]) if len(f[1]) == 76 else None
         return self
 
     def result(self, timeout=None, on_token=None):
@@ -274,7 +290,11 @@ def g_ready(cfg):
     r = w.ready
     check(r["version"] == 1 and r["vocab"] == VOCAB and r["max_seq"] == 512, "ready fields %r" % r)
     check(r["max_prompt"] == 8192 and r["max_gen"] == 8192, "ready limits %r" % r)
-    check((r["eos1"], r["eos2"]) == (151645, 151643), "ready eos %r" % r)
+    check((r["eos1"], r["eos2"]) == EOS, "ready eos %r" % r)
+    i = MODEL_IDS.get(S1)
+    want = None if not i else tuple(i[k] for k in ("im_start", "im_end", "think_start", "think_end", "user",
+                                                   "assistant", "nl", "nl2", "argmax_limit")) + (1,)
+    check(r["ids"] == want, "ready template ids %r, expected %r" % (r["ids"], want))
     check(r["threads"] == r["pool"] == cfg.threads, "ready threads %r" % r)
     check(w.stop() == 0, "clean EOF exit")
     # both fields are the pool size: -t clamped to 64, -t 0 = automatic (>= 1)
@@ -308,7 +328,7 @@ def g_single(cfg):
                 check(r["n_prompt"] == len(ref["prompts"][0]), "single n_prompt %s" % tag)
                 exp_stop = S_EOS if len(r["ids"]) < n else S_MAX
                 check(r["stop"] == exp_stop, "single stop %s: %d" % (tag, r["stop"]))
-                t = w.request(template_segments(text, think), **kw)
+                t = w.request(template_segments(text, think, model), **kw)
                 check(t.get("ids") == ref["gens"][0] and t.get("n_prompt") == r["n_prompt"],
                       "template segments == chat segment %s" % tag)
                 k = w.request([seg_tokens(ref["prompts"][0])], **kw)
@@ -651,7 +671,16 @@ def main():
     ap.add_argument("--fuzz-quiet", type=float, default=0.5,
                     help="seconds without output after which a fuzz input counts as consumed")
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--arch", choices=["qwen3", "qwen35"], default="qwen3",
+                    help="qwen35: the .asmbin v3 fixtures (gen_synth_model.py --arch qwen35)")
     cfg = ap.parse_args()
+    if cfg.arch == "qwen35":
+        global S1, S2, S3, VOCAB, EOS
+        S1, S2, S3 = "synth-q1-v3.asmbin", "synth-q2-v3-fp32.asmbin", "synth-q3-v3.asmbin"
+        with open(os.path.join(cfg.models, "models.json")) as f:
+            MODEL_IDS.update({m["file"]: m["ids"] for m in json.load(f)["models"]})
+        VOCAB = 248320
+        EOS = (MODEL_IDS[S1]["im_end"], MODEL_IDS[S1]["endoftext"])
     cfg.run = shlex.split(cfg.run)
     cfg.bin = os.path.abspath(cfg.bin)
     cfg.models = os.path.abspath(cfg.models)

@@ -41,7 +41,8 @@ byte-identical. Rules (see DESIGN.md "Exact and fast kernels"):
       For a later chat turn the KV contents are rebuilt as every earlier turn's
       prompt + generated tokens + <|im_end|> + newline (not with --raw), which must
       equal the ctx=N position printed after each of those turns (otherwise,
-      e.g. after a reset, the case fails as unanalysable). Let j be the first
+      e.g. after a context-full reset, the case fails as unanalysable); a
+      "[chat] history cleared" line (/clear) empties the sequence. Let j be the first
       generated token of that turn where exact and fast differ. Both the exact and the fast A64
       binaries are re-run with --tokens <prompt + golden tokens before j> -n 1
       --dump-logits (prefill and decode use the same per-token forward pass,
@@ -190,14 +191,28 @@ def analyse(c, r, a, models_dir, g_out, g_err, problems, notes):
     # (all are fed) + <|im_end|> \n unless --raw; checked against the ctx=N/
     # position printed after each turn (a reset or full context fails here).
     close = [] if "--raw" in args else model_close(arg_value(args, "-m"))
-    ctxs = [int(m) for m in re.findall(rb"ctx=([0-9]+)/", e_err)]
+    # /clear (and /new, /reset) empties the sequence: "[chat] history cleared".
+    events = re.findall(rb"threads=[0-9]+\) ctx=([0-9]+)/|(\[chat\] history cleared)", e_err)
     prev = []
-    for i in range(t):
+    i = 0
+    for ctx_n, cleared in events:
+        if i >= t:
+            if cleared:                 # cleared right before the differing turn
+                prev = []
+                continue
+            break
+        if cleared:
+            prev = []
+            continue
         prev += gp[i] + gg[i] + close
-        if i >= len(ctxs) or ctxs[i] != len(prev):
+        if int(ctx_n) != len(prev):
             problems.append(f"cannot reconstruct the KV sequence before turn {t + 1} "
-                            f"(turn {i + 1} ends at {ctxs[i] if i < len(ctxs) else '?'}, tokens give {len(prev)})")
+                            f"(turn {i + 1} ends at {int(ctx_n)}, tokens give {len(prev)})")
             return
+        i += 1
+    if i < t:
+        problems.append(f"cannot reconstruct the KV sequence before turn {t + 1} (statistics lines missing)")
+        return
     gp, gg, fg = prev + gp[t], gg[t], fg[t]
     if t:
         notes.append(f"chat turn {t + 1}: replaying {len(prev)} tokens of earlier turns")
