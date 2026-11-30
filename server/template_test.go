@@ -52,6 +52,53 @@ func TestTemplateMultiTurn(t *testing.T) {
 	}
 }
 
+// A v3 model (Qwen3.5): ids from the READY frame, "system" as text, and
+// thinking appends <think> \n.
+func TestTemplateV3(t *testing.T) {
+	ready := make([]byte, 76)
+	for i, v := range []uint32{1, 248320, 4096, 8192, 8192, 248046, 248044, 4, 4,
+		248045, 248046, 248068, 248069, 846, 74455, 198, 271, 248077, 1} {
+		binary.LittleEndian.PutUint32(ready[4*i:], v)
+	}
+	info, err := parseReady(ready)
+	if err != nil || info.Tmpl == nil || info.Tmpl.Limit != 248077 || !info.Tmpl.ThinkNL || info.EOS1 != 248046 {
+		t.Fatalf("parseReady: %+v %v", info, err)
+	}
+	got := BuildPromptFor(info, []Message{{"user", "Hello!"}}, false)
+	want := []Segment{
+		{Kind: segTokens, Tokens: []uint32{248045, 846, 198}},
+		{Kind: segText, Text: []byte("Hello!")},
+		{Kind: segTokens, Tokens: []uint32{248046, 198, 248045, 74455, 198, 248068, 271, 248069, 271}},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %+v\nwant %+v", got, want)
+	}
+	got = BuildPromptFor(info, []Message{{"system", "Be brief."}, {"user", "Hi"}}, true)
+	want = []Segment{
+		{Kind: segTokens, Tokens: []uint32{248045}},
+		{Kind: segText, Text: []byte("system")},
+		{Kind: segTokens, Tokens: []uint32{198}},
+		{Kind: segText, Text: []byte("Be brief.")},
+		{Kind: segTokens, Tokens: []uint32{248046, 198, 248045, 846, 198}},
+		{Kind: segText, Text: []byte("Hi")},
+		{Kind: segTokens, Tokens: []uint32{248046, 198, 248045, 74455, 198, 248068, 198}},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %+v\nwant %+v", got, want)
+	}
+	// a 36-byte READY (v1 / v2 model): the Qwen3 template
+	info, err = parseReady(ready[:36])
+	if err != nil || info.Tmpl != nil {
+		t.Fatalf("parseReady 36: %+v %v", info, err)
+	}
+	if !reflect.DeepEqual(BuildPromptFor(info, []Message{{"user", "x"}}, false), BuildPrompt([]Message{{"user", "x"}}, false)) {
+		t.Fatal("36-byte READY does not give the Qwen3 template")
+	}
+	if _, err = parseReady(ready[:40]); err == nil {
+		t.Fatal("40-byte READY accepted")
+	}
+}
+
 func TestStripThink(t *testing.T) {
 	for in, want := range map[string]string{
 		"plain":                         "plain",

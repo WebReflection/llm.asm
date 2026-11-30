@@ -78,9 +78,11 @@ type GenRequest struct {
 	Think       bool
 }
 
-// ReadyInfo is the engine's READY frame.
+// ReadyInfo is the engine's READY frame. Tmpl is set when the engine loaded an
+// .asmbin v3 model (Qwen3.5), whose READY frame carries its template ids.
 type ReadyInfo struct {
 	Version, Vocab, MaxSeq, MaxPrompt, MaxGen, EOS1, EOS2, Threads, Pool uint32
+	Tmpl                                                                 *TemplateIDs
 }
 
 // Done is the engine's DONE frame.
@@ -196,12 +198,21 @@ func readFrame(r io.Reader) (frame, error) {
 	return frame{typ: h[5], payload: p}, nil
 }
 
+// parseReady reads the 36-byte READY payload, or the 76-byte one of a v3
+// model: 10 more u32 (ids of <|im_start|>, <|im_end|>, <think>, </think>,
+// "user", "assistant", "\n", "\n\n"; the sampling limit; 1 if thinking
+// appends "<think>\n" to the prompt).
 func parseReady(p []byte) (ReadyInfo, error) {
-	if len(p) != 36 {
+	if len(p) != 36 && len(p) != 76 {
 		return ReadyInfo{}, fmt.Errorf("READY payload %d bytes", len(p))
 	}
 	u := func(i int) uint32 { return binary.LittleEndian.Uint32(p[4*i:]) }
-	ri := ReadyInfo{u(0), u(1), u(2), u(3), u(4), u(5), u(6), u(7), u(8)}
+	ri := ReadyInfo{Version: u(0), Vocab: u(1), MaxSeq: u(2), MaxPrompt: u(3), MaxGen: u(4), EOS1: u(5), EOS2: u(6),
+		Threads: u(7), Pool: u(8)}
+	if len(p) == 76 {
+		ri.Tmpl = &TemplateIDs{ImStart: u(9), ImEnd: u(10), ThinkStart: u(11), ThinkEnd: u(12), User: u(13),
+			Assistant: u(14), NL: u(15), NL2: u(16), Limit: u(17), ThinkNL: u(18) != 0}
+	}
 	if ri.Version != protoVersion {
 		return ri, fmt.Errorf("engine speaks protocol %d, want %d", ri.Version, protoVersion)
 	}

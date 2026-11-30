@@ -387,7 +387,7 @@ func (s *Server) parseChat(req *chatRequest) (*parsedChat, *apiError) {
 	}
 	p := &parsedChat{
 		gen: GenRequest{
-			Segments: BuildPrompt(msgs, think), MaxTokens: uint32(maxTokens),
+			Segments: BuildPromptFor(info, msgs, think), MaxTokens: uint32(maxTokens),
 			Temperature: float32(temp), TopP: float32(topP), Seed: seed, UseSeed: true,
 			Reset: true, Think: think,
 		},

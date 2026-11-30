@@ -12,6 +12,10 @@ package main
 // text after their last </think> (leading newlines removed). For a single
 // user message without thinking this produces exactly the tokens of the CLI's
 // `asm-llm -p TEXT` (tok_build_chat_prompt).
+//
+// .asmbin v3 models (Qwen3.5) use the same layout with their own token ids,
+// which the engine reports in its READY frame (BuildPromptFor); with thinking
+// enabled their prompt ends in "<think>\n".
 
 import "strings"
 
@@ -33,6 +37,7 @@ type Message struct {
 	Content string
 }
 
+// roleToken: the roles a request may use (the Qwen3 id of each role name).
 var roleToken = map[string]uint32{"system": tokSystem, "user": tokUser, "assistant": tokAssistant}
 
 // stripThink returns an assistant message's visible answer.
@@ -43,8 +48,39 @@ func stripThink(s string) string {
 	return s
 }
 
-// BuildPrompt renders messages (roles already validated) as segments.
+// TemplateIDs are the template token ids of an .asmbin v3 model (Qwen3.5),
+// from the engine's READY frame. Limit is the number of ids the engine may
+// generate. ThinkNL: with thinking enabled the prompt ends in "<think>\n"
+// (Qwen3.5); Qwen3 appends nothing.
+type TemplateIDs struct {
+	ImStart, ImEnd, ThinkStart, ThinkEnd, User, Assistant, NL, NL2, Limit uint32
+	ThinkNL                                                               bool
+}
+
+// qwen3IDs is the template of v1 / v2 models (their READY frame has no ids).
+var qwen3IDs = TemplateIDs{ImStart: tokImStart, ImEnd: tokImEnd, ThinkStart: tokThinkStart, ThinkEnd: tokThinkEnd,
+	User: tokUser, Assistant: tokAssistant, NL: tokNL, NL2: tokNL2}
+
+// BuildPrompt renders messages (roles already validated) as segments with
+// the Qwen3 ids.
 func BuildPrompt(msgs []Message, think bool) []Segment {
+	return buildPrompt(&qwen3IDs, tokSystem, msgs, think)
+}
+
+// BuildPromptFor renders messages for the model the engine loaded: the Qwen3
+// template, or for a v3 model the same layout with the ids of its READY
+// frame. A v3 frame has no id for "system", so that role name is sent as
+// text for the engine to encode. For one user message this gives the tokens
+// of the CLI's `asm-llm -p TEXT`, with and without --think.
+func BuildPromptFor(info ReadyInfo, msgs []Message, think bool) []Segment {
+	if info.Tmpl == nil {
+		return BuildPrompt(msgs, think)
+	}
+	return buildPrompt(info.Tmpl, 0, msgs, think)
+}
+
+// buildPrompt: system is the id of "system", 0 = send the role name as text.
+func buildPrompt(ids *TemplateIDs, system uint32, msgs []Message, think bool) []Segment {
 	var segs []Segment
 	var toks []uint32
 	flush := func() {
@@ -58,16 +94,30 @@ func BuildPrompt(msgs []Message, think bool) []Segment {
 		if m.Role == "assistant" {
 			content = stripThink(content)
 		}
-		toks = append(toks, tokImStart, roleToken[m.Role], tokNL)
+		toks = append(toks, ids.ImStart)
+		switch {
+		case m.Role == "user":
+			toks = append(toks, ids.User)
+		case m.Role == "assistant":
+			toks = append(toks, ids.Assistant)
+		case system != 0:
+			toks = append(toks, system)
+		default:
+			flush()
+			segs = append(segs, Segment{Kind: segText, Text: []byte(m.Role)})
+		}
+		toks = append(toks, ids.NL)
 		if content != "" {
 			flush()
 			segs = append(segs, Segment{Kind: segText, Text: []byte(content)})
 		}
-		toks = append(toks, tokImEnd, tokNL)
+		toks = append(toks, ids.ImEnd, ids.NL)
 	}
-	toks = append(toks, tokImStart, tokAssistant, tokNL)
+	toks = append(toks, ids.ImStart, ids.Assistant, ids.NL)
 	if !think {
-		toks = append(toks, tokThinkStart, tokNL2, tokThinkEnd, tokNL2)
+		toks = append(toks, ids.ThinkStart, ids.NL2, ids.ThinkEnd, ids.NL2)
+	} else if ids.ThinkNL {
+		toks = append(toks, ids.ThinkStart, ids.NL)
 	}
 	flush()
 	return segs
