@@ -212,7 +212,7 @@ def cmd_console(args):
 
 
 LOAD_KERNELS = ["", "--kernel il16sdot --q4-kernel q4il", "--kernel il8mmla --q4-kernel q4r1",
-                "--kernel r1legacy --q4-kernel q4il"]
+                "--kernel r1legacy --q4-kernel q4il --no-pretok"]
 
 
 def cmd_load(args):
@@ -220,7 +220,8 @@ def cmd_load(args):
     binary's bytes; the file is not kept in memory; a file the engine refuses gives the
     Linux binary's error line; what the load step leaves to the engine still arrives whole."""
     fails = 0
-    prompt, n = CONSOLE_PROMPTS[1][0], 10
+    # (a prompt the pre-tokenizer cuts differently, so the last entry's --no-pretok shows)
+    prompt, n = "Write a short poem about the sea.", 10
     smp = args.smp[-1]
     for model in args.model:
         size = os.path.getsize(model)

@@ -1646,12 +1646,14 @@ test-gguf-real-a64: $(A64_EXACT_TARGET) $(A64_FAST_TARGET)
 
 # --pretok against the reference tokenizer (Hugging Face `tokenizers`, a Python
 # package the test needs; without it the test prints SKIP): the generated GGUF
-# file's vocabulary, hand-written cases and scripts/eval_texts.
+# file's vocabulary, hand-written cases and scripts/eval_texts. Defaults and
+# switches of both builds on the hand-written cases (exact: off; fast: on).
 #   make test-pretok-a64 [PRETOK_GGUF=file.gguf]
 PRETOK_GGUF ?= $(GGUF_DIR)/synth-g1.gguf
 .PHONY: test-pretok-a64
-test-pretok-a64: $(A64_EXACT_TARGET) $(GGUF_DIR)/gguf.json
-	$(PYTHON) $(A64_DIR)/tests/pretok_test.py --bin $(A64_EXACT_TARGET) --gguf $(PRETOK_GGUF) --run "$(A64_RUN)" \
+test-pretok-a64: $(A64_EXACT_TARGET) $(A64_FAST_TARGET) $(GGUF_DIR)/gguf.json
+	$(PYTHON) $(A64_DIR)/tests/pretok_test.py --bin $(A64_EXACT_TARGET) --fast $(A64_FAST_TARGET) \
+		--gguf $(PRETOK_GGUF) --run "$(A64_RUN)" \
 		--texts $(wildcard scripts/eval_texts/*.txt)
 
 # The load step: models streamed into the layouts of forced kernels, files the

@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """pretok_test.py -- --pretok against the reference tokenizer.
 
-  pretok_test.py --bin BINARY --gguf MODEL.gguf [--run "qemu-aarch64 -cpu max"] [--texts FILE ...]
-                 [--max-chunks N]
+  pretok_test.py --bin EXACT_BINARY [--fast FAST_BINARY] --gguf MODEL.gguf [--run "qemu-aarch64 -cpu max"]
+                 [--texts FILE ...] [--max-chunks N]
 
 The reference is Hugging Face `tokenizers` (pip install tokenizers) given the
 GGUF file's own vocabulary and merges and the Qwen pre-tokenizer: the Split
 on the regular expression of pretok.s, then ByteLevel. The engine runs with
 `--raw --pretok --print-tokens` on each chunk of text and its PROMPT_TOKENS
-must be the reference's ids. Chunks: a list of cases written for the
+must be the reference's ids. On the hand-written cases also the defaults:
+the exact build without a flag gives what --no-pretok gives, the fast build
+the reference's ids without a flag and the exact build's with --no-pretok. Chunks: a list of cases written for the
 expression's alternatives (contractions, indentation, digits, punctuation
 runs, line ends, other scripts), then the text files cut at line ends into
 pieces of at most 300 bytes (the generated test model has a context of 512 tokens). Text is taken as it is: no NFC normalization
@@ -64,6 +66,7 @@ def reference(path):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--bin", required=True)
+    ap.add_argument("--fast", help="a fast build: its defaults and switches, on the hand-written cases")
     ap.add_argument("--gguf", required=True)
     ap.add_argument("--run", default="")
     ap.add_argument("--texts", nargs="*", default=[])
@@ -94,15 +97,26 @@ def main():
     if a.max_chunks:
         chunks = chunks[:a.max_chunks]
     fails = differ_without = n_tok = 0
-    for text in chunks:
+
+    def ids(binary, text, flag):
+        cmd = shlex.split(a.run) + [binary, "-m", a.gguf, "--raw", "-p", text, "-n", "1", "-t", "2", "-c", "1024",
+                                    "--print-tokens"] + ([flag] if flag else [])
+        p = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=3600)
+        line = [l for l in p.stderr.split(b"\n") if l.startswith(b"PROMPT_TOKENS:")]
+        return [int(x) for x in line[0][14:].split(b",")] if p.returncode == 0 and line else None
+
+    for n, text in enumerate(chunks):
         want = ref.encode(text, add_special_tokens=False).ids
-        out = {}
-        for flag in ("--pretok", None):
-            cmd = shlex.split(a.run) + [a.bin, "-m", a.gguf, "--raw", "-p", text, "-n", "1", "-t", "2", "-c", "1024",
-                                        "--print-tokens"] + ([flag] if flag else [])
-            p = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=3600)
-            line = [l for l in p.stderr.split(b"\n") if l.startswith(b"PROMPT_TOKENS:")]
-            out[flag] = [int(x) for x in line[0][14:].split(b",")] if p.returncode == 0 and line else None
+        out = {flag: ids(a.bin, text, flag) for flag in ("--pretok", None)}
+        if n < len(CASES):
+            # defaults and switches: the exact build is off unless asked, the fast build on unless told not to
+            got = [ids(a.bin, text, "--no-pretok")]
+            if a.fast:
+                got += [ids(a.fast, text, "--no-pretok"), ids(a.fast, text, None), ids(a.fast, text, "--pretok")]
+            if got != [out[None]] + ([out[None], want, want] if a.fast else []):
+                fails += 1
+                print("FAIL  %r: defaults and switches (exact --no-pretok%s)"
+                      % (text[:60], "; fast --no-pretok, default, --pretok" if a.fast else ""))
         n_tok += len(want)
         differ_without += out[None] != want
         if out["--pretok"] != want:
