@@ -1,6 +1,6 @@
 # llm.asm for ARM64 and x86-64
 
-**Qwen3 inference in pure assembly, for AWS Graviton, Apple silicon and x86-64.** No libc, no runtime dependencies, one static binary of about 36 KB on ARM64. On Graviton2 to Graviton5 it decodes as fast as llama.cpp or faster at every thread count measured, on Qwen3-0.6B, 1.7B and 4B.
+**Qwen3 inference in pure assembly, for AWS Graviton, Apple silicon and x86-64.** No libc, no runtime dependencies, one static binary of about 36 KB on ARM64. On Graviton2 to Graviton5 it decodes as fast as llama.cpp or faster at every thread count measured, on Qwen3-0.6B, 1.7B and 4B and on Qwen3.5-2B.
 
 This is the ARM64 home of llm.asm: a pure A64-assembly port of the Qwen3 inference engine from [alesha-pro/llm.asm](https://github.com/alesha-pro/llm.asm), together with the original x86-64 engine, an OpenAI-compatible HTTP server for both, and container images for both architectures under one tag.
 
@@ -334,7 +334,14 @@ Real Qwen3.5-2B weights on hardware, 2026-11-29, commit fcaed45 (the engine sour
   Ahead at all 28 points measured (7 thread counts on 4 chips). Apple M5: 34 / 100 / 113 / 124 tok/s at 1 / 4 / 8 / 12 threads; in a run interleaved with llama.cpp 32.2 / 96.8 / 112.6 / 120.1 against 24.9 / 66.0 / 102.0 / 94.3. One day, one instance per type.
 - Peak RSS with a short prompt on Graviton2: 2.0 GB with `r1legacy`, 2.6 GB with a kernel that copies the weights.
 
-Not tested for Qwen3.5: the native test suites (`make test-a64-native`) on ARM hardware; the x86 Qwen3.5 Linux binary on real weights, so x86 against ARM byte identity at full size rests on the synthetic models; the server on a real v3 model; the bare-metal Qwen3.5 kernel; a v3 file over 4 GiB; Qwen3.5-4B; `verify_export_qwen35.py` (the tensor-by-tensor check of the export).
+The published Qwen3.5 code on hardware, 2026-11-30 (c6g / c7g / c8g / c9g `.4xlarge` and a c7a.4xlarge):
+
+- `make test-a64-native` passes on Graviton2, 3, 4 and 5: the thirteen Qwen3 suites and the six Qwen3.5 suites (`export` is skipped from a source tarball; the `il8mmla` cases are skipped on Graviton2, which has no i8mm).
+- `scripts/verify_qwen35_real.sh` passes again on the four Gravitons with the same FINGERPRINT.
+- The server on the real Qwen3.5-2B model answers a single question and a multi-turn chat on each Graviton.
+- x86 (EPYC): the x86 targets and the Qwen3.5 worker and server tests pass. The x86 Qwen3.5 Linux binary passes the six checks on the real weights, prints the same FINGERPRINT as the ARM machines, and its generated ids on the five prompts match the ARM results.
+
+Not tested for Qwen3.5: the bare-metal Qwen3.5 kernel; a v3 file over 4 GiB; Qwen3.5-4B; `verify_export_qwen35.py` (the tensor-by-tensor check of the export).
 
 Not tested:
 

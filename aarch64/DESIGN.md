@@ -1535,13 +1535,12 @@ table was not retuned for this model.
 
 ### Not verified
 
-- On real weights: the x86 Qwen3.5 Linux binary (so x86 vs ARM byte
-  identity at full size rests on the synthetic models; the ARM machines agree
-  with each other and with the Hugging Face golden ids), the tensor check of
-  `verify_export_qwen35.py`, the server on a v3 model, sampling with
-  `--temp`.
-- The test suites natively on ARM hardware (`make test-a64-native` with the
-  q35 suites): under qemu only.
+- On real weights: the tensor check of `verify_export_qwen35.py` and
+  sampling with `--temp`. (The x86 Qwen3.5 Linux binary was run on the real
+  weights on an EPYC on 2026-11-30: six checks pass, same FINGERPRINT and
+  generated ids as the ARM machines. The server was run on the real model
+  on Graviton2-5, and `make test-a64-native` with the q35 suites passes
+  there.)
 - NaN / Inf inputs to the four new math kernels, and overflow inside
   `conv4_step_avx2` and `deltanet_head_avx2`: their golden vectors are
   finite and leave out the 1e30-class values, because inf - inf gives a
