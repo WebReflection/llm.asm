@@ -100,7 +100,8 @@
 .equ    CFG_POWER,      120             // stop signal source, see power.s
 .equ    CFG_STOP_MS,    128             // grace for a request in flight at a stop
 .equ    CFG_SLEEP,      136             // sleep_button=off|reboot|ignore
-.equ    CFG_COUNT,      18
+.equ    CFG_GVNIC,      144             // gVNIC queue format, see gvnic.s
+.equ    CFG_COUNT,      19
 .equ    CFG_BUF_SIZE,   4096
 
 // --- boot milestones (boot.s): milliseconds since entry ---

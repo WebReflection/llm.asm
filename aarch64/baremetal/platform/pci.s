@@ -9,7 +9,7 @@
 
         .text
         .global pci_find, pci_bar, pci_enable, pci_bdf, pci_bridge_of, pci_dump
-        .global pci_bar_fix
+        .global pci_bar_fix, pci_bar_size
 
 // pci_ecam() -> x0 = ECAM base or 0; fills g_pci_ecam / g_pci_bus0 / g_pci_busn
 pci_ecam:
@@ -155,6 +155,43 @@ pci_bar:
         orr     x0, x0, x11, lsl #32
 1:      ret
         .size pci_bar, . - pci_bar
+
+// pci_bar_size(x0 = configuration space, w1 = BAR number) -> x0 = size in
+// bytes of a memory BAR (0: I/O space or not implemented). The BAR briefly
+// holds all ones; memory decoding is off meanwhile. Clobbers x9-x15.
+        .type pci_bar_size, %function
+pci_bar_size:
+        add     x9, x0, #0x10
+        add     x9, x9, x1, lsl #2
+        ldr     w10, [x9]                       // as assigned
+        mov     x15, #0
+        tbnz    w10, #0, 9f                     // I/O space
+        ldrh    w11, [x0, #4]
+        bic     w12, w11, #2
+        strh    w12, [x0, #4]
+        mov     w13, #-1
+        str     w13, [x9]
+        ldr     w14, [x9]
+        str     w10, [x9]
+        and     w14, w14, #0xFFFFFFF0           // address bits the device implements
+        ubfx    w13, w10, #1, #2
+        cmp     w13, #2                         // 64-bit
+        b.ne    1f
+        ldr     w10, [x9, #4]
+        mov     w13, #-1
+        str     w13, [x9, #4]
+        ldr     w13, [x9, #4]
+        str     w10, [x9, #4]
+        orr     x14, x14, x13, lsl #32
+        cbz     x14, 2f
+        neg     x15, x14
+        b       2f
+1:      cbz     w14, 2f
+        neg     w15, w14
+2:      strh    w11, [x0, #4]
+9:      mov     x0, x15
+        ret
+        .size pci_bar_size, . - pci_bar_size
 
 // pci_bar_fix(x0 = configuration space, w1 = BAR number, w2 = 1 for the
 // bridge's prefetchable window, 0 for its memory window)

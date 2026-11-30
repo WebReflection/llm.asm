@@ -25,7 +25,7 @@
         .equ    F_ACK,          16
         .equ    RTO_NS,         500000000
         .equ    MAX_BACKOFF,    8
-        .equ    OUR_MSS,        1460
+        .equ    IP_TCP_HDR,     40              // segment size = g_nic_mtu (nic.s) less this
 
         .text
         .global tcp_init, tcp_input, tcp_timers, tcp_write, tcp_send_all
@@ -80,8 +80,12 @@ tcp_xmit:
         str     w9, [x23, #8]
         mov     x24, #20                        // header length
         tbz     w20, #1, 1f
-        mov     x24, #24                        // SYN carries the MSS option
-        ldr     w9, =0xB4050402                 // kind 2, length 4, 1460
+        mov     x24, #24                        // SYN carries the MSS option:
+        LDG     x9, g_nic_mtu                   // kind 2, length 4, the card's MTU less
+        sub     w9, w9, #IP_TCP_HDR             // the two headers
+        rev16   w9, w9
+        mov     w10, #0x0402
+        orr     w9, w10, w9, lsl #16
         str     w9, [x23, #20]
 1:      lsl     w9, w24, #2                     // data offset in the high nibble
         strb    w9, [x23, #12]
@@ -368,7 +372,8 @@ tcp_input:
         rev16   w13, w13
 61:     add     x9, x9, x12
         b       5b
-7:      mov     w9, #OUR_MSS
+7:      LDG     x9, g_nic_mtu                   // and no more than our own network carries
+        sub     w9, w9, #IP_TCP_HDR
         cmp     w13, w9
         csel    w13, w13, w9, lo
         cmp     w13, #64

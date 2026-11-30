@@ -25,6 +25,8 @@
 //   stop_ms=N             a request in flight at a stop request is cut short
 //                         after N milliseconds (default 2000)
 //   sleep_button=off|reboot|ignore   what the sleep button does (power.s)
+//   gvnic=gqi-qpl|gqi-rda|dqo-qpl|dqo-rda
+//                         gVNIC queue format instead of the driver's choice
 // ============================================================================
 
         .include "bm.inc"
@@ -127,6 +129,7 @@ cfg_keys:                                       // order = CFG_* offsets
         .asciz  "power"
         .asciz  "stop_ms"
         .asciz  "sleep_button"
+        .asciz  "gvnic"
 s_def_model:    .asciz "MODEL.BIN"
 s_def_mode:     .asciz "server"
 s_def_port:     .asciz "8080"

@@ -16,7 +16,7 @@
 
         .text
         .global nic_init, nic_tx, nic_rx, g_nic_mac, g_nic_name, g_nic_trace
-        .global g_nic_sent, g_nic_rcvd
+        .global g_nic_sent, g_nic_rcvd, g_nic_mtu
 
 // nic_init() -> x0 = 0 if a card is up. A probe returns 0 (up), 1 (no such
 // card) or 2 (found but not started; it has printed why).
@@ -75,14 +75,19 @@ nic_rx: stp     x29, x30, [sp, #-16]!
         .balign 8
 nic_drivers:
         .quad   ena_probe, ena_tx, ena_rx, ena_mac, s_ena_name
+        .quad   gvnic_probe, gvnic_tx, gvnic_rx, gvnic_mac, s_gvnic_name
         .quad   virtio_net_probe, virtio_net_tx, virtio_net_rx, virtio_net_mac, s_virtio
         .quad   netvsc_probe, netvsc_tx, netvsc_rx, netvsc_mac, s_netvsc
         .quad   0
+// largest IP packet the network carries; a driver that learns a smaller one
+// from its device stores it here in probe (TCP derives its segment size)
+g_nic_mtu:      .quad 1500
 
         .section .rodata
 s_virtio:       .asciz "virtio-net"
 s_ena_name:     .asciz "ena"
 s_netvsc:       .asciz "netvsc"
+s_gvnic_name:   .asciz "gvnic"
 
         .bss
         .balign 8
