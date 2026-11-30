@@ -9,6 +9,10 @@ same engine objects as the Linux binary and the same output.
 It runs on AWS Graviton (c7g: 4 and 64 vCPU), on an Azure ARM64 VM (Hyper-V;
 Standard_D2pls_v5: [Azure](#azure)) and under
 QEMU. What was checked where: [Verified on hardware](#verified-on-hardware),
+It runs on AWS Graviton (c7g: 4 and 64 vCPU) and under QEMU. For Google
+Cloud's Arm machine types there is a gVNIC driver and a set of scripts
+([Google Cloud](#google-cloud)); neither has met Google hardware. What was
+checked where: [Verified on hardware](#verified-on-hardware),
 [Verified under QEMU](#verified-under-qemu),
 [Not tested and limits](#not-tested-and-limits).
 
@@ -17,6 +21,8 @@ QEMU. What was checked where: [Verified on hardware](#verified-on-hardware),
                 pool, clock, network card interface and drivers (ENA,
                 virtio-net, Hyper-V netvsc on VMBus), ARP/IPv4/ICMP/DHCP,
                 TCP, HTTP server,
+                pool, clock, network card interface and drivers (ENA, gVNIC,
+                virtio-net), ARP/IPv4/ICMP/DHCP, TCP, HTTP server,
                 chat-completions API, console prompt loop
     engine/     what answers a request; one engine is linked in
                   asmllm.s + linux_abi.s   the engine of aarch64/*.s, unchanged
@@ -83,6 +89,7 @@ exists even if the platform's own console does not come up.
 | `stop_ms` | 2000 | how long a request in flight may keep running after a stop request |
 | `trace` | 0 | 1: list the PCI devices and print every step of network bring-up (registers, admin commands in full, DHCP messages; on Hyper-V every VMBus message and offered channel) |
 | `uart` | from the SPCR | console override: `pl011:ADDR`, `8250:ADDR` (byte registers), `8250w:ADDR` (32-bit registers), `pciserial:IOBASE` (16550 PCI card; QEMU test) |
+| `gvnic` | the driver's choice | gVNIC queue format: `gqi-qpl`, `gqi-rda`, `dqo-qpl` or `dqo-rda`, whether or not the device offers it (see [Google Cloud](#google-cloud)) |
 
 HTTP routes: `GET /healthz`, `GET /readyz`, `GET /v1/models`,
 `POST /v1/chat/completions` (JSON or `"stream": true` server-sent events;
@@ -269,8 +276,14 @@ built the same way.
 A driver is four entries (`platform/nic.s`): `probe()`, `tx(frame, len)`,
 `rx(buffer) -> len`, and the MAC, all polled. Write `platform/<card>.s`, add
 one line to `nic_drivers` and the file to `BM_PLAT_SRC`. `platform/pci.s`
-finds a PCI device and its BARs; `smmu.s` handles an SMMUv3 in front of it.
-DHCP, TCP and HTTP are unchanged.
+finds a PCI device, its BARs and their sizes; `smmu.s` handles an SMMUv3 in
+front of it. DHCP, TCP and HTTP are unchanged.
+
+Two things a driver may add. A card on a network that carries less than
+1500 bytes stores that in `g_nic_mtu` during `probe()`; TCP takes its segment
+size from it. A card with more than one way to run names a fifth entry,
+`retry()`: when the card started and DHCP got no answer in 20 s, it is
+called to start the card the next way, and DHCP is tried again.
 
 | cloud | card | state |
 |---|---|---|
@@ -284,6 +297,8 @@ the offered channels and opens one (two ring buffers in guest memory);
 `netvsc.s` is the driver on top. Another VMBus device needs only the channel
 functions (`vmbus_find`, `vmbus_open`, `vmbus_write`, `vmbus_peek`,
 `vmbus_next`), as `hv_ic.s` shows in 200 lines.
+| Google Cloud (Arm machine types take gVNIC; virtio-net is not offered there) | gVNIC | `platform/gvnic.s`; runs against a device model only, not yet on Google hardware |
+| Azure | netvsc on VMBus (MANA is the accelerated path beside it) | not written; also needs VMBus device discovery |
 
 ## AWS
 
@@ -646,6 +661,132 @@ Sources:
    (`supportedCapabilities.diskControllerTypes`).
 9. Microsoft Learn, "How Accelerated Networking works in Linux and FreeBSD
    VMs".
+## Google Cloud
+
+Nothing in this section has run on Google hardware. It says what was read
+in which source, what is assumed, and how to find out.
+
+### What a Google Cloud Arm instance is expected to be
+
+| | source | |
+|---|---|---|
+| network card | Google's "Using Google Virtual NIC" | Arm instances must use gVNIC (PCI `1ae0:0042`); machine series from the third generation on offer nothing else |
+| machine series | Google's general-purpose machine pages | C4A (Axion, Neoverse V2) and N4A (Axion, Neoverse N3): Hyperdisk only, NVMe only. T2A (Ampere Altra): Persistent Disk, NVMe, no virtio-net |
+| boot | iPXE's `contrib/cloud/gce-import`; `gcloud compute images create` reference | a custom image is given `--architecture ARM64 --guest-os-features UEFI_COMPATIBLE,GVNIC`; iPXE's arm64 image is imported that way |
+| disk image | Google's "Manually import boot disks" | a raw file named `disk.raw`, a whole number of GB, in a gzip tar archive made with `--format=oldgnu` |
+| stop | Google's "Suspend, stop, or reset" | the guest gets the ACPI G2 soft-off signal and 120 s (Spot: 30 s) before the stop is forced |
+| console | | `gcloud compute instances get-serial-port-output` shows serial port 1 |
+
+Not found in any source, so the image is built to report it:
+
+- **Which UART the SPCR names.** `platform/console.s` takes a PL011 or a
+  memory-mapped 16550 (byte or 32-bit registers) from the SPCR; the line
+  `acpi: SPCR ...` is printed through the firmware before that. `uart=`
+  overrides.
+- **How the soft-off signal arrives** (a Generic Event Device or a GPIO
+  pin). `platform/power.s` looks for both in the DSDT and prints
+  `power: ...` with what it found.
+- **Which gVNIC queue formats an Arm machine type offers.** The driver
+  prints `gvnic: options offered ...`.
+- That the firmware assigns the gVNIC BARs, reads a model file from a
+  Hyperdisk through its file protocol, and boots a GPT disk whose only
+  content is a FAT32 EFI system partition (the import page's partition
+  rules are written for MBR boot loaders).
+
+The helper instance of the scripts below is an Arm Linux instance of the
+same cloud; it saves its own ACPI tables, `lspci` of the gVNIC function
+and the kernel's `gve` lines in `out/machine.tgz`.
+
+### gVNIC driver (`platform/gvnic.s`)
+
+Written from the Linux `gve` driver's headers (registers, admin commands,
+descriptors: `gve_register.h`, `gve_adminq.h`, `gve_desc.h`,
+`gve_desc_dqo.h`), the kernel's `gve.rst`, and iPXE's polled driver
+(`src/drivers/net/gve.c`), whose commit messages record what its author
+found by experiment on Google Cloud. One TX and one RX queue, polled, 32
+transmit and 64 receive buffers of 2048 bytes, frames copied in and out.
+
+The device has two queue formats, GQI (in order, big-endian) and DQO (out
+of order, little-endian), each with buffers named by offset into registered
+pages (QPL) or by address (RDA). The device descriptor lists the
+combinations it offers. All four are implemented; the first of GQI-QPL,
+GQI-RDA, DQO-QPL, DQO-RDA that the device offers and that starts is used
+(iPXE's order: a polled driver gets GQI completions without any interrupt
+machinery). If that format starts and DHCP then gets no answer, the next
+one is tried. `gvnic=` in `LLM.CFG` names one format instead.
+
+| | from | |
+|---|---|---|
+| reset and admin queue through the page register, 64 commands in one page, polled event counter | iPXE; `gve.rst` | read |
+| every event counter the device has is handed over | iPXE (queue creation fails otherwise on larger types) | read |
+| 64 receive buffers | iPXE (fewer lose packets on some types) | read |
+| DQO: MSI-X enabled with vectors that lead nowhere, both queue interrupts re-armed while polling | iPXE (the device holds completions back until it asserts an interrupt) | read; done there on x86 with a memory address as the target. Here the target is the ITS translation register named by the MADT, which nothing has enabled. **Assumed** to have the same effect on Arm |
+| DQO receive doorbell moved in steps of 8 buffers | Linux (`GVE_RX_BUF_THRESH_DQO`: "HW requires this value to be at least 8"); iPXE moves it by one | read |
+| the device reset under the driver (live migration): checked once a second, queues rebuilt | iPXE's watchdog | read |
+| MTU from the device descriptor; TCP segment size follows it | Linux | read. Google's networks default to an MTU of 1460 (from memory) |
+| which formats C4A, N4A and T2A offer | | **not known**. iPXE reports types that offer DQO-RDA only |
+
+### Google Cloud scripts (`scripts/baremetal/gcp/`)
+
+Run from a workstation with `gcloud`; defaults in `config.sh`
+(`CLOUDSDK_CONFIG`, `PROJECT`, `ZONE`, `BUCKET`, `NETWORK`, `HELPER_TYPE`).
+Names of what exists are kept in `.state/`, results in `out/`. They have
+been run against a stand-in for `gcloud` only.
+
+    cd scripts/baremetal/gcp
+    ./0-check.sh c4a-standard-4                        # changes nothing: account, APIs, network, machine types, quota
+    MODEL=/path/<model>.asmbin ./1-upload-source.sh    # bucket (if absent), model, git archive HEAD, LLM.CFG (trace=1, random token)
+    ./2-make-image.sh                                  # helper builds disk.raw into the bucket; arm64 UEFI gVNIC image; helper deleted
+    ./3-launch.sh c4a-standard-4                       # instance from the image, port 8080 open to this address only
+    ./4-console.sh 10                                  # poll the serial console into out/console-<name>.txt
+    ./5-http-test.sh                                   # /healthz, /v1/models, chat (plain and streamed)
+    ./7-stop.sh                                        # stop (timed, console kept), start, wait for /healthz
+    ./6-cleanup.sh                                     # instances, firewall rule, image, the run's objects, the bucket
+
+- `1-upload-source.sh` keeps the run id until `6-cleanup.sh`; every name
+  is `llm-asm-bm-<run>...` and carries the label `rig=llm-asm-baremetal`.
+  `GVNIC=dqo-rda` (or another format) puts `gvnic=` into `LLM.CFG`.
+- `2-make-image.sh` starts an arm64 Debian 12 helper with
+  `helper-startup.sh` as its startup script, running as the project's
+  default Compute Engine service account, which the script lets read and
+  write the bucket. On the helper: build natively, run the ENA and gVNIC
+  model tests, record what the Linux binary prints for `PROMPT` /
+  `MAX_TOKENS` with the same model (`expected.txt`), build `disk.img`, pad
+  it to whole GiB as `disk.raw`, upload `image.tar.gz`.
+- `3-launch.sh` gives the instance no service account and no SSH key,
+  leaves Secure Boot off (the image is not signed) and picks the boot disk
+  type by series (Hyperdisk Balanced; Persistent Disk on T2A).
+- Each script skips what already exists, so a second run does no harm.
+  Every instance is created with `--max-run-duration` (`MAX_RUN`, 2 h):
+  Compute Engine deletes it then, whatever the workstation does.
+- `6-cleanup.sh` deletes by recorded name and by label, and the bucket only
+  if `1-upload-source.sh` created it. `--keep-bucket` keeps the bucket and
+  the model for the next run; `--keep-image` also keeps image and run id
+  for another `3-launch.sh`.
+
+Cost, from price lists on the web, not from a bill: c4a-standard-4 about
+$0.18/h, c4a-standard-2 (helper) about $0.09/h. One round (helper for 10
+minutes, a test instance for 20, 30 GB of disk for that time, 2 GB in the
+bucket and a 1 GB image until cleanup) stays under $0.15.
+
+What the console shows, in order, and what a stop at each point means
+(the lines before `gvnic:` are those of [AWS](#aws)):
+
+| last line seen | meaning |
+|---|---|
+| nothing, or firmware lines only | the image did not boot: image features, GPT or ESP; Secure Boot on |
+| `acpi: SPCR ...`, `leaving boot services`, then nothing | the platform console does not work: `uart=` from the SPCR line |
+| `pci: ...` lines without `1ae0:0042` | no gVNIC function: the instance was not given `nic-type=GVNIC` |
+| `gvnic: FAILED: a BAR is not assigned` | the firmware left the card unconfigured; `pci_bar_fix` (as for ENA) would be the next step |
+| `gvnic: no MSI-X capability ...` or `... MSI-X left off` | DQO will run with late completions (see below) |
+| `gvnic: FAILED: no device description after 3 tries` | reset or admin queue: the register dump lines above it show how far it got |
+| `gvnic: options offered ... <bits>` | bit 2 GQI-RDA, 3 GQI-QPL, 4 DQO-RDA, 7 DQO-QPL: what this machine type has |
+| `gvnic: admin command refused, status ...`, then a hex dump | the command the device did not take, 64 bytes; `queue format did not start` follows and the next format is tried |
+| `gvnic: up, queue format X, ...` | queues exist in format X |
+| `net: no DHCP answer in 20 s; frames sent N, received 0` | nothing comes back in this format; `gvnic: nothing received ...` and the next format follow |
+| an address only after 10 s or more, slow answers, in a DQO format | completions arrive in batches: the MSI-X arrangement does not work on this machine |
+| `http: listening on A.B.C.D:8080`, `boot ms since entry: ...` | ready |
+| `gvnic: the device was reset by the host; starting it again`, `gvnic: up again` | a live migration (or other reset) was survived |
 
 ## Verified on hardware
 
@@ -791,6 +932,9 @@ measures speed.
 | 16550 console code on a QEMU `pci-serial` card | same bytes as the Linux binary |
 | Synthetic model of Qwen3-0.6B's shape and size (644 MB; 664 MB disk image, 3 GiB guest, 2 cores) | identical to the Linux binary |
 | ENA driver against a device model (`make test-ena-a64`): every admin command, TX / RX / LLQ descriptor and ring step decoded with layouts transcribed from the Linux headers; the model refuses malformed queue creations and drives each rung of the TX queue ladder | pass in 4 modes |
+| gVNIC driver against a device model (`make test-gvnic-a64`; `qemu-aarch64`, no system emulation): probe with a model configuration space (MSI-X table writes, with and without an ITS or the capability), reset and admin queue hand-over, every admin command and TX / RX descriptor decoded with layouts transcribed from the Linux headers, in GQI-QPL, GQI-RDA, DQO-QPL and DQO-RDA; rings wrapped several times; DQO completions out of order, twice, or naming no buffer; frames marked bad, oversized or in two buffers; a format that does not start; no answer from the network; a device reset by the host in mid-run; a device left configured by someone else | pass in 23 modes; 23 bugs planted in the driver were each caught |
+| TCP segment size from the card's MTU, virtio-net with the MTU set to 1460 by hand (one run, packet capture) | MSS 1420 offered, no IP packet over 1460 bytes in a 54 kB answer |
+| `pci_bar_size` on QEMU's NVMe and virtio-net functions (one run by hand) | 16 KiB, 4 KiB and 16 KiB as QEMU defines them; command register and BARs unchanged afterwards |
 | IORT lookup of the SMMU in front of a PCI function (`-M virt,iommu=smmuv3`) | finds it; SMMU disabled there, so no bypass is written |
 | Console fallback without a network card, prompt loop with typed input | works |
 | Stop request (`make test-baremetal-power-a64`): `system_powerdown` over QMP with the server idle, on the event register (`virt`: GICv2 / GICv3, EL1 / EL2) and on the PL061 pin (`virt-4.1`: GICv2 / GICv3, EL2); at the console prompt; `power=off`, `power=ged:`, `power=pl061:`, wrong addresses | powers off within 0.1 s of the request; ignored with `power=off`; a wrong address is reported and the image runs on |
@@ -829,6 +973,16 @@ measures speed.
   model; no Cobalt size, no timing against Linux there.
   The list is in [Azure](#not-tested-on-azure-and-limits).
 - Other clouds: no gVNIC (Google) driver.
+- Google Cloud: everything. The gVNIC driver has only met the device model
+  of its test, which is written from the same headers; the scripts have
+  only met a stand-in for `gcloud`. Open on first contact: the console UART,
+  the stop signal's source, the firmware (BARs, the file protocol on a
+  Hyperdisk, the disk layout), which queue formats an Arm machine type
+  offers, whether the MSI-X arrangement makes a DQO device write its
+  completions out on Arm, DHCP on Google's network, a live migration.
+  Frames whose TCP checksum the sender left to its card (possible between
+  two instances on one host) would be dropped; not looked into.
+- Azure: no VMBus / netvsc driver.
 - More than 64 cores are not used (`MAX_CPUS`, and the engine's 64-thread
   pool).
 - Page tables are one identity map, read/write/execute for RAM: no W^X, no
