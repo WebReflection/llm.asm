@@ -702,7 +702,7 @@ test-e2e-a64-list:
 #                        (aarch64/tests/q35_ref.py; python3 + numpy)
 #   test-q35-worker-a64  worker protocol on a v3 model (test-q35-worker-x86:
 #                        the x86 Qwen3.5 build)
-#   test-q35-export      exporter on a fabricated Qwen3.5 checkpoint
+#   (test-export, section 8, also exports a fabricated Qwen3.5 checkpoint)
 #   test-q35-a64         all of the a64 ones
 # Q35=<regex> selects cases, as E2E does in section 5.
 GOLDEN_Q35 ?= $(BUILD)/golden-q35
@@ -710,7 +710,7 @@ Q35        ?=
 Q35_REF_PY := $(A64_DIR)/tests/q35_ref.py
 
 .PHONY: golden-q35-x86 golden-q35-check test-q35-e2e-a64 test-q35-fast-a64 test-q35-rt-a64 test-q35-ref \
-        test-q35-worker-a64 test-q35-worker-x86 test-q35-export test-q35-a64
+        test-q35-worker-a64 test-q35-worker-x86 test-q35-a64
 
 $(GOLDEN_Q35)/MANIFEST.json: $(Q35_TARGET) $(SYNTH_PY) $(E2E_PY)
 	@test "$(HOST_ARCH)" = x86_64 || { echo "golden-q35-x86 records the x86 binary: x86_64 host only"; exit 1; }
@@ -1207,12 +1207,21 @@ test-threads-x86: $(TARGET) $(WORKER_DEP)
 # single file vs shards vs the exporter at EXPORT_REF (byte-identical), untied
 # lm_head refused; on an x86_64 host also x86 vs A64 exact on the exported files.
 EXPORT_REF ?= 47808f6
+# The exporter of the upstream change that defined .asmbin v3 (Qwen3.5), for
+# the byte comparison; skipped with a SKIP line when the commit is not in this
+# clone.
+EXPORT_REF35 ?= b8f5612
 .PHONY: test-export
-test-export: $(if $(filter x86_64,$(HOST_ARCH)),$(TARGET) $(A64_EXACT_TARGET))
+test-export: $(if $(filter x86_64,$(HOST_ARCH)),$(TARGET) $(Q35_TARGET) $(A64_EXACT_TARGET))
 	mkdir -p $(BUILD)/export-test
 	git show $(EXPORT_REF):scripts/export_weights.py > $(BUILD)/export-test/export_weights_ref.py
+	rm -f $(BUILD)/export-test/export_weights_ref35.py
+	-git show $(EXPORT_REF35):scripts/export_weights.py > $(BUILD)/export-test/export_weights_ref35.py 2>/dev/null \
+		|| rm -f $(BUILD)/export-test/export_weights_ref35.py
 	$(PYTHON) scripts/test_export.py --work $(BUILD)/export-test --old $(BUILD)/export-test/export_weights_ref.py \
-		$(if $(filter x86_64,$(HOST_ARCH)),--engines $(TARGET) $(A64_EXACT_TARGET) --run "$(A64_RUN)")
+		$(if $(filter x86_64,$(HOST_ARCH)),--engines $(TARGET) $(A64_EXACT_TARGET) --run "$(A64_RUN)") \
+		$$(test -f $(BUILD)/export-test/export_weights_ref35.py && echo --old35 $(BUILD)/export-test/export_weights_ref35.py) \
+		$(if $(filter x86_64,$(HOST_ARCH)),--engines35 $(Q35_TARGET) $(A64_EXACT_TARGET))
 
 # Decode benchmark (scripts/bench_compare.sh; sh + awk only, see its header).
 #   make bench-a64 MODEL=models/qwen3-0.6b-q8_0.asmbin [BENCH_THREADS="1 2 4 8 16 32 64"]

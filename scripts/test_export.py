@@ -13,8 +13,15 @@ test_export.py -- scripts/export_weights.py on fabricated checkpoints
      sharded
   5. optionally (--engines X86 A64 [--run PREFIX]): both engines load the
      exported file and print the same bytes
+  6. Qwen3.5 (.asmbin v3): a fabricated hybrid checkpoint, fp16 and fp32
+     scales: byte-identical to the upstream exporter that defined the format
+     (--old35, optional), single file == shards == with a tied lm_head.weight;
+     header fields; untied lm_head and a DeltaNet head dim other than 128
+     refused; optionally (--engines35 X86_QWEN35 A64) both engines print the
+     same bytes on the exported files
 
 Usage: test_export.py --work DIR --old OLD_EXPORTER.py [--engines BIN_X86 BIN_A64 --run "qemu-aarch64"]
+                      [--old35 UPSTREAM_V3_EXPORTER.py] [--engines35 BIN_X86_QWEN35 BIN_A64]
 """
 
 import argparse
@@ -22,6 +29,7 @@ import filecmp
 import os
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
 
@@ -65,6 +73,8 @@ def main():
     ap.add_argument("--old", required=True, help="exporter before sharded support (git show <rev>:scripts/export_weights.py)")
     ap.add_argument("--engines", nargs=2, metavar=("X86", "A64"))
     ap.add_argument("--run", default="", help="prefix for the A64 binary (e.g. qemu-aarch64)")
+    ap.add_argument("--old35", help="upstream exporter that introduced .asmbin v3 (git show <rev>:scripts/export_weights.py)")
+    ap.add_argument("--engines35", nargs=2, metavar=("X86_QWEN35", "A64"))
     a = ap.parse_args()
     w = a.work
     os.makedirs(w, exist_ok=True)
@@ -133,8 +143,81 @@ def main():
                 check(f"engines on {os.path.basename(model)} -t {t}: same stdout", ok,
                       f"x86 rc={rx.returncode} a64 rc={ra_.returncode}")
 
+    qwen35(a, w)
+
     print(f"\n{'ALL PASS' if not fails else str(len(fails)) + ' FAILED'}")
     return 1 if fails else 0
+
+
+def qwen35(a, w):
+    """Part 6: .asmbin v3."""
+    single = os.path.join(w, "q35a-single")
+    make(single, "--shape", "q35a")
+    outs = {}
+    for scale in ("fp16", "fp32"):
+        new = os.path.join(w, f"q35a-{scale}.asmbin")
+        r = export(EXPORT, single, new, scale)
+        check(f"qwen35 single-file {scale}: exported", r.returncode == 0, r.stderr.decode()[-400:])
+        outs[scale] = new
+        if a.old35:
+            old = os.path.join(w, f"q35a-up-{scale}.asmbin")
+            r = export(a.old35, single, old, scale)
+            check(f"qwen35 single-file {scale}: byte-identical to the upstream v3 exporter",
+                  r.returncode == 0 and same(old, new), r.stderr.decode()[-400:])
+    if not a.old35:
+        print("SKIP qwen35: comparison with the upstream v3 exporter (no --old35)")
+    if os.path.exists(outs["fp16"]):
+        with open(outs["fp16"], "rb") as f:
+            h = f.read(256)
+        u = lambda o: struct.unpack_from("<I", h, o)[0]
+        got = dict(version=u(4), dim=u(8), layers=u(16), rot=u(164), flags2=u(168), mask=struct.unpack_from("<Q", h, 136)[0],
+                   lin=(u(144), u(148), u(152), u(156), u(160)), eos=(u(48), u(52)), ids=struct.unpack_from("<10I", h, 176))
+        want = dict(version=3, dim=64, layers=4, rot=16, flags2=3, mask=0b0111, lin=(2, 2, 128, 128, 4), eos=(8002, 8000),
+                    ids=(8000, 8001, 8002, 8024, 8025, 846, 5455, 198, 271, 8033))
+        check("qwen35 header fields (dims, rotary dims, layer mask, DeltaNet shape, token ids, sampling limit)",
+              got == want, f"{got} != {want}")
+    for label, args in (("3 shards + index", ["--shards", "3"]), ("2 shards, no index", ["--shards", "2", "--no-index"]),
+                        ("4 shards + tied lm_head.weight", ["--shards", "4", "--lm-head"]),
+                        ("list-style merges", ["--merges", "list"])):
+        d = os.path.join(w, "q35a-v")
+        make(d, "--shape", "q35a", *args)
+        for scale in ("fp16", "fp32"):
+            o = os.path.join(w, f"q35v-{scale}.asmbin")
+            r = export(EXPORT, d, o, scale)
+            check(f"qwen35 {label} {scale}: identical to single-file", r.returncode == 0 and same(o, outs[scale]),
+                  r.stderr.decode()[-400:])
+    for label, args, text in (("untied lm_head", ["--untied"], "tie_word_embeddings is false"),
+                              ("DeltaNet head dim 64", ["--lin-dim", "64"], "Gated DeltaNet")):
+        d = os.path.join(w, "q35a-bad")
+        make(d, "--shape", "q35a", *args)
+        o = os.path.join(w, "q35-bad.asmbin")
+        if os.path.exists(o):
+            os.remove(o)
+        r = export(EXPORT, d, o)
+        msg = r.stderr.decode()
+        check(f"qwen35 {label} refused (exit 2, message)", r.returncode == 2 and text in msg, msg[-300:])
+    ba, bb = os.path.join(w, "q35b-single"), os.path.join(w, "q35b-sharded")
+    make(ba, "--shape", "q35b")
+    make(bb, "--shape", "q35b", "--shards", "3")
+    oa, ob = os.path.join(w, "q35b-a.asmbin"), os.path.join(w, "q35b-b.asmbin")
+    ra, rb = export(EXPORT, ba, oa), export(EXPORT, bb, ob)
+    check("qwen35 shape q35b (8 layers, 3 DeltaNet heads): single == sharded",
+          ra.returncode == 0 and rb.returncode == 0 and same(oa, ob), (ra.stderr + rb.stderr).decode()[-400:])
+    if a.old35:
+        oc = os.path.join(w, "q35b-up.asmbin")
+        r = export(a.old35, ba, oc)
+        check("qwen35 shape q35b: identical to the upstream v3 exporter", r.returncode == 0 and same(oa, oc))
+    if a.engines35:
+        x86, a64 = a.engines35
+        run_a64 = shlex.split(a.run) + [a64]
+        for model in (outs["fp16"], outs["fp32"], oa):
+            for t in ("1", "3"):
+                args = ["-m", model, "-p", "Hello there", "-n", "12", "-t", t, "--print-tokens"]
+                rx = run([x86] + args)
+                ra_ = run(run_a64 + args)
+                ok = rx.returncode == 0 and rx.stdout == ra_.stdout and ra_.returncode == 0
+                check(f"qwen35 engines on {os.path.basename(model)} -t {t}: same stdout", ok,
+                      f"x86 rc={rx.returncode} a64 rc={ra_.returncode} {rx.stderr[-200:]} {ra_.stderr[-200:]}")
 
 
 if __name__ == "__main__":
