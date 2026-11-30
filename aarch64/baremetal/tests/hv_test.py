@@ -501,8 +501,11 @@ class Nic:
             r = struct.pack("<IIIIIIIIIIIII", 0x80000002, 52, ident, 0, 1, 0, 1, 0, 8, 0x4000, 3, 0, 0)
         elif typ == 4:
             oid, blen, boff, vc = struct.unpack("<IIII", m[12:28])
-            check(length == 28 and oid == 0x01010101 and blen == 0 and boff == 20, "RNDIS QUERY oid %#x buffer %d at %d" % (oid, blen, boff))
-            r = struct.pack("<IIIIII", 0x80000004, 24 + 12 + 6, ident, 0, 6, 16 + 12) + bytes(12) + MAC
+            check(length == 28 and oid in (0x01010101, 0x00010114) and blen == 0 and boff == 20, "RNDIS QUERY oid %#x buffer %d at %d" % (oid, blen, boff))
+            if oid == 0x01010101:
+                r = struct.pack("<IIIIII", 0x80000004, 24 + 12 + 6, ident, 0, 6, 16 + 12) + bytes(12) + MAC
+            else:                       # media connect state: 0 = connected
+                r = struct.pack("<IIIIII", 0x80000004, 24 + 4, ident, 0, 4, 16) + struct.pack("<I", 0)
         elif typ == 5:
             oid, blen, boff, vc = struct.unpack("<IIII", m[12:28])
             check(length == 32 and oid == 0x0001010E and blen == 4 and boff == 20, "RNDIS SET oid %#x buffer %d at %d" % (oid, blen, boff))
@@ -699,7 +702,7 @@ def run_mode(args, name):
             check(nic.config == (1514, 0, 8), "NDIS config %s: mtu 1514, 802.1Q only (SR-IOV bit clear)" % (nic.config,))
         check(nic.ndis == ((6, 30) if top > 0x40000 else (6, 1)), "NDIS version %s" % (nic.ndis,))
         check(nic.recv[1] == 2 << 20 and nic.send[1] == 512 << 10, "buffer sizes %d %d" % (nic.recv[1], nic.send[1]))
-        check(nic.rndis_seen == [2, 4, 5] and nic.filter == 0xD, "RNDIS messages %s filter %s" % (nic.rndis_seen, nic.filter))
+        check(nic.rndis_seen == [2, 4, 5, 4] and nic.filter == 0xD, "RNDIS messages %s filter %s" % (nic.rndis_seen, nic.filter))
         nsect = min(nic.send[1] // nic.section, 128)
         n["messages"] = len(host.seen)
 

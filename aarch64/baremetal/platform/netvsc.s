@@ -73,7 +73,8 @@
         .equ    NV_SEQ,         CH_SIZE + 112
         .equ    NV_VER,         CH_SIZE + 120
         .equ    NV_VF,          CH_SIZE + 128
-        .equ    NV_SIZE,        CH_SIZE + 136
+        .equ    NV_NSTATUS,     CH_SIZE + 136   // status indications reported
+        .equ    NV_SIZE,        CH_SIZE + 144
 
         .text
         .global netvsc_probe, netvsc_tx, netvsc_rx, netvsc_mac
@@ -255,7 +256,31 @@ nv_rndis_in:
         bl      k_memcpy
         mov     x0, x25
         b       9f
-2:      tbz     w22, #31, 8f                    // a completion: keep it for nv_rndis_req
+2:      cmp     w22, #7                         // status indication {u32 status, ..}: say
+        b.ne    3f                              // what the link does (the first few)
+        cmp     x23, #12
+        b.lo    8f
+        ADRL    x24, g_nv
+        ldr     x9, [x24, #NV_NSTATUS]
+        cmp     x9, #8
+        b.hs    8f
+        add     x9, x9, #1
+        str     x9, [x24, #NV_NSTATUS]
+        ldr     w25, [x19, #8]
+        KPUTS   "netvsc: status indication 0x"
+        mov     x0, x25
+        bl      kputx
+        ldr     w9, =0x4001000B
+        cmp     w25, w9
+        b.ne    21f
+        KPUTS   " (media connect)"
+21:     ldr     w9, =0x4001000C
+        cmp     w25, w9
+        b.ne    22f
+        KPUTS   " (media disconnect)"
+22:     KPUTS   "\n"
+        b       8f
+3:      tbz     w22, #31, 8f                    // a completion: keep it for nv_rndis_req
         ADRL    x0, g_nv_rn
         mov     w1, #0
         mov     x2, #RN_MAX
@@ -270,6 +295,7 @@ nv_rndis_in:
         str     x22, [x9, #NV_RN_GOT]
 8:      mov     x0, #0
 9:      LEAVE
+        .ltorg
 
 // nv_comp(x0 = bytes of the packet in g_nv_pkt): a completion from the host.
 // For the NVSP request in flight its message is the answer; for a sent frame
@@ -821,6 +847,34 @@ netvsc_probe:
         ldr     w9, [x24, #12]
         cbnz    w9, .Lrndis
 
+        // QUERY of the media state (0: connected), for the console line only
+        mov     w9, #4
+        mov     w10, #28
+        stp     w9, w10, [x28]
+        mov     w9, #4
+        ldr     w10, =0x00010114
+        stp     w9, w10, [x28, #8]
+        mov     w10, #20
+        stp     wzr, w10, [x28, #16]
+        str     wzr, [x28, #24]
+        mov     x0, #28
+        ldr     w1, =0x80000004
+        bl      nv_rndis_req
+        mov     x19, #2                         // 2: not answered
+        cbnz    x0, 81f
+        ldr     w9, [x24, #12]
+        cbnz    w9, 81f
+        ldp     w9, w10, [x24, #16]
+        cmp     w9, #4
+        b.lo    81f
+        add     x10, x10, #8
+        add     x11, x10, #4
+        cmp     x11, #RN_MAX
+        b.hi    81f
+        ldr     w19, [x24, x10]
+        cmp     w19, #0
+        cset    x19, ne
+81:
         KPUTS   "netvsc: up, nvsp "
         lsr     x0, x23, #16
         bl      kputu
@@ -839,7 +893,13 @@ netvsc_probe:
         KPUTS   " x "
         mov     x0, x27
         bl      kputu
-        KPUTS   "\n"
+        cbz     x19, 82f
+        cmp     x19, #1
+        b.ne    83f
+        KPUTS   ", media disconnected"
+        b       83f
+82:     KPUTS   ", media connected"
+83:     KPUTS   "\n"
         mov     x0, #0
         b       9f
 .Lsend: ADRL    x0, s_e_send

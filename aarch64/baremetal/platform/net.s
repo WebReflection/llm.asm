@@ -19,6 +19,7 @@
         .equ    TX_L4,          34
         .equ    DHCP_INIT,      0
         .equ    DHCP_SELECT,    1
+        .equ    DHCP_FIRST_NS,  250000000
         .equ    DHCP_REQUEST,   2
         .equ    DHCP_BOUND,     3
         .equ    DHCP_RENEW,     4
@@ -94,7 +95,8 @@ net_start:
         bl      dhcp_send
         bl      plat_clock_ns
         mov     x20, x0
-        ldr     x9, =2000000000
+        ldr     x9, =DHCP_FIRST_NS              // a DISCOVER nobody answers is sent again
+        STG     x9, g_dhcp_wait                 // after 0.25, 0.5, 1, then every 2 s
         add     x9, x0, x9
         STG     x9, g_dhcp_at
         ldr     x9, =20000000000
@@ -125,7 +127,14 @@ net_start:
         KPUTS   " gateway "
         LDG     w0, g_net_gw
         bl      net_put_ip
-        KPUTS   "\n"
+        LDG     x9, g_dhcp_sent
+        cmp     x9, #1
+        b.ls    6f
+        KPUTS   " (the DHCP server answered DISCOVER number "
+        LDG     x0, g_dhcp_sent
+        bl      kputu
+        KPUTS   ")"
+6:      KPUTS   "\n"
         mov     x0, #0
         b       9f
 .Lfail: mov     x0, #1
@@ -470,7 +479,12 @@ dhcp_send:
         mov     x29, sp
         stp     x19, x20, [sp, #16]
         mov     w19, w0
-        LDG     x9, g_nic_trace
+        cmp     w19, #1
+        b.ne    0f
+        LDG     x9, g_dhcp_sent
+        add     x9, x9, #1
+        STG     x9, g_dhcp_sent
+0:      LDG     x9, g_nic_trace
         cbz     x9, 0f
         KPUTS   "dhcp: sending message type "
         mov     x0, x19
@@ -696,7 +710,16 @@ dhcp_timer:
         mov     w0, #3
         bl      dhcp_send
         b       9f
-2:      mov     w9, #DHCP_SELECT                // no offer or no ACK: discover again
+2:      LDG     x9, g_dhcp_wait                 // no offer or no ACK: discover again,
+        cbz     x9, 3f                          // at a doubling interval up to 2 s
+        sub     x0, x0, x11
+        lsl     x9, x9, #1
+        cmp     x9, x11
+        csel    x9, x9, x11, lo
+        STG     x9, g_dhcp_wait
+        add     x0, x0, x9
+        STG     x0, g_dhcp_at
+3:      mov     w9, #DHCP_SELECT
         STG     w9, g_dhcp_state
         mov     w0, #1
         bl      dhcp_send
@@ -720,5 +743,7 @@ g_dhcp_xid:     .quad 0
 g_dhcp_offer:   .quad 0
 g_dhcp_server:  .quad 0
 g_dhcp_at:      .quad 0
+g_dhcp_wait:    .quad 0                         // interval before the next DISCOVER
+g_dhcp_sent:    .quad 0                         // DISCOVERs sent
 g_net_rx:       .skip NIC_MTU_BUF
 g_net_tx:       .skip NIC_MTU_BUF
