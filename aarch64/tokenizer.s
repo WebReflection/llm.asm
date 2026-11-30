@@ -18,7 +18,6 @@
         .global tok_encode_bpe
         .global tok_build_chat_prompt
         .global tok_write_stdout
-        .global g_tok_pretok
 
 .macro  ADDR reg, sym
         adrp    \reg, \sym
@@ -130,9 +129,10 @@ tok_bpe_piece:
 
 // ----------------------------------------------------------------------------
 // uint64 tok_encode_bpe(const uint8 *text, uint64 len, uint32 *out_toks, uint64 max_toks)
-// The text as one piece (the default, as x86), or with --pretok cut into the
-// pieces of the reference tokenizer's pre-tokenizer (pretok.s), each encoded
-// by itself: merges do not cross a piece.
+// The text as one piece (as x86; the exact build's default), or cut into the
+// pieces of the reference tokenizer's pre-tokenizer (pretok.s; the fast
+// build's default), each encoded by itself: merges do not cross a piece.
+// g_tok_pretok (matmul.s) says which.
 // ----------------------------------------------------------------------------
         .type tok_encode_bpe, %function
 tok_encode_bpe:
@@ -297,5 +297,3 @@ tok_write_stdout:
 
         .bss
         .balign 8
-g_tok_pretok:                                   // --pretok: 1 = pre-tokenize as the reference does
-        .skip   8
