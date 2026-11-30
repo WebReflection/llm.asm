@@ -10,7 +10,7 @@
         .text
         .global _start
         .global kputs, kputx, kputu, acpi_find, plat_clock_ns, plat_probe32, psci_call
-        .global ob_s, ob_u, g_cfg, g_rsdp
+        .global ob_s, ob_u, g_cfg, g_rsdp, hv_detect, hv_ic_init, hv_ic_poll
 
 _start: ADRL    x19, table
         mov     x20, #0
@@ -56,6 +56,9 @@ plat_clock_ns:
 plat_probe32:
 psci_call:
 ob_s:
+hv_detect:
+hv_ic_init:
+hv_ic_poll:
 ob_u:   mov     x0, #0
         ret
 

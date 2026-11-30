@@ -676,6 +676,15 @@ def run_mode(args, name):
         check(3 in host.channels and len(host.channels) == 1, "channels open after hv_ic_init: %s" % list(host.channels))
         check(stop_poll() == 0, "a stop reported before any was sent")
         check(len(ic.answers) == 1, "no answer to the version negotiation")
+
+        def power_json():
+            n_, at = g.cmd(9)
+            return __import__("json").loads(g.mem.rd(at, n_))
+
+        if power:
+            j = power_json()
+            check(j["source"] == "hyperv" and j["request"] == "none" and j["action"] == "none" and "address" not in j,
+                  "power_json before a request: %s" % j)
         mtype, status, body = ic.answers[0]
         check(mtype == 0 and struct.unpack("<HHIHHHH", body) == (1, 1, 0, 3, 0, 3, 2), "negotiation answer %s" % body.hex())
 
@@ -812,6 +821,10 @@ def run_mode(args, name):
         check(r == (1 if power or not restart else 2), "after a %s request the poll returned %d" % ("restart" if restart else "shutdown", r))
         check(ic.answers[-1][:2] == (3, 0), "shutdown answer %s" % (ic.answers[-1][:2],))
         check(host.eoms == host.delivered and not host.msgs, "%d messages delivered, EOM written %d times" % (host.delivered, host.eoms))
+        if power:                       # what /v1/internal/power and its event route answer
+            j = power_json()
+            want_j = ("Hyper-V restart", "reset") if restart else ("Hyper-V shutdown", "poweroff")
+            check((j["source"], j["request"], j["action"]) == ("hyperv",) + want_j, "power_json after the request: %s" % j)
         if power:                       # power_off: PSCI SYSTEM_RESET after a restart request, else SYSTEM_OFF
             psci = g.cmd(8)[0]
             check(psci == (0x84000009 if restart else 0x84000008), "PSCI call %#x after a %s request" % (psci, "restart" if restart else "shutdown"))

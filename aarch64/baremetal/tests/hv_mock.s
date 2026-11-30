@@ -26,6 +26,8 @@
 //   4 hv_ic_init   5 hv_ic_poll   6 power_init   7 power_poll
 //   8 power_off: its PSCI call ends the program; the function id is the
 //     last "result" reported
+//   9 power_json: the text it appends (through ob_s / ob_u) is at the
+//     address in the second value, its length the result
 // The console goes to stderr.
 // ============================================================================
 
@@ -46,7 +48,7 @@
         .global _start
         .global hv_hvc, acpi_find, plat_alloc, plat_clock_ns, cfg_num
         .global kputs, kputx, kputu, kputc, g_el2, g_cfg, g_nic_trace
-        .global g_rsdp, plat_probe32, psci_call
+        .global g_rsdp, plat_probe32, psci_call, ob_s, ob_u
 
 // ---- the hypervisor ----------------------------------------------------------
 hv_hvc: stp     x29, x30, [sp, #-80]!
@@ -125,6 +127,32 @@ psci_call:                                      // report the function, then sto
         mov     x8, #SYS_exit
         svc     #0
         .ltorg
+// ob_s(x0 = string), ob_u(x0 = number): what http.s offers power_json
+ob_s:   LDG     x9, m_ob
+        LDG     x10, m_ob_len
+1:      ldrb    w11, [x0], #1
+        cbz     w11, 2f
+        strb    w11, [x9, x10]
+        add     x10, x10, #1
+        b       1b
+2:      STG     x10, m_ob_len, x11
+        ret
+ob_u:   sub     sp, sp, #32
+        add     x10, sp, #31
+        strb    wzr, [x10]
+        mov     x11, #10
+1:      udiv    x12, x0, x11
+        msub    x13, x12, x11, x0
+        add     w13, w13, #'0'
+        strb    w13, [x10, #-1]!
+        mov     x0, x12
+        cbnz    x0, 1b
+        mov     x0, x10
+        mov     x14, x30
+        bl      ob_s
+        mov     x30, x14
+        add     sp, sp, #32
+        ret
 cfg_num:
         cbz     x0, 1f
         b       k_atou
@@ -219,6 +247,9 @@ _start: ldr     x19, [sp]                       // argc
 1:      mov     x0, #4096
         bl      plat_alloc
         mov     x22, x0                         // receive buffer
+        mov     x0, #4096
+        bl      plat_alloc
+        STG     x0, m_ob
         mov     x23, #0                         // result of the last command
         mov     x24, #0
 .Lnext: ldr     x0, =CALL_NEXT
@@ -243,6 +274,8 @@ _start: ldr     x19, [sp]                       // argc
         b.eq    .Lppoll
         cmp     x0, #8
         b.eq    .Lpoff
+        cmp     x0, #9
+        b.eq    .Lpjson
 .Lbad:  mov     x0, #3
         b       .Lout
 .Lprobe:
@@ -276,6 +309,12 @@ _start: ldr     x19, [sp]                       // argc
 .Lppoll:
         bl      power_poll
         mov     x23, x0
+        b       .Lnext
+.Lpjson:
+        STG     xzr, m_ob_len
+        bl      power_json
+        LDG     x23, m_ob_len
+        LDG     x24, m_ob
         b       .Lnext
 .Lpoff: bl      power_off
 .Lexit: mov     x0, #0
@@ -316,6 +355,8 @@ m_dsdt_end:
         .balign 8
 m_heap:         .quad 0
 m_clock:        .quad 0
+m_ob:           .quad 0
+m_ob_len:       .quad 0
 g_el2:          .quad 0
 g_rsdp:         .quad 0
 g_nic_trace:    .quad 0
