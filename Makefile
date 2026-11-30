@@ -1644,6 +1644,16 @@ test-gguf-real-a64: $(A64_EXACT_TARGET) $(A64_FAST_TARGET)
 	$(PYTHON) $(A64_DIR)/tests/gguf_test.py --real "$(GGUF)" $(if $(GGUF_ASMBIN),--real-asmbin "$(GGUF_ASMBIN)") \
 		--run "$(A64_RUN)" --bin exact=$(A64_EXACT_TARGET) --bin fast=$(A64_FAST_TARGET)
 
+# --pretok against the reference tokenizer (Hugging Face `tokenizers`, a Python
+# package the test needs; without it the test prints SKIP): the generated GGUF
+# file's vocabulary, hand-written cases and scripts/eval_texts.
+#   make test-pretok-a64 [PRETOK_GGUF=file.gguf]
+PRETOK_GGUF ?= $(GGUF_DIR)/synth-g1.gguf
+.PHONY: test-pretok-a64
+test-pretok-a64: $(A64_EXACT_TARGET) $(GGUF_DIR)/gguf.json
+	$(PYTHON) $(A64_DIR)/tests/pretok_test.py --bin $(A64_EXACT_TARGET) --gguf $(PRETOK_GGUF) --run "$(A64_RUN)" \
+		--texts $(wildcard scripts/eval_texts/*.txt)
+
 # The load step: models streamed into the layouts of forced kernels, files the
 # engine refuses, and a case the load step leaves to the engine.
 BM_LOAD_MODELS ?= $(WORKER_MODELS)/synth-s1-v2.asmbin $(WORKER_MODELS)/synth-q1-q4k.asmbin \

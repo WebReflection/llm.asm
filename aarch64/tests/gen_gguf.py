@@ -2,6 +2,7 @@
 """gen_gguf.py -- small Qwen3-shaped GGUF files for the loader tests.
 
   gen_gguf.py --out DIR [--seed N]
+  gen_gguf.py --out DIR --tokenizer-from REAL.gguf    the small model with a real file's vocabulary
 
 Writes DIR/synth-g1.gguf (random Q8_0 matrices and F32 norm vectors, dim 64,
 2 layers; a made-up byte-level BPE vocabulary of 151936 entries with the Qwen
@@ -117,9 +118,10 @@ def kv(key, t, v):
 
 
 def build(rng, template, version=3, arch=b"qwen3", drop_key=None, key_as_string=None, retype=None,
-          drop_tensor=None, reshape=None, extra_tensor=None, bad_offset=None, bad_merge=False, user_at=872):
+          drop_tensor=None, reshape=None, extra_tensor=None, bad_offset=None, bad_merge=False, user_at=872,
+          vocab=None):
     dim, hidden, layers, heads, kv_heads, head_dim = 64, 96, 2, 2, 1, 32
-    tokens, types, merges = vocabulary(rng)
+    tokens, types, merges = vocab or vocabulary(rng)
     if bad_merge:
         merges[5] = b"zz qq"
     if user_at != 872:
@@ -178,9 +180,21 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
     ap.add_argument("--seed", type=int, default=7)
+    ap.add_argument("--tokenizer-from", metavar="GGUF",
+                    help="write only DIR/synth-realtok.gguf: the small model with this file's tokens and merges")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     template = open(os.path.join(HERE, "qwen3_chat_template.jinja"), "rb").read()
+    if a.tokenizer_from:
+        import sys
+        sys.path.insert(0, os.path.join(HERE, "..", "..", "scripts"))
+        import gguf_to_asmbin
+        k = gguf_to_asmbin.GGUF(a.tokenizer_from).kv
+        blob, _ = build(np.random.default_rng(a.seed), template,
+                        vocab=(k["tokenizer.ggml.tokens"], k["tokenizer.ggml.token_type"], k["tokenizer.ggml.merges"]))
+        open(os.path.join(a.out, "synth-realtok.gguf"), "wb").write(blob)
+        print("wrote %s/synth-realtok.gguf (%d bytes)" % (a.out, len(blob)))
+        return
     good, meta = build(np.random.default_rng(a.seed), template)
     T = "error: GGUF tensor "
     bad = {
