@@ -25,6 +25,7 @@ import argparse
 import http.client
 import json
 import os
+import re
 import shlex
 import shutil
 import socket
@@ -207,6 +208,86 @@ def cmd_console(args):
         print("ok   16550 console (pci-serial): same bytes")
     print("image %s: %d bytes, disk image with the last model: %d bytes" %
           (args.efi, os.path.getsize(args.efi), m.size))
+    return fails
+
+
+LOAD_KERNELS = ["", "--kernel il16sdot --q4-kernel q4il", "--kernel il8mmla --q4-kernel q4r1",
+                "--kernel r1legacy --q4-kernel q4il"]
+
+
+def cmd_load(args):
+    """The engine's load step: the model streamed into each kernel's layout gives the Linux
+    binary's bytes; the file is not kept in memory; a file the engine refuses gives the
+    Linux binary's error line; what the load step leaves to the engine still arrives whole."""
+    fails = 0
+    prompt, n = CONSOLE_PROMPTS[1][0], 10
+    smp = args.smp[-1]
+    for model in args.model:
+        size = os.path.getsize(model)
+        for opts in LOAD_KERNELS:
+            cfg = "mode=console\nmodel=model.bin\nthreads=%d\nprompt=%s\nmax_tokens=%d\n" % (smp, prompt, n)
+            if opts:
+                cfg += "engine=%s\n" % opts
+            m = Machine(args, cfg, smp, model)
+            try:
+                s = m.wait_exit()
+            finally:
+                m.close()
+            name = "%s [%s]" % (os.path.basename(model), opts or "kernel from the table")
+            a, b = s.find(b"[generate]\r\n"), s.rfind(b"\r\n[done status=0 ")
+            cmd = shlex.split(args.run) + [args.linux, "-m", model, "-p", prompt, "-n", str(n), "-t", str(smp)]
+            r = subprocess.run(cmd + opts.split(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=600)
+            k = re.search(rb"payload (\d+) bytes, loaded (\d+) bytes", s)
+            if a < 0 or b < 0 or r.returncode != 0 or s[a + 12:b] != r.stdout[:-1]:
+                print("FAIL %s:\n%s" % (name, s.decode("latin1")[-1500:]))
+                fails += 1
+            elif not k or int(k.group(1)) != 0 or not size <= int(k.group(2)) <= size + size // 8 + (1 << 20):
+                print("FAIL %s: memory of the load step: %r (file %d bytes)" % (name, k and k.groups(), size))
+                fails += 1
+            else:
+                print("ok   %s (%d bytes; file %d, loaded %s)" % (name, b - a - 12, size, k.group(2).decode()))
+
+    def refused(name, model, extra, want_line, want_exit, whole):
+        cfg = "mode=console\nmodel=model.bin\nthreads=1\nprompt=hello\nmax_tokens=4\n" + extra
+        m = Machine(args, cfg, 1, model)
+        try:
+            s = m.wait_exit()
+        finally:
+            m.close()
+        k = re.search(rb"payload (\d+) bytes", s)
+        ok = (want_line in s.replace(b"\r\n", b"\n") and want_exit in s and b"[generate]" not in s
+              and k is not None and (int(k.group(1)) > 0) == whole)
+        print("%s %s" % ("ok  " if ok else "FAIL", name))
+        if not ok:
+            print(s.decode("latin1")[-1500:])
+        return 0 if ok else 1
+
+    # a model file cut short: the Linux binary's error line, from the load step
+    first = args.model[0]
+    tmp = tempfile.mkdtemp(prefix="bm-load-")
+    try:
+        cut = os.path.join(tmp, "cut.asmbin")
+        with open(first, "rb") as f, open(cut, "wb") as g:
+            g.write(f.read(os.path.getsize(first) * 2 // 3))
+        r = subprocess.run(shlex.split(args.run) + [args.linux, "-m", cut, "-p", "hello", "-n", "4"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=600)
+        line = r.stderr.strip().split(b"\n")[-1] + b"\n"
+        if r.returncode != 2 or not line.startswith(b"error: "):
+            print("FAIL truncated model: the Linux binary said %r (exit %d)" % (line, r.returncode))
+            fails += 1
+        fails += refused("truncated model: %s" % line.decode().strip(), cut, "", line + b"engine_load failed\n",
+                         b"[exit 2]", False)
+        junk = os.path.join(tmp, "junk.asmbin")
+        with open(junk, "wb") as g:
+            g.write(b"not a model file\n" * 100)
+        fails += refused("a file that is no model", junk, "", b"error: failed to load .asmbin model\nengine_load failed\n",
+                         b"[exit 2]", False)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    # a kernel name the engine does not know: the load step leaves the file to the engine,
+    # which gets it whole and refuses the name itself
+    fails += refused("unknown kernel name: left to the engine", first, "engine=--kernel nosuch\n",
+                     b"unknown --kernel", b"engine_init failed", True)
     return fails
 
 
@@ -479,9 +560,14 @@ def server_only(args, port):
         vals = [ms[k] for k in order]
         mem = j["memory_bytes"]
         ok = (st == 200 and all(v > 0 for v in vals) and vals == sorted(vals) and j["uptime_ms"] >= vals[-1]
-              and mem["payload"] > 0 and mem["page_tables"] > 0 and mem["engine"] > 0
+              and mem["payload"] == 0 and mem["loaded"] > 0 and mem["page_tables"] > 0 and mem["engine"] > 0
               and mem["in_use_besides_payload"] >= mem["engine"] + mem["page_tables"] and mem["free"] > 0
-              and j["cpus"] >= 1 and j["threads"] >= 1 and j["model_read_bytes_per_s"] > 0)
+              and j["cpus"] >= 1 and j["threads"] >= 1 and j["model_read_bytes_per_s"] > 0
+              # the load step: the model's bytes were read once, into about as much memory
+              and j["model_file_bytes"] == os.path.getsize(args.model[0])
+              and j["model_file_bytes"] <= j["model_read_bytes"] <= j["model_file_bytes"] + 65536
+              and mem["loaded"] <= j["model_file_bytes"] + j["model_file_bytes"] // 8 + (1 << 20)
+              and j["model_load_ms"] >= j["model_read_ms"] > 0)
     except Exception as e:
         ok, j = False, repr(e)
     check("/v1/internal/boot", ok, "" if ok else str(j))
@@ -846,7 +932,7 @@ def power_cut(args):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["console", "server", "echo", "power"])
+    ap.add_argument("cmd", choices=["console", "server", "echo", "power", "load"])
     ap.add_argument("--efi", required=True, help="BOOTAA64.EFI")
     ap.add_argument("--model-efi", help="power: image with the real engine for the mid-answer cases")
     ap.add_argument("--linux", help="Linux asm-llm binary of the same build mode")
@@ -862,7 +948,8 @@ def main():
     args = ap.parse_args()
     args.smp = [int(x) for x in args.smp.split(",")]
     args.machine = args.machine.split(";")
-    fails = {"console": cmd_console, "server": cmd_server, "echo": cmd_echo, "power": cmd_power}[args.cmd](args)
+    fails = {"console": cmd_console, "server": cmd_server, "echo": cmd_echo, "power": cmd_power,
+             "load": cmd_load}[args.cmd](args)
     print("%s: %s" % (args.cmd, "all passed" if not fails else "%d FAILED" % fails))
     sys.exit(1 if fails else 0)
 

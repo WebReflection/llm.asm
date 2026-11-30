@@ -1574,7 +1574,8 @@ BM_TEST_PY  := $(BM_DIR)/tests/bm_test.py
 
 .PHONY: baremetal-a64 baremetal-image-a64 baremetal-run-a64 test-baremetal-a64 \
         test-baremetal-console-a64 test-baremetal-server-a64 test-baremetal-echo-a64 test-ena-a64 test-gvnic-a64 test-baremetal-big-a64 test-baremetal-models-a64 \
-        test-baremetal-power-a64 test-power-scan-a64 test-baremetal-big-q4k-a64 test-hyperv-a64
+        test-baremetal-power-a64 test-power-scan-a64 test-baremetal-big-q4k-a64 test-hyperv-a64 \
+        test-baremetal-load-a64
 baremetal-a64: $(BM_EFI)
 
 $(BM_BUILD)/platform/%.o: $(BM_DIR)/platform/%.s $(BM_DIR)/platform/bm.inc $(BM_DIR)/platform/hv.inc
@@ -1643,6 +1644,14 @@ test-baremetal-models-a64: $(BM_BUILD)/asmllm-fast/BOOTAA64.EFI $(A64_FAST_TARGE
 	$(PYTHON) $(BM_TEST_PY) server --efi $(BM_BUILD)/asmllm-fast/BOOTAA64.EFI --linux $(A64_FAST_TARGET) \
 		--run "$(A64_RUN)" --model $(GOLDEN_Q35)/models/synth-q1-v3.asmbin --smp $(BM_TEST_SMP) \
 		--go-server $(BUILD)/server/server
+
+# The load step: models streamed into the layouts of forced kernels, files the
+# engine refuses, and a case the load step leaves to the engine.
+BM_LOAD_MODELS ?= $(WORKER_MODELS)/synth-s1-v2.asmbin $(WORKER_MODELS)/synth-q1-q4k.asmbin \
+                  $(WORKER_MODELS)/synth-q0-q40e.asmbin $(GOLDEN_Q35)/models/synth-q1-v3.asmbin
+test-baremetal-load-a64: $(BM_BUILD)/asmllm-fast/BOOTAA64.EFI $(A64_FAST_TARGET)
+	$(PYTHON) $(BM_TEST_PY) load --efi $(BM_BUILD)/asmllm-fast/BOOTAA64.EFI --linux $(A64_FAST_TARGET) \
+		--run "$(A64_RUN)" $(foreach m,$(BM_LOAD_MODELS),--model $(m)) --smp 2
 
 test-baremetal-echo-a64: $(BM_BUILD)/echo/BOOTAA64.EFI
 	$(PYTHON) $(BM_TEST_PY) echo --efi $(BM_BUILD)/echo/BOOTAA64.EFI --smp $(BM_TEST_SMP)
@@ -1721,4 +1730,4 @@ test-baremetal-big-q4k-a64: $(BM_BUILD)/asmllm-fast/BOOTAA64.EFI $(A64_FAST_TARG
 		--run "$(A64_RUN)" --model $(BUILD)/bm-big/q06-q4k.asmbin --smp 2 --mem 3G --timeout 600 --prompts 1
 
 test-baremetal-a64: test-ena-a64 test-gvnic-a64 test-hyperv-a64 test-baremetal-console-a64 test-baremetal-server-a64 test-baremetal-models-a64 \
-                    test-baremetal-echo-a64 test-baremetal-power-a64
+                    test-baremetal-echo-a64 test-baremetal-power-a64 test-baremetal-load-a64
