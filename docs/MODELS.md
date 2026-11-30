@@ -147,7 +147,7 @@ Checked with that file under emulation (2026-11-30, fast build, `r2pf512` and `q
 - `scripts/gguf_ref.py`, 12 token positions: the engine's logits differ from the numpy reference on the loader's weights by at most 1.3% of the spread of a position's logits, the most likely token is the same at all 12, KL 0.0009.
 - The same reference on the file's own Q6_K values against the requantized ones: at most 1.9% of the spread, same most likely token at all 12, KL 0.0004. That is what the Q6_K to Q8_0 step costs on this sample; no perplexity was measured, and no comparison with llama.cpp on the same file was made.
 
-Not done: F16 and F32 matrices and the other K formats (Q3_K, Q5_K, Q2_K), a 6-bit kernel, perplexity of a Q4_K_M file, Qwen3.5, a Q4_K_M file on hardware or on the bare-metal image with a real file, GGUF versions 1 and 2, big-endian files. `tokenizer.ggml.pre` is not read: the pre-tokenizer is the `--pretok` option, for any model file.
+Not done: F16 and F32 matrices and the other K formats (Q3_K, Q5_K, Q2_K), a 6-bit kernel, perplexity of a Q4_K_M file, Qwen3.5, a Q4_K_M file on hardware or on the bare-metal image with a real file, GGUF versions 1 and 2, big-endian files. `tokenizer.ggml.pre` is not read: the pre-tokenizer is the build's default or `--pretok` / `--no-pretok`, for any model file.
 
 ## Format versions
 
@@ -234,7 +234,9 @@ Qwen3.5 files (v3, Qwen3.5 layout):
 
 The messages are listed in [aarch64/DESIGN.md](../aarch64/DESIGN.md), "Model shapes and the larger Qwen3 models".
 
-Tokenizer: by default there is no regex pre-tokenizer, for Qwen3 and Qwen3.5 alike (as upstream), and prompts where it matters, such as code and indentation, can tokenize differently from Hugging Face. The ARM64 engine has the pre-tokenizer behind `--pretok` (bare-metal image: `engine=--pretok`): text is cut into the pieces of the reference's regular expression before BPE. It is off by default because the x86 engine has no such step and exact mode is compared with it byte for byte. With the Qwen3 vocabulary, 10 of 47 test chunks (hand-written cases and `scripts/eval_texts`) get other ids without it; with it all 47 get the reference's ids. Not covered: NFC normalization of the text and special tokens written inside it, which the reference handles before this step.
+## Tokenizer
+
+Upstream's tokenizer has no regex pre-tokenizer, for Qwen3 and Qwen3.5 alike, and prompts where it matters, such as code and indentation, can tokenize differently from Hugging Face. The ARM64 engine has the pre-tokenizer: text is cut into the pieces of the reference's regular expression before BPE. It is on by default in the fast build (Linux binary, worker mode and server, bare-metal image) and off in the exact build, because the x86 engine has no such step and exact mode is compared with it byte for byte. `--pretok` and `--no-pretok` set it in either build (bare-metal image: `engine=--no-pretok`). With the Qwen3 vocabulary, 10 of 47 test chunks (hand-written cases and `scripts/eval_texts`) get other ids without it; with it all 47 get the reference's ids. Not covered: NFC normalization of the text and special tokens written inside it, which the reference handles before this step.
 
 ## Memory
 

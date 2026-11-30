@@ -2321,7 +2321,7 @@ forward pass on the same converted weights and compares logits. Results
 with the stock Qwen3-0.6B file and a Qwen3-1.7B Q4_K_M file:
 docs/MODELS.md, "GGUF".
 
-## Pre-tokenizer (`aarch64/pretok.s`, `--pretok`)
+## Pre-tokenizer (`aarch64/pretok.s`, `--pretok` / `--no-pretok`)
 
 The reference tokenizer splits text with
 
@@ -2353,8 +2353,11 @@ library's own regex engine (its Unicode tables are newer than Python's
 `unicodedata`: 4302 more letters). A byte that starts no valid UTF-8
 sequence is a character in no class.
 
-Off by default: x86 has no such step and exact mode is compared with it on
-prompts. Not done: NFC normalization and special tokens inside text (the
+On by default in the fast build, off in the exact build: x86 has no such
+step and exact mode is compared with it on prompts. The switch
+`g_tok_pretok` is defined in `matmul.s`, the one object assembled per mode
+(`.quad 1 - A64_EXACT`); `--pretok` / `--no-pretok` write it. Tests that
+compare a fast build with the x86 recordings run it with `--no-pretok`. Not done: NFC normalization and special tokens inside text (the
 reference does both before splitting); `(?i)` is ASCII only (the reference
 also folds U+017F to `s`). Test: `make test-pretok-a64`
 (docs/TESTING.md); with the Qwen3 vocabulary all 47 chunks give the
