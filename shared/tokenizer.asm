@@ -18,13 +18,66 @@ section .text
 
 global tok_encode_bpe
 global tok_build_chat_prompt
+%ifndef BARE_METAL
+global g_tok_pretok
+extern pretok_next
+%endif
 global tok_write_stdout
 
 ; ----------------------------------------------------------------------------
 ; uint64 tok_encode_bpe(const uint8 *text, uint64 len, uint32 *out_toks, uint64 max_toks)
 ; rdi = text, rsi = len, rdx = out_toks, rcx = max_toks -> rax = n_tokens
+; The text as one piece, or (g_tok_pretok, --pretok) cut into the pieces of
+; the reference tokenizer's pre-tokenizer (pretok.asm), each encoded by
+; itself: merges do not cross a piece.
 ; ----------------------------------------------------------------------------
 tok_encode_bpe:
+%ifndef BARE_METAL
+    cmp     qword [rel g_tok_pretok], 0
+    je      tok_bpe_piece
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    mov     rbx, rdi                    ; text
+    mov     rbp, rsi                    ; bytes left
+    mov     r12, rdx                    ; out_toks
+    mov     r13, rcx                    ; max_toks
+    xor     r14d, r14d                  ; tokens so far
+.pt_lp:
+    test    rbp, rbp
+    jz      .pt_done
+    cmp     r14, r13
+    jae     .pt_done
+    mov     rdi, rbx
+    mov     rsi, rbp
+    call    pretok_next
+    mov     r15, rax                    ; bytes of the piece
+    mov     rdi, rbx
+    mov     rsi, r15
+    lea     rdx, [r12 + r14*4]
+    mov     rcx, r13
+    sub     rcx, r14
+    call    tok_bpe_piece
+    add     r14, rax
+    add     rbx, r15
+    sub     rbp, r15
+    jmp     .pt_lp
+.pt_done:
+    mov     rax, r14
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+%endif
+
+; The byte-level BPE of one piece: same arguments and result.
+tok_bpe_piece:
     push    rbx
     push    rbp
     push    r12
@@ -288,3 +341,10 @@ tok_write_stdout:
     jmp     sys_write_all               ; tail call!
 .ret:
     ret
+
+%ifndef BARE_METAL
+section .data
+align 8
+; 1 = pre-tokenize as the reference does (--pretok / --no-pretok)
+g_tok_pretok:   dq 0
+%endif

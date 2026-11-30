@@ -85,6 +85,7 @@ extern tp_set_cpus
 extern tp_set_cgroup_root
 extern tp_set_proc_cgroup
 extern tok_build_chat_prompt
+extern g_tok_pretok
 extern tok_encode_bpe
 extern tok_write_stdout
 extern model_init
@@ -341,8 +342,26 @@ _start:
     lea     rsi, [rel flg_chat]
     call    str_eq
     test    eax, eax
-    jz      .chk_worker
+    jz      .chk_pretok
     mov     dword [rel opt_chat], 1
+    jmp     .arg_next
+
+.chk_pretok:
+    mov     rdi, r14
+    lea     rsi, [rel flg_pretok]
+    call    str_eq
+    test    eax, eax
+    jz      .chk_nopretok
+    mov     qword [rel g_tok_pretok], 1
+    jmp     .arg_next
+
+.chk_nopretok:
+    mov     rdi, r14
+    lea     rsi, [rel flg_nopretok]
+    call    str_eq
+    test    eax, eax
+    jz      .chk_worker
+    mov     qword [rel g_tok_pretok], 0
     jmp     .arg_next
 
 .chk_worker:
@@ -1726,6 +1745,8 @@ flg_dump_all:   db "--dump-all-logits", 0
 flg_ptoks:      db "--print-tokens", 0
 flg_chat:       db "--chat", 0
 flg_worker:     db "--worker", 0
+flg_pretok:     db "--pretok", 0
+flg_nopretok:   db "--no-pretok", 0
 flg_h:          db "-h", 0
 flg_help:       db "--help", 0
 flg_cpus:       db "--cpus", 0
