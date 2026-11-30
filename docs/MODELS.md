@@ -243,7 +243,9 @@ The messages are listed in [aarch64/DESIGN.md](../aarch64/DESIGN.md), "Model sha
 
 ## Tokenizer
 
-Upstream's tokenizer has no regex pre-tokenizer, for Qwen3 and Qwen3.5 alike, and prompts where it matters, such as code and indentation, can tokenize differently from Hugging Face. The ARM64 engine has the pre-tokenizer: text is cut into the pieces of the reference's regular expression before BPE. It is on by default in the fast build (Linux binary, worker mode and server, bare-metal image) and off in the exact build, because the x86 engine has no such step and exact mode is compared with it byte for byte. `--pretok` and `--no-pretok` set it in either build (bare-metal image: `engine=--no-pretok`). With the Qwen3 vocabulary, 10 of 47 test chunks (hand-written cases and `scripts/eval_texts`) get other ids without it; with it all 47 get the reference's ids. Not covered: NFC normalization of the text and special tokens written inside it, which the reference handles before this step.
+Upstream's tokenizer has no regex pre-tokenizer, for Qwen3 and Qwen3.5 alike, and prompts where it matters, such as code, indentation, digits and contractions, tokenize differently from Hugging Face. Both engines here have it (`aarch64/pretok.s`, `shared/pretok.asm`): text is cut into the pieces of the reference's regular expression before BPE, and merges do not cross a piece. It is on by default in every build of both engines (Linux binaries, worker mode and server, the ARM64 bare-metal image); `--no-pretok` turns it off and gives upstream's token ids (bare-metal image: `engine=--no-pretok`). The x86 bare-metal kernel of `02-baremetal-os` does not have it. ARM64 exact mode and the x86 engine give the same bytes with it and without it.
+
+With the Qwen3 vocabulary, 10 of 47 test chunks (hand-written cases and `scripts/eval_texts`) get other ids without it; with it all 47 get the reference's ids. Not covered: NFC normalization of the text and special tokens written inside it, which the reference handles before this step.
 
 ## Memory
 

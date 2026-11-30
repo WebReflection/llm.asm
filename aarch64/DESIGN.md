@@ -1914,11 +1914,10 @@ DeltaNet head dim is not 128, its key and value head counts differ, or a
 row is longer than 16,384, the kernels on both architectures need work
 first. A v3 file over 4 GiB was not tested (`test-bigfile` covers v2).
 
-Tokenizer: byte-level BPE without the regex pre-tokenizer, as upstream and
-as for Qwen3. Not fixed here: text where the pre-tokenizer matters (code,
-indentation, digit runs) can tokenize differently from Hugging Face. The
-golden prompt of `golden_2b.json` must come out identical (checked by
-`verify_qwen35_real.sh` on real weights only).
+Tokenizer: byte-level BPE behind the regex pre-tokenizer ("Pre-tokenizer"
+below), as for Qwen3. The golden prompt of `golden_2b.json` must come out
+identical (checked by `verify_qwen35_real.sh` on real weights only; not run
+again since the pre-tokenizer became the default).
 
 ### Verified, and how
 
@@ -2366,11 +2365,13 @@ library's own regex engine (its Unicode tables are newer than Python's
 `unicodedata`: 4302 more letters). A byte that starts no valid UTF-8
 sequence is a character in no class.
 
-On by default in the fast build, off in the exact build: x86 has no such
-step and exact mode is compared with it on prompts. The switch
-`g_tok_pretok` is defined in `matmul.s`, the one object assembled per mode
-(`.quad 1 - A64_EXACT`); `--pretok` / `--no-pretok` write it. Tests that
-compare a fast build with the x86 recordings run it with `--no-pretok`. Not done: NFC normalization and special tokens inside text (the
+On by default in every build, and in the x86 engine, which has the same
+matcher in NASM (`shared/pretok.asm`, tables `shared/unicode.inc` from the
+same generator): `g_tok_pretok` is 1 in `tokenizer.s` and
+`shared/tokenizer.asm`, `--no-pretok` / `--pretok` write it. The x86
+recordings are made with the default, so the exact comparison covers the
+pre-tokenizer on every text prompt of the matrix. Not done: NFC
+normalization and special tokens inside text (the
 reference does both before splitting); `(?i)` is ASCII only (the reference
 also folds U+017F to `s`). Test: `make test-pretok-a64`
 (docs/TESTING.md); with the Qwen3 vocabulary all 47 chunks give the

@@ -60,7 +60,8 @@ The chat template the generated files carry is `aarch64/tests/qwen3_chat_templat
 
 | Target | Covers |
 |---|---|
-| `test-pretok-a64 [PRETOK_GGUF=file]` | `--pretok` against the reference tokenizer (the Python package `tokenizers`, given the GGUF file's vocabulary, merges and the Qwen pre-tokenizer expression; the test prints SKIP without the package): prompt token ids of 32 hand-written cases (contractions, indentation, digits, punctuation, line ends, other scripts) and of `scripts/eval_texts` in chunks. `aarch64/tests/gen_gguf.py --tokenizer-from REAL.gguf` makes a small model with a real file's vocabulary for it; on the hand-written cases also the defaults and switches of both builds (exact: off, `--no-pretok` the same; fast: the reference's ids, with `--no-pretok` the exact build's) |
+| `test-pretok-a64 [PRETOK_GGUF=file]` | `--pretok` against the reference tokenizer (the Python package `tokenizers`, given the GGUF file's vocabulary, merges and the Qwen pre-tokenizer expression; the test prints SKIP without the package): prompt token ids of 32 hand-written cases (contractions, indentation, digits, punctuation, line ends, other scripts) and of `scripts/eval_texts` in chunks. `aarch64/tests/gen_gguf.py --tokenizer-from REAL.gguf` makes a small model with a real file's vocabulary for it; on the hand-written cases also the default (the reference's ids without a flag) and `--no-pretok` (the same ids from the exact and the fast build) |
+| `test-pretok-x86` (x86-64 host) | the same reference test for the x86 engine, on the `.asmbin` that `scripts/gguf_to_asmbin.py` makes of the GGUF file |
 
 ## Q4 targets
 
@@ -84,7 +85,7 @@ These use `.asmbin` v3 synthetic models; the x86 reference is `build/asm-llm-qwe
 | `test-q35-e2e-a64` | exact mode, byte comparison |
 | `test-q4-v4-a64` (part of `test-q4-a64`) | every Q4 fixture rewritten with upstream's version 4 header (mask at 120): exact and fast build print the bytes of the version 3 file; a version 4 and a version 2 file with a value at header offset 112 are refused as an untied `lm_head` |
 | `test-compat` (x86-64 host) | this tree against upstream at a pinned commit (`COMPAT_REF`, the head of upstream pull request #64; SKIP with the fetch command when the commit is not in the clone): upstream's engine is built from `git archive`; v1, v2 and six Q4 variants exported by both exporters are byte-identical; upstream's files in this tree's x86 and ARM64 exact engines and this tree's files in upstream's engine give the stdout of upstream's engine on its own file at 1 and 3 threads; a version 3 Q4 file (`--q4-version 3`) gives the version 4 output here and is refused by upstream's engine; a value at header offset 112 is refused here |
-| `test-q35-fast-a64` | fast mode against the recordings (as `test-fast-e2e-a64`, the fast binary runs every recorded case with `--no-pretok`: the recordings have the token ids of x86, which has no pre-tokenizer) |
+| `test-q35-fast-a64` | fast mode against the recordings |
 | `test-q35-rt-a64` | every kernel, with and without the NUMA copy |
 | `test-q35-ref` | the engines against the numpy reference |
 | `test-q35-worker-a64` | the worker protocol on a v3 model |

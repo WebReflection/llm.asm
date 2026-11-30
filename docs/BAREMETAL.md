@@ -81,7 +81,7 @@ exists even if the platform's own console does not come up.
 | `name` | engine's id | model id reported by the API |
 | `max_tokens` | 512 (console: 128) | completion length when the request has none |
 | `prompt` | | console mode: answer this prompt once, then exit |
-| `engine` | | passed to the engine untouched (asmllm: extra CLI words, e.g. `--kernel il16sdot`, or `--no-pretok`: the image cuts prompt text with the reference tokenizer's pre-tokenizer by default, as the fast Linux binary does, [MODELS.md](MODELS.md#tokenizer)) |
+| `engine` | | passed to the engine untouched (asmllm: extra CLI words, e.g. `--kernel il16sdot`, or `--no-pretok`: the image cuts prompt text with the reference tokenizer's pre-tokenizer by default, as the Linux binaries do, [MODELS.md](MODELS.md#tokenizer)) |
 | `ip`, `gw` | DHCP | static `a.b.c.d/len` and gateway |
 | `onexit` | `poweroff` | `poweroff`, `reboot` or `halt` when the engine exits or faults |
 | `power` | from the ACPI tables | stop signal source: `off`, `ged:ADDR` or `pl061:ADDR,PIN[,SLEEPPIN]` (see [Stop and reboot requests](#stop-and-reboot-requests)) |

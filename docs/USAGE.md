@@ -59,6 +59,7 @@ The x86-64 engine (`01-qwen3-inference/`, `shared/`) is upstream's, with these c
 - A Qwen3.5 build (`make inference MODEL_ARCH=qwen35`) from an upstream pull request, see [MODELS.md](MODELS.md#qwen35).
 - Q4_0 and Q4_K weights in the default build, from upstream pull request #64, see [MODELS.md](MODELS.md#qwen3-with-4-bit-weights-q4_0-q4_k). Each build refuses the version 3 layout of the other with one line that names the build to use.
 - `--dump-all-logits <path>` writes the logits of every prompt position (used by `scripts/eval_quant.py`).
+- The regex pre-tokenizer of the Qwen tokenizers (`shared/pretok.asm`, tables in `shared/unicode.inc`), on by default; `--no-pretok` turns it off. Upstream's tokenizer has no such step, so with the default a prompt can get other token ids than upstream's engine gives it. The bare-metal x86 kernel is unchanged.
 
 ## Exact and fast mode
 
@@ -70,7 +71,7 @@ The x86-64 engine (`01-qwen3-inference/`, `shared/`) is upstream's, with these c
 - Exact mode (`make inference-a64 A64_EXACT=1`) produces byte-identical output to the x86 `FAST_Q8=1` binary for the same model, prompt and seed.
 - Fast mode sums the same integer block products in a different floating-point order, so its output differs from exact mode: logits are within a derived error bound, and greedy output can differ at near ties.
 - Both modes give identical output at every thread count, and all fast kernels give identical output to each other.
-- Fast mode cuts prompt text with the reference tokenizer's pre-tokenizer before BPE, exact mode does not (the x86 engine has no such step yet), so a prompt can get different token ids in the two modes: contractions, indentation, digit runs, punctuation ([MODELS.md](MODELS.md#tokenizer)). `--pretok` turns it on and `--no-pretok` off in either mode; exact mode is byte-identical with x86 only without it, and fast mode is comparable with exact mode on a text prompt only with `--no-pretok`.
+- Both engines cut prompt text with the reference tokenizer's pre-tokenizer before BPE ([MODELS.md](MODELS.md#tokenizer)), in every build; `--no-pretok` gives upstream's tokenization (the text as one piece), `--pretok` is the default spelled out.
 
 Fast mode has five int8 matmul kernels, a `clone()` + `futex()` thread pool, weights placed interleaved across nodes on NUMA machines, and a default thread count taken from a container's CPU quota. The sections below describe each.
 
