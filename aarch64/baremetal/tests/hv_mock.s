@@ -1,5 +1,6 @@
 // ============================================================================
-// hv_mock.s -- off-hardware test of platform/vmbus.s, netvsc.s and hv_ic.s
+// hv_mock.s -- off-hardware test of platform/vmbus.s, netvsc.s, hv_ic.s and
+// the Hyper-V side of power.s
 // (Linux user program, run under qemu-aarch64 or natively; driven by
 // hv_test.py, which plays the Hyper-V host).
 //
@@ -22,7 +23,9 @@
 // command, x2 = a second value) and gets {command, a, b}:
 //   0 exit   1 netvsc_probe (second value: the MAC)   2 netvsc_rx into a
 //   buffer whose address is the second value   3 netvsc_tx(a, b)
-//   4 hv_ic_init   5 hv_ic_poll
+//   4 hv_ic_init   5 hv_ic_poll   6 power_init   7 power_poll
+//   8 power_off: its PSCI call ends the program; the function id is the
+//     last "result" reported
 // The console goes to stderr.
 // ============================================================================
 
@@ -43,6 +46,7 @@
         .global _start
         .global hv_hvc, acpi_find, plat_alloc, plat_clock_ns, cfg_num
         .global kputs, kputx, kputu, kputc, g_el2, g_cfg, g_nic_trace
+        .global g_rsdp, plat_probe32, psci_call
 
 // ---- the hypervisor ----------------------------------------------------------
 hv_hvc: stp     x29, x30, [sp, #-80]!
@@ -108,6 +112,19 @@ acpi_find:
         b.ne    1f
         ADRL    x0, m_fadt
 1:      ret
+plat_probe32:                                   // no device memory here
+        mov     x0, #0
+        mov     x1, #1
+        ret
+psci_call:                                      // report the function, then stop
+        mov     x1, x0
+        ldr     x0, =CALL_NEXT
+        mov     x2, #0
+        bl      hv_hvc
+        mov     x0, #0
+        mov     x8, #SYS_exit
+        svc     #0
+        .ltorg
 cfg_num:
         cbz     x0, 1f
         b       k_atou
@@ -220,6 +237,12 @@ _start: ldr     x19, [sp]                       // argc
         b.eq    .Licinit
         cmp     x0, #5
         b.eq    .Licpoll
+        cmp     x0, #6
+        b.eq    .Lpinit
+        cmp     x0, #7
+        b.eq    .Lppoll
+        cmp     x0, #8
+        b.eq    .Lpoff
 .Lbad:  mov     x0, #3
         b       .Lout
 .Lprobe:
@@ -246,6 +269,15 @@ _start: ldr     x19, [sp]                       // argc
         bl      hv_ic_poll
         mov     x23, x0
         b       .Lnext
+.Lpinit:
+        bl      power_init
+        mov     x23, #0
+        b       .Lnext
+.Lppoll:
+        bl      power_poll
+        mov     x23, x0
+        b       .Lnext
+.Lpoff: bl      power_off
 .Lexit: mov     x0, #0
 .Lout:  mov     x8, #SYS_exit
         svc     #0
@@ -285,5 +317,6 @@ m_dsdt_end:
 m_heap:         .quad 0
 m_clock:        .quad 0
 g_el2:          .quad 0
+g_rsdp:         .quad 0
 g_nic_trace:    .quad 0
 g_cfg:          .skip 8 * CFG_COUNT

@@ -20,9 +20,10 @@
 //            source, except that an actual interrupt is not generated"), so
 //            the slot is simply read. After a message is taken the slot's
 //            type is cleared and EOM is written, which lets the next queued
-//            message in. Should the hypervisor refuse the polling bit, SINT2
-//            is unmasked without it: the interrupt it then raises stays
-//            pending at the masked CPU and nothing else changes.
+//            message in. Should the hypervisor refuse the polling bit, or
+//            no answer arrive in polling mode, SINT2 is unmasked without it:
+//            the interrupt it then raises stays pending at the masked CPU
+//            and nothing else changes.
 // VMBus      INITIATE_CONTACT (newest protocol version first), REQUESTOFFERS,
 //            one OFFERCHANNEL per device, ALLOFFERS_DELIVERED. A channel is
 //            two ring buffers in guest memory, described to the host by a
@@ -490,10 +491,12 @@ vmbus_init:
         orr     x22, x22, x0
         bl      vmbus_intid
         mov     x21, x0
+        mov     x27, #1                         // SINT2 in polling mode
         ldr     w0, =REG_SINT2
         orr     x1, x21, #SINT_POLLING
         bl      hv_setreg
         cbz     x0, 3f
+        mov     x27, #0
         KPUTS   ", no polling mode"
         ldr     w0, =REG_SINT2
         mov     x1, x21
@@ -554,7 +557,22 @@ vmbus_init:
         ldr     x2, =5000000000
         bl      vmbus_wait
         cbz     x0, 8f
-        KPUTS   "vmbus: no answer to INITIATE_CONTACT\n"
+        cbz     x27, 71f
+        // nothing came in polling mode: unmask SINT2 the ordinary way, look
+        // for the answer again, then start over
+        KPUTS   "vmbus: no message in polling mode, SINT2 unmasked\n"
+        mov     x27, #0
+        ldr     w0, =REG_SINT2
+        mov     x1, x21
+        bl      hv_setreg
+        mov     w0, #MSG_VERSION_RESPONSE
+        mov     x1, x25
+        ldr     x2, =2000000000
+        bl      vmbus_wait
+        cbz     x0, 8f
+        ADRL    x23, vm_versions
+        b       5b
+71:     KPUTS   "vmbus: no answer to INITIATE_CONTACT\n"
         b       .Lvi_state
 8:      ldrb    w9, [x25, #8]                   // version_supported
         cbz     w9, 5b

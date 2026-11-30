@@ -1680,7 +1680,7 @@ $(BM_BUILD)/hv_mock.o: $(BM_DIR)/tests/hv_mock.s $(BM_DIR)/platform/bm.inc
 	$(A64_AS) $(BM_ASFLAGS) $< -o $@
 
 $(BM_BUILD)/hv_mock: $(BM_BUILD)/hv_mock.o $(BM_BUILD)/platform/vmbus.o $(BM_BUILD)/platform/netvsc.o \
-                     $(BM_BUILD)/platform/hv_ic.o $(BM_BUILD)/platform/util.o
+                     $(BM_BUILD)/platform/hv_ic.o $(BM_BUILD)/platform/power.o $(BM_BUILD)/platform/util.o
 	$(A64_LD) -static $^ -o $@
 
 test-hyperv-a64: $(BM_BUILD)/hv_mock

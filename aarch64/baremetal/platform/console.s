@@ -3,7 +3,8 @@
 //
 // The UART comes from the ACPI SPCR table: ARM PL011 / SBSA generic UART
 // (QEMU virt) or a memory-mapped 16550 (byte registers, or 32-bit registers
-// when the SPCR's access size says so, as Linux's SPCR code decides). It is used
+// when the SPCR's access size says so, as Linux's SPCR code decides). A
+// Hyper-V guest without an SPCR gets Hyper-V's first PL011. It is used
 // as the firmware left it (baud rate and line settings untouched), polled,
 // with no interrupts.
 // ============================================================================
@@ -65,7 +66,13 @@ con_init:
 .Lspcr: movz    w0, #0x5053
         movk    w0, #0x5243, lsl #16            // "SPCR"
         bl      acpi_find
-        cbz     x0, 9f
+        cbnz    x0, 0f
+        bl      hv_detect                       // Hyper-V without an SPCR: its
+        cbz     x0, 9f                          // first PL011 is at a fixed address
+        ldr     x12, =0xEFFEC000
+        mov     w13, #UART_PL011
+        b       .Lset
+0:
         ldrb    w9, [x0, #36]                   // interface type
         ldrb    w10, [x0, #40]                  // address space: 0 = memory
         ldrb    w11, [x0, #43]                  // access size: 1 byte .. 3 dword
@@ -76,6 +83,8 @@ con_init:
         cmp     w9, #0x03                       // ARM PL011
         b.eq    1f
         cmp     w9, #0x0E                       // ARM SBSA generic UART
+        b.eq    1f
+        cmp     w9, #0x0D                       // ARM SBSA UART, 32-bit access (old value)
         b.eq    1f
         mov     w13, #UART_8250_8               // 16550 and compatibles: byte registers
         cmp     w11, #3                         // unless accessed as 32-bit words

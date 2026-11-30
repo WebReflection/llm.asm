@@ -229,12 +229,15 @@ class Host:
         self.regs[reg] = value
         if reg == REG_GUEST_OSID:
             check(value >> 63 == 1 and value != 0, "guest OS id %#x" % value)
+        self.deliver()
         return 0
 
     def deliver(self):
         simp, sint = self.regs.get(REG_SIMP, 0), self.regs.get(REG_SINT0 + 2, 1 << 16)
         if not self.msgs or not simp & 1 or not self.regs.get(REG_SCONTROL, 0) & 1 or sint & (1 << 16):
             return
+        if self.opt.get("deaf") and sint & (1 << 18):
+            return                      # a hypervisor that takes the polling bit and delivers nothing
         slot = (simp & ~0xFFF) + 2 * 256
         if self.mem.u32(slot) != 0:
             return                      # the guest has not taken the last one
@@ -637,10 +640,11 @@ def frame(rng, n):
 
 MODES = {
     "v53": {},
-    "v40": {"maxver": 0x40000},                                  # shared event connection, interrupt page
+    "v40": {"maxver": 0x40000, "power": 1},                      # shared event connection, interrupt page
     "refuse": {"refuse": (0x50003, 0x50002), "nvsp": 0x50000},   # versions the host answers "not supported"
     "nopoll": {"nopoll": 1, "nvsp": 2, "short": 16},             # SINT polling refused; NVSP 1; short completions
-    "busy": {"busy": 40, "section": 2048},                       # HvPostMessage "insufficient buffers"
+    "busy": {"busy": 40, "section": 2048, "power": 1},           # HvPostMessage "insufficient buffers"
+    "deaf": {"deaf": 1},                                         # no message while SINT2 is in polling mode
 }
 
 
@@ -652,17 +656,25 @@ def run_mode(args, name):
     n = {}
     try:
         # ---- bus, shutdown channel --------------------------------------------
-        check(g.cmd(4)[0] == 0, "hv_ic_init failed")
+        # (through power_init / power_poll of power.s in the modes that say so)
+        power = opt.get("power")
+
+        def stop_poll():
+            if not power:
+                return g.cmd(5)[0]
+            return max(g.cmd(7)[0] for _ in range(8))            # power_poll looks every 5 ms
+
+        check(g.cmd(6 if power else 4)[0] == 0, "hv_ic_init failed")
         want = min(opt.get("maxver", 0x50003), 0x50003)
         while want in opt.get("refuse", ()):
             want -= 1
         check(host.connected == want, "VMBus version %#x negotiated, expected %#x" % (host.connected or 0, want))
         sint = host.regs.get(REG_SINT0 + 2, 0)
         check(sint & 0xFF == 21 and not sint & (1 << 16), "SINT2 %#x: vector 21 from the DSDT, unmasked" % sint)
-        check(bool(sint & (1 << 18)) == (not opt.get("nopoll")), "SINT2 %#x polling bit" % sint)
+        check(bool(sint & (1 << 18)) == (not opt.get("nopoll") and not opt.get("deaf")), "SINT2 %#x polling bit" % sint)
         check(host.regs.get(REG_SIMP, 0) & 1 and host.regs.get(REG_SIEFP, 0) & 1 and host.regs.get(REG_SCONTROL, 0) & 1, "SynIC not enabled")
         check(3 in host.channels and len(host.channels) == 1, "channels open after hv_ic_init: %s" % list(host.channels))
-        check(g.cmd(5)[0] == 0, "hv_ic_poll reported a stop before any was sent")
+        check(stop_poll() == 0, "a stop reported before any was sent")
         check(len(ic.answers) == 1, "no answer to the version negotiation")
         mtype, status, body = ic.answers[0]
         check(mtype == 0 and struct.unpack("<HHIHHHH", body) == (1, 1, 0, 3, 0, 3, 2), "negotiation answer %s" % body.hex())
@@ -791,15 +803,23 @@ def run_mode(args, name):
         check(g.tx(good) == 0 and nic.tx[-1][1] == good, "send after a VF association")
 
         # ---- stop request ----------------------------------------------------------
-        check(g.cmd(5)[0] == 0, "hv_ic_poll reported a stop before any was sent")
+        check(stop_poll() == 0, "a stop reported before any was sent")
         ic.shutdown(7, 9)                                                         # not a flag value
-        check(g.cmd(5)[0] == 0 and ic.answers[-1][:2] == (3, 0x80004005), "unknown shutdown flags: %s" % (ic.answers[-1][:2],))
-        restart = name in ("v40", "busy")
+        check(stop_poll() == 0 and ic.answers[-1][:2] == (3, 0x80004005), "unknown shutdown flags: %s" % (ic.answers[-1][:2],))
+        restart = name in ("v40", "refuse")
         ic.shutdown(2 if restart else 1, 10)
-        check(g.cmd(5)[0] == (2 if restart else 1), "hv_ic_poll after a %s request: %d" % ("restart" if restart else "shutdown", g.last[0]))
+        r = stop_poll()
+        check(r == (1 if power or not restart else 2), "after a %s request the poll returned %d" % ("restart" if restart else "shutdown", r))
         check(ic.answers[-1][:2] == (3, 0), "shutdown answer %s" % (ic.answers[-1][:2],))
         check(host.eoms == host.delivered and not host.msgs, "%d messages delivered, EOM written %d times" % (host.delivered, host.eoms))
-        g.cmd(0)
+        if power:                       # power_off: PSCI SYSTEM_RESET after a restart request, else SYSTEM_OFF
+            psci = g.cmd(8)[0]
+            check(psci == (0x84000009 if restart else 0x84000008), "PSCI call %#x after a %s request" % (psci, "restart" if restart else "shutdown"))
+            g.p.stdin.write(struct.pack("<3Q", 0, 0, 0))
+            g.p.stdin.flush()
+            g.p.wait()
+        else:
+            g.cmd(0)
         print("ok   %-7s vmbus %d.%d, nvsp %#x, %d channel messages, %d frames out, %d in, %d sections, %d hypercalls"
               % (name, want >> 16, want & 0xFFFF, nic.nvsp, n["messages"], len(nic.tx), n["received"] + 3000, nsect, g.calls))
         return True
