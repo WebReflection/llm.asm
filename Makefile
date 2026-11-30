@@ -1672,6 +1672,20 @@ $(BM_BUILD)/power_scan: $(BM_BUILD)/power_scan.o $(BM_BUILD)/platform/power.o $(
 test-power-scan-a64: $(BM_BUILD)/power_scan
 	$(PYTHON) $(BM_DIR)/tests/power_test.py --bin $(BM_BUILD)/power_scan --run "$(A64_RUN)"
 
+# VMBus, netvsc and the shutdown channel against a model of the Hyper-V host
+# (tests/hv_mock.s + hv_test.py), no Hyper-V: hypercalls, channel messages,
+# ring buffers, NVSP and RNDIS checked against the reference layouts.
+$(BM_BUILD)/hv_mock.o: $(BM_DIR)/tests/hv_mock.s $(BM_DIR)/platform/bm.inc
+	@mkdir -p $(dir $@)
+	$(A64_AS) $(BM_ASFLAGS) $< -o $@
+
+$(BM_BUILD)/hv_mock: $(BM_BUILD)/hv_mock.o $(BM_BUILD)/platform/vmbus.o $(BM_BUILD)/platform/netvsc.o \
+                     $(BM_BUILD)/platform/hv_ic.o $(BM_BUILD)/platform/util.o
+	$(A64_LD) -static $^ -o $@
+
+test-hyperv-a64: $(BM_BUILD)/hv_mock
+	$(PYTHON) $(BM_DIR)/tests/hv_test.py --bin $(BM_BUILD)/hv_mock --run "$(A64_RUN)"
+
 # A synthetic model with the shape and size of Qwen3-0.6B (644 MB): FAT32 image,
 # UEFI load and memory at the real scale, output equal to the Linux binary's.
 $(BUILD)/bm-big/q06.asmbin: $(BM_DIR)/tests/big_model.py $(SYNTH_PY)
