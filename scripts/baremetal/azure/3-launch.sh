@@ -1,6 +1,7 @@
 #!/bin/sh
 # 3-launch.sh [SIZE] -- a generation 2 ARM64 managed disk from the uploaded
-# VHD, and one VM of SIZE (default $VM_SIZE) booting from it, with:
+# VHD, and one VM of SIZE booting from it (default: $VM_SIZE, or the first of
+# $VM_SIZES the region offers to the subscription), with:
 #   - the HTTP port open to this machine's public address only
 #   - accelerated networking off (the image drives the synthetic NIC only)
 #   - boot diagnostics in the rig's storage account (serial log, screenshot)
@@ -11,12 +12,12 @@
 # has no disk driver. Does nothing if a VM is already up.
 . "$(dirname "$0")/config.sh"
 need blob 2-upload.sh
-SIZE=${1:-$VM_SIZE}
 if [ -n "$(get vm)" ]; then
 	echo "VM $(get vm) exists (address: $(get ip)); if its launch did not finish, or to launch again,"
 	echo "run 6-cleanup.sh --keep-image first"
 	exit 0
 fi
+SIZE=${1:-$(pick_size)}
 case $SIZE in
 *_v6) : "${DISK_CONTROLLER:=NVMe}" ;;
 *)    : "${DISK_CONTROLLER:=SCSI}" ;;

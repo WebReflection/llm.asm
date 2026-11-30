@@ -3,6 +3,8 @@
 # everything the scripts created (VM, disk, network interface, public address,
 # virtual network, security group, storage account with the VHD and the boot
 # diagnostics). Waits until Azure reports the group gone. Safe to run twice.
+# The NetworkWatcherRG group Azure creates by itself with the first virtual
+# network of a region goes too, if 2-upload.sh found it absent.
 #
 # --keep-image deletes only what a launch creates (VM, its disk, network
 # interface and public address) and keeps the uploaded VHD for another
@@ -39,6 +41,18 @@ case $(rg_ours && echo 0 || echo $?) in
 			exit 1
 		fi
 		echo "deleted resource group $RG and everything in it"
+		# the NetworkWatcherRG Azure made for the rig's virtual network, if it
+		# was not there before and holds nothing but that region's watcher
+		if [ "$(get netwatcher-before)" = false ] && [ "$(az group exists --name NetworkWatcherRG)" = true ]; then
+			others=$(az resource list -g NetworkWatcherRG --query "[?name!='NetworkWatcher_$LOCATION'].name" -o tsv)
+			if [ -z "$others" ]; then
+				az group delete --name NetworkWatcherRG --yes -o none
+				echo "deleted resource group NetworkWatcherRG (Azure made it for the rig's virtual network)"
+			else
+				echo "kept NetworkWatcherRG: it holds more than NetworkWatcher_$LOCATION" >&2
+			fi
+		fi
+		del netwatcher-before
 		del storage
 		del blob
 	fi ;;
