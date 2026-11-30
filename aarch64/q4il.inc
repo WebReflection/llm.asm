@@ -10,7 +10,7 @@
 //
 // "Pair" p of a group of 4 rows = weights 64p .. 64p+63 of each row (the
 // file's 32-byte packed group: low nibbles = block 2p, high nibbles = 2p+1):
-//   +0    128 B  codes: chunk c (16 B, c = 0, 1) of row r at (c*4 + r) * 16
+//   +0    128 B  codes: packed bytes 4k..4k+3 (k = 0..7) of row r at 16k + 4r
 //   +128   16 B  scale data of the pair's two blocks for the 4 rows
 // Q4_0: scale data = 8 fp16: block 2p rows 0..3, then block 2p+1 rows 0..3.
 //   Group = K/64 pairs of 144 B = 4 * row_stride: the copy has the file's size.
@@ -23,24 +23,26 @@
 //
 // Arithmetic = Q4-A5 (q4.inc): the 4 rows sit in the 4 lanes and every lane
 // runs the plain fast kernel's per-row operation sequence: identical bytes.
+// Instructions per pair (4 rows x 64 weights): Q4_0 55, Q4_K 64, i.e. 6.9 and
+// 8.0 per 32 weights of a row (Q8 il16sdot: 6.5 per 32 weights, at twice the
+// bytes). An earlier version with 16-byte row chunks, one accumulator per
+// row and block and an addp tree took 72 and 84.
 // ============================================================================
 
         .equ    Q4I_PAIR, 144
         .equ    Q4I_SBK, 592                    // Q4_K super-block: 16 + 4 * 144
 
-// One row's two 16-byte code chunks of the pair at x15 -> ulo += low nibbles .
-// x[0..31] (v0, v1), uhi += high nibbles . x[32..63] (v2, v3). v31 = 0x0F.
-.macro  Q4IROW r, ulo, uhi
-        ldr     q4, [x15, #(\r * 16)]
-        ldr     q5, [x15, #(64 + \r * 16)]
+// One 16-byte code vector of the pair at x15: 4 packed bytes of each of the 4
+// rows = weights 4k..4k+3 of block 2p (low nibbles) and of block 2p+1 (high
+// nibbles). The indexed sdot multiplies every row's 4 bytes with the same 4
+// activations, so the row totals accumulate directly in the 4 lanes:
+// v16 += low . xa.4b[i], v20 += high . xb.4b[i]. v31 = 0x0F.
+.macro  Q4IV off, xa, xb, i
+        ldr     q4, [x15, #\off]
         and     v6.16b, v4.16b, v31.16b
-        and     v7.16b, v5.16b, v31.16b
         ushr    v4.16b, v4.16b, #4
-        ushr    v5.16b, v5.16b, #4
-        sdot    v\ulo\().4s, v6.16b, v0.16b
-        sdot    v\ulo\().4s, v7.16b, v1.16b
-        sdot    v\uhi\().4s, v4.16b, v2.16b
-        sdot    v\uhi\().4s, v5.16b, v3.16b
+        sdot    v16.4s, v6.16b, v\xa\().4b[\i]
+        sdot    v20.4s, v4.16b, v\xb\().4b[\i]
 .endm
 
 // Unsigned-code totals of one pair for the 4 rows: v16 = block 2p (lane =
@@ -49,23 +51,15 @@
         ldp     q0, q1, [x13], #32
         ldp     q2, q3, [x13], #32
         movi    v16.4s, #0
-        movi    v17.4s, #0
-        movi    v18.4s, #0
-        movi    v19.4s, #0
         movi    v20.4s, #0
-        movi    v21.4s, #0
-        movi    v22.4s, #0
-        movi    v23.4s, #0
-        Q4IROW  0, 16, 20
-        Q4IROW  1, 17, 21
-        Q4IROW  2, 18, 22
-        Q4IROW  3, 19, 23
-        addp    v16.4s, v16.4s, v17.4s
-        addp    v18.4s, v18.4s, v19.4s
-        addp    v16.4s, v16.4s, v18.4s
-        addp    v20.4s, v20.4s, v21.4s
-        addp    v22.4s, v22.4s, v23.4s
-        addp    v20.4s, v20.4s, v22.4s
+        Q4IV    0, 0, 2, 0
+        Q4IV    16, 0, 2, 1
+        Q4IV    32, 0, 2, 2
+        Q4IV    48, 0, 2, 3
+        Q4IV    64, 1, 3, 0
+        Q4IV    80, 1, 3, 1
+        Q4IV    96, 1, 3, 2
+        Q4IV    112, 1, 3, 3
 .endm
 
 // Q4_0 pair: fa += float(T_2p) * (ws * xs[2p]), fb += float(T_2p+1) * (..)
@@ -285,12 +279,21 @@ q4i_range_k:
         .size q4i_range_k, . - q4i_range_k
 
 // Copy one row's 32 packed bytes at [x14] into the pair at x15 (row slot x13):
-// first 16 to (0*4 + r) * 16, next 16 to (1*4 + r) * 16. Clobbers x6, v0, v1.
+// bytes 4k..4k+3 to 16k + 4r. Clobbers x6, x11, x17.
 .macro  Q4RPCODES
-        ldp     q0, q1, [x14]
-        add     x6, x15, x13, lsl #4
-        str     q0, [x6]
-        str     q1, [x6, #64]
+        add     x6, x15, x13, lsl #2
+        ldp     w17, w11, [x14]
+        str     w17, [x6]
+        str     w11, [x6, #16]
+        ldp     w17, w11, [x14, #8]
+        str     w17, [x6, #32]
+        str     w11, [x6, #48]
+        ldp     w17, w11, [x14, #16]
+        str     w17, [x6, #64]
+        str     w11, [x6, #80]
+        ldp     w17, w11, [x14, #24]
+        str     w17, [x6, #96]
+        str     w11, [x6, #112]
 .endm
 
 // ----------------------------------------------------------------------------

@@ -1159,15 +1159,15 @@ test-q4-a64: test-q4-kernels-a64 test-q4-e2e-a64 test-q4-rss-a64
 #   exact-q4k   exact Q4_K kernel subtracts the wrong half of the min term:
 #               the golden kernel test must fail for matmul_q4k_range only and
 #               the exact e2e run for a Q4_K model only
-#   q4il        q4il kernel: one sdot reads the wrong activation half: the
+#   q4il        q4il kernel: one code vector meets the wrong activations: the
 #               fast Q4 kernel test must fail for rt-q4il only, the e2e run
 #               for --q4-kernel q4il only
 #   q4k-repack  Q4_K repack takes a min's high bits from the wrong place: as
 #               q4il, visible only through Q4_K matrices
 Q4_PLANT_X_OLD  := fsub    v17.4s, v17.4s, v25.4s
 Q4_PLANT_X_NEW  := fsub    v17.4s, v17.4s, v24.4s
-Q4_PLANT_IL_OLD := sdot    v\\uhi\\().4s, v5.16b, v3.16b
-Q4_PLANT_IL_NEW := sdot    v\\uhi\\().4s, v5.16b, v2.16b
+Q4_PLANT_IL_OLD := Q4IV    80, 1, 3, 1
+Q4_PLANT_IL_NEW := Q4IV    80, 1, 3, 2
 Q4_PLANT_RP_OLD := ubfx    w11, w20, \#18, \#2
 Q4_PLANT_RP_NEW := ubfx    w11, w20, \#16, \#2
 Q4_PLANT_SRCS   := matmul.s q8il.inc q8sel.inc q4.inc q4il.inc
