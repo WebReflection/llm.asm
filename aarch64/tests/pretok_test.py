@@ -12,9 +12,9 @@ The reference is Hugging Face `tokenizers` (pip install tokenizers) given the
 GGUF file's own vocabulary and merges and the Qwen pre-tokenizer: the Split
 on the regular expression of pretok.s, then ByteLevel. The engine runs with
 `--raw --pretok --print-tokens` on each chunk of text and its PROMPT_TOKENS
-must be the reference's ids. On the hand-written cases also the defaults:
-the exact build without a flag gives what --no-pretok gives, the fast build
-the reference's ids without a flag and the exact build's with --no-pretok. Chunks: a list of cases written for the
+must be the reference's ids. On the hand-written cases also the default and
+the switches: without a flag the reference's ids, and --no-pretok gives the
+same ids in every build given (--fast: a second binary). Chunks: a list of cases written for the
 expression's alternatives (contractions, indentation, digits, punctuation
 runs, line ends, other scripts), then the text files cut at line ends into
 pieces of at most 300 bytes (the generated test model has a context of 512 tokens). Text is taken as it is: no NFC normalization
@@ -123,16 +123,14 @@ def main():
         want = ref.encode(text, add_special_tokens=False).ids
         out = {flag: ids(a.bin, text, flag) for flag in ("--pretok", None)}
         if n < len(CASES):
-            # defaults and switches: the exact build is off unless asked, the fast build on unless told not to
-            got = [ids(a.bin, text, "--no-pretok")]
-            if a.fast:
-                got += [ids(a.fast, text, "--no-pretok"), ids(a.fast, text, None), ids(a.fast, text, "--pretok")]
-            if got != [out[None]] + ([out[None], want, want] if a.fast else []):
+            # default and switches: on unless --no-pretok, in every build
+            off = ids(a.bin, text, "--no-pretok")
+            got = [out[None]] + ([ids(a.fast, text, None), ids(a.fast, text, "--pretok")] if a.fast else [])
+            if any(g != want for g in got) or (a.fast and ids(a.fast, text, "--no-pretok") != off) or off is None:
                 fails += 1
-                print("FAIL  %r: defaults and switches (exact --no-pretok%s)"
-                      % (text[:60], "; fast --no-pretok, default, --pretok" if a.fast else ""))
+                print("FAIL  %r: default and switches" % text[:60])
+            differ_without += off != want
         n_tok += len(want)
-        differ_without += out[None] != want
         if out["--pretok"] != want:
             fails += 1
             got = out["--pretok"] or []
@@ -141,7 +139,7 @@ def main():
                   % (text[:60], len(want), len(got), i, want[i:i + 6], got[i:i + 6]))
     if tmp:
         shutil.rmtree(tmp)
-    print("pretok_test: %d chunks, %d reference tokens, %d failure(s); without --pretok %d chunks get other ids"
+    print("pretok_test: %d chunks, %d reference tokens, %d failure(s); with --no-pretok %d of the hand-written cases get other ids"
           % (len(chunks), n_tok, fails, differ_without))
     return 1 if fails else 0
 

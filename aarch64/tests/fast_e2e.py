@@ -16,10 +16,6 @@ byte-identical. Rules (see DESIGN.md "Exact and fast kernels"):
    to the golden under exactly the rules of e2e.py compare (timing mask and
    banner substitution only).
 
-   The fast build's default pre-tokenizer is turned off for every recorded
-   case (--no-pretok first on the command line): the recordings come from
-   x86, which has none, and token ids would differ.
-
 2. Numeric cases (the model ran):
    a. exit code and the number of statistics lines must match;
    b. every --dump-logits file must be within the logit bound of the golden
@@ -156,15 +152,6 @@ def tok_lines(stderr, key):
     return out
 
 
-def run_fast(c, a, models_dir):
-    """The fast build tokenizes with the pre-tokenizer by default and the recordings (x86, and
-    the exact build) without: the fast run of a recorded case gets --no-pretok in front of its
-    arguments (a case without arguments stays without)."""
-    if c["args"]:
-        c = dict(c, args=["--no-pretok"] + c["args"])
-    return e2e.run_case(c, a.fast, a.run, models_dir, a.timeout)
-
-
 def run_tokens(binary, runner, models_dir, model, toks, ctx, timeout):
     case = dict(args=["-m", model, "--tokens", ",".join(map(str, toks)), "-n", "1", "-t", "1",
                       "--dump-logits", "@DUMP@"] + (["-c", ctx] if ctx is not None else []),
@@ -182,7 +169,7 @@ def analyse(c, r, a, models_dir, g_out, g_err, problems, notes):
         # reruns reproduce their original stdout.
         c2 = dict(c, args=args + ["--print-tokens"])
         re_ = e2e.run_case(c2, a.exact, a.run, models_dir, a.timeout)
-        rf = run_fast(c2, a, models_dir)
+        rf = e2e.run_case(c2, a.fast, a.run, models_dir, a.timeout)
         if re_["stdout"] != g_out or rf["stdout"] != r["stdout"]:
             problems.append("rerun with --print-tokens did not reproduce the original stdout")
             return
@@ -292,7 +279,7 @@ def main():
     cdir = os.path.join(a.golden, "cases")
 
     def job(c):
-        r = run_fast(c, a, models_dir)
+        r = e2e.run_case(c, a.fast, a.run, models_dir, a.timeout)
         # run-time selection build: drop ", kernel=<name>" (one per decode line)
         n_dec = r["stderr"].count(b"[asm-llm] decode : ")
         r["stderr"], knames = e2e.strip_kernel_suffix(r["stderr"])
