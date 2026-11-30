@@ -173,6 +173,14 @@ the CPUs the container may use. With the engine confined to 8 cores
 
 ## Memory
 
+The figures in this section were measured with the ARM engine that mapped the
+model file and, for some kernels, worked on a copy of the weights. The engine
+now reads the weights into memory once, in the layout of the selected kernel
+([docs/MODELS.md](../docs/MODELS.md#memory)): every case should be at the
+"no weight copy" figure, the "with copy" columns are upper bounds, and the
+load reads the whole file before the first token. None of that has been
+measured on hardware yet.
+
 Peak RSS of the ARM engine with Qwen3-0.6B at 8 threads, measured on
 Graviton with a short prompt:
 

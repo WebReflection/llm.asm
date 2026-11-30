@@ -16,8 +16,8 @@ Run as `make <target>`. On x86-64 they run the A64 binaries under `qemu-aarch64`
 | `test-e2e-a64` | exact mode, whole binary, byte comparison with the x86 engine |
 | `test-fast-a64` | fast kernels against the exact one |
 | `test-rt-a64` | every selectable kernel and the startup table |
-| `test-numa-a64` | the NUMA copy |
-| `test-rss-a64` | released file pages after a weight copy |
+| `test-numa-a64` | the NUMA placement of the weights |
+| `test-rss-a64` | one copy of the weights in memory, whatever the kernel |
 | `test-cpus-a64` | the usable-CPU rule and quota parsing |
 | `test-tune-a64` | the tunable build's configurations (see [aarch64/DESIGN.md](../aarch64/DESIGN.md), "Tunable build") |
 | `test-repack-e2e-a64` | the interleaved repack on the e2e matrix (see [aarch64/DESIGN.md](../aarch64/DESIGN.md), "Interleaved repack") |
@@ -56,7 +56,7 @@ Synthetic Qwen3 models with Q4_0 and Q4_K tensors; the x86 reference is the defa
 |---|---|
 | `test-q4-kernels-a64` | the fast Q4 kernels against each other, the exact kernels and the error bound |
 | `test-q4-e2e-a64` | `--q4-kernel` end to end, with and without the NUMA copy |
-| `test-q4-rss-a64` | released file pages after a Q4 weight copy |
+| `test-q4-rss-a64` | one copy of the Q4 weights in memory, whatever the kernel |
 | `test-q4-a64` | runs the three above |
 | `test-q4-plant-a64` | planted Q4 kernel bugs are caught by the suites that should catch them |
 | `test-v3-cross` | the two version 3 layouts: each x86 build refuses the other layout by name, the ARM binary runs both, files that mix the layouts give one error line on every engine |
@@ -91,7 +91,7 @@ These use `.asmbin` v3 synthetic models; the x86 reference is `build/asm-llm-qwe
 
 The explicit A64 targets use `aarch64-linux-gnu-` binutils (`A64_PREFIX`) and run the binaries under `qemu-aarch64 -cpu max` (`A64_RUN`). Each test target records the x86 references it needs before comparing.
 
-`test-rss-a64` and `test-q4-rss-a64` compare resident memory with and without the release of the model file's pages. On the development host they fail after `make golden-pack` has read the model files, and pass again once the models are rewritten:
+`test-rss-a64` and `test-q4-rss-a64` read the resident size of the engine (under emulation: of the qemu process) and require it to be the same for every kernel and with the NUMA placement on and off: one copy of the weights. The fixture is made by:
 
 ```bash
 python3 aarch64/tests/gen_synth_model.py --out build/golden-rss --shapes rss --fp16-only

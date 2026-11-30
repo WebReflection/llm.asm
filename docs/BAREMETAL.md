@@ -287,7 +287,7 @@ interface, and both platforms provide it to the same object files:
 
 | | Linux | bare metal |
 |---|---|---|
-| model file | mapped by `model_init`; with `--stream-load` read by the loader with `pread` | read by the loader (`aarch64/loader.s`) in `engine_load`, through the platform's `read` |
+| model file | read by the loader (`aarch64/loader.s`) with `pread`, from `model_init` | read by the loader (`aarch64/loader.s`) in `engine_load`, through the platform's `read` |
 | process start, system calls | the kernel | `engine/linux_abi.s`: `svc` traps served from `plat_*` (files in memory, `mmap` = `plat_alloc`, `clone` = one core per thread, `futex` = WFE/SEV) |
 | other end of the worker protocol | `server/` (Go) | `engine/asmllm.s`: chat template (Qwen3 ids, or a v3 model's own), GENERATE/TOKEN/DONE frames |
 | HTTP | `server/` (Go) | `platform/http.s`, `api.s` |
@@ -1036,8 +1036,7 @@ same scripts, medians of 3:
 
 These runs are of the image before the load step existed: it read the whole
 file, and the engine then made its own copy of the weights, so both were
-resident. The image as it is now has not run on hardware; what it does to
-these figures under QEMU is in [Load step](#load-step).
+resident. The same measurements with the load step: [Load step](#load-step).
 
 On c7g.xlarge, Linux launches ranged from 33.7 to 55.4 s to the first completion. The
 image listens 9.7 s after its entry on a launch and 4.1 s after a stop and
@@ -1084,8 +1083,26 @@ memory needs 3.
 
 ### Load step
 
-Not run on hardware. To confirm it on Graviton, from a checkout of this
-commit, with the same model as the runs above (`MODEL_KEY`):
+c7g.xlarge, us-west-2, real Qwen3-0.6B Q8_0 weights, commit a6fd4fb (the
+image with the load step), `scripts/baremetal/` 1 to 7, medians of 3:
+
+| | before the load step | with it |
+|---|---|---|
+| `5-http-test.sh` (completion equal to the Linux binary's answer byte for byte) | pass | pass |
+| memory in use | payload 613 MiB + 1066 MiB (engine 1054 MiB) = 1679 MiB | loaded 613 MiB + 462 MiB (engine 450 MiB) = 1075 MiB |
+| model file read inside the firmware / whole load step | | 4757 ms / 4858 ms |
+| image listening after its entry, launch | 9.7 s | 6.7 s |
+| image listening after its entry, stop and start | 4.1 s | 4.1 s |
+| launch to the first completion | 15.5 s | 12.5 s |
+| stop, start to the first completion | 9.4 s | 9.7 s |
+| 25 prompt + 63 completion tokens, end to end | 0.89 s (98.4 tokens/s) | 0.86 s (102.8 tokens/s) |
+
+Console of the run: `memory bytes: payload 0, loaded 643473408, page tables
+2105344, engine 472518656, in use besides payload and loaded 484622336`.
+3 of 3 plain stops reached `stopped`. One instance type, one day; the
+launch times include instance provisioning, which varies.
+
+The commands, for another round:
 
     cd scripts/baremetal
     MODEL_KEY=in/<model>.asmbin ./1-upload-source.sh
@@ -1097,21 +1114,7 @@ commit, with the same model as the runs above (`MODEL_KEY`):
     ./7-coldstart.sh c7g.xlarge 3
     ./6-cleanup.sh
 
-What it has to show:
-
-- `5-http-test.sh` passes: the completion equals the Linux binary's answer
-  byte for byte (the helper records it with the same model).
-- Console: `platform: ... payload 0 bytes, loaded N bytes` with N within
-  1 MiB of the model file's size, `engine: ... threads 3`, and no
-  `engine_load failed`.
-- `out/boot-c7g.xlarge.json` (`/v1/internal/boot`, saved by
-  `7-coldstart.sh`; `python3 memory.py - out/boot-c7g.xlarge.json` prints
-  it as one line): `memory_bytes.payload` 0,
-  `loaded` about 614 MiB, `engine` about 451 MiB (KV cache at context 2048),
-  1066 MiB in all, against 613 + 1066 MiB before.
-- `boot_ms.listening` not above the 9.7 s (launch) and 4.1 s (stop and
-  start) measured before; `model_read_ms` against `model_load_ms` shows how
-  much of the load step is the firmware's reads.
+`python3 memory.py - out/boot-c7g.xlarge.json` prints the memory line.
 
 ## Verified under QEMU
 
@@ -1145,7 +1148,7 @@ measures speed.
 | `scripts/baremetal/coldstart.py restart --reboots` against a stand-in `aws` command that drives a QEMU guest: plain stop, forced stop, a reboot that powers the guest off, a hard reset, a reboot that is not seen | each recorded as what it was, with the image's event where there was one |
 | Synthetic model of Qwen3-0.6B's shape with Q4_K projections (424 MB, `make test-baremetal-big-q4k-a64`) | identical to the Linux binary |
 | Hyper-V code against a model of the host (`make test-hyperv-a64`): hypercalls, SynIC registers and message slot, VMBus versions 5.3 / 5.1 / 4.0, offers, GPADLs of 8 to 512 pages, channel open, both rings wrapped twice in each direction (8200 frames out, 15000 and more in), NVSP 6.1 / 5 / 1, RNDIS, send-section and ring back pressure, 12 kinds of malformed input, VF announcement, shutdown and restart requests through `power.s` down to the PSCI call and the object `/v1/internal/power` returns | pass in 6 host variants; five planted bugs (ring trailer, GPADL message size, RNDIS data offset, receive-buffer bound, missing signal to a waiting host) each failed it |
-| Linux binaries with the loader linked in, against the binaries built before it, with `--stream-load`: exact build on the 87 fixture files, fast build on 24 models with every kernel forced | same stdout, stderr and exit code. The full Linux suites were not run on this commit |
+| Linux binaries, which load through the same loader, against the binaries built before it: exact build on the 87 fixture files, fast build on 24 models with every kernel forced | same stdout, stderr and exit code |
 | Sources assemble with clang | yes |
 
 The load step (2026-11-30, `make test-baremetal-load-a64` and the runs
@@ -1176,13 +1179,10 @@ below; the rows above were run again with it):
   met. DHCP renewal has not been observed (it comes at half the lease).
 - A model file must be under 4 GiB (FAT32): Qwen3-4B Q8_0 does not fit as
   one file.
-- The load step on hardware: every hardware result in this document is from
-  the image that read the whole file. Not run there: reading byte ranges
-  with the firmware's `SetPosition` / `Read` on EBS, several hundred
-  megabytes of `AllocatePages` in two blocks, engine code running before
-  ExitBootServices, the firmware's read rate with 8 MiB reads into a scratch
-  buffer instead of one large destination, token lookups in an interleaved
-  embedding.
+- The load step on hardware: one round on c7g.xlarge with Qwen3-0.6B Q8_0
+  (commit a6fd4fb). Not run there: any later commit (the loader has changed
+  since: small tensors are read one by one, GGUF files), other instance
+  types, Q4 and Qwen3.5 files, a GGUF file.
 - The weights are one allocation, so a model needs that much contiguous
   free memory in the firmware's map (the whole-file read needed the same).
 - Real weights on the image: Qwen3-0.6B, Q8_0 and Q4_K. Q4_0 and Qwen3.5

@@ -188,25 +188,25 @@ Tokenizer: there is no regex pre-tokenizer, for Qwen3 and Qwen3.5 alike (as upst
 
 ## Memory
 
-The weights are mapped from the file and every page is read for each token, so the resident size is about the file size, plus the KV cache as the context fills, plus a few MB. The ARM fast build adds the embedding once more when it copies the weights (kernels `il16sdot` / `il8mmla`, or the NUMA copy, see [USAGE.md](USAGE.md#kernel-selection)).
+The loader reads the weights into memory once, in the layout the selected kernel uses, so the resident size is about the file size for every kernel, plus the KV cache as the context fills, plus a few MB. The file is not mapped (except the tokenizer's merge table).
 
 | | Qwen3-0.6B | Qwen3-1.7B | Qwen3-4B |
 |---|---:|---:|---:|
 | KV cache per position | 224 KiB | 224 KiB | 288 KiB |
 | KV cache at the default `-c 2048` | 448 MiB | 448 MiB | 576 MiB |
-| Embedding copy (ARM fast build, when weights are copied) | 165 MB | 331 MB | 413 MB |
 | Estimate, full context of 2048 | 1.1 GB | 2.3 GB | 4.9 GB |
-| Estimate, full context, with the copy | 1.3 GB | 2.6 GB | 5.3 GB |
-| Measured on Graviton, short prompt | 0.63 GB (631 MB) | 1.8 GB | 4.2 GB |
-| Measured on Graviton, short prompt, kernel that copies the weights | 0.85 GB (849 MB) | 2.2 GB | 4.7 GB |
+| Measured on Graviton with the file mapped, short prompt, kernel without a copy | 0.63 GB (631 MB) | 1.8 GB | 4.2 GB |
+| The same, kernel that copied the weights | 0.85 GB (849 MB) | 2.2 GB | 4.7 GB |
 
-Q4 files: resident memory follows the file size as for Q8_0. The `q4il` kernel works on a copy of the Q4 matrices made at load time; the file pages of the copied layer matrices are released, so the layers are resident once (Q4_K: the copy is 2.8% larger than the file's matrices), and a copied embedding is resident twice. Peak RSS of an 8-token run on the Gravitons: Qwen3-1.7B 2127 MB as Q8_0, 1455 MB as Q4_0, 1476 MB as Q4_K; all sizes in [BENCHMARKS.md](BENCHMARKS.md#graviton-qwen3-with-q4-weights).
+The two measured rows are from before the loader, when the file was mapped and some kernels worked on a copy that kept the embedding resident twice. With the loader every kernel should be at the first of the two; that has been measured under qemu-user on a 74 MB fixture only (peak RSS of an 8-token run: 72.4 MB before and 73.2 MB now for a kernel without a copy, 112.3 MB before and 78.2 MB now for `il16sdot`), not on hardware.
+
+Q4 files: resident memory follows the file size as for Q8_0; the interleaved Q4_K layout of the `q4il` kernel is 2.8% larger than the file's matrices. Peak RSS of an 8-token run on the Gravitons, before the loader: Qwen3-1.7B 2127 MB as Q8_0, 1455 MB as Q4_0, 1476 MB as Q4_K; all sizes in [BENCHMARKS.md](BENCHMARKS.md#graviton-qwen3-with-q4-weights).
 
 The bare-metal image holds the weights once, in the kernels' layouts, with
 no copy of the file beside them: the file size plus the KV cache and
 activations ([BAREMETAL.md](BAREMETAL.md#boot-timings-and-memory); measured
 under QEMU only).
 
-Qwen3.5-2B, peak RSS with a short prompt on Graviton2: 2.0 GB with `r1legacy`, 2.6 GB with a kernel that copies the weights.
+Qwen3.5-2B, peak RSS with a short prompt on Graviton2, before the loader: 2.0 GB with `r1legacy`, 2.6 GB with a kernel that copied the weights.
 
 Container memory settings: [docker/README.md](../docker/README.md#memory).

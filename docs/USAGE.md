@@ -71,7 +71,7 @@ The x86-64 engine (`01-qwen3-inference/`, `shared/`) is upstream's, with these c
 - Fast mode sums the same integer block products in a different floating-point order, so its output differs from exact mode: logits are within a derived error bound, and greedy output can differ at near ties.
 - Both modes give identical output at every thread count, and all fast kernels give identical output to each other.
 
-Fast mode has five int8 matmul kernels, a `clone()` + `futex()` thread pool, a weight copy interleaved across nodes on NUMA machines, and a default thread count taken from a container's CPU quota. The sections below describe each.
+Fast mode has five int8 matmul kernels, a `clone()` + `futex()` thread pool, weights placed interleaved across nodes on NUMA machines, and a default thread count taken from a container's CPU quota. The sections below describe each.
 
 ## Kernel selection
 
@@ -88,7 +88,7 @@ The fast build picks its matmul kernel at startup from the CPU (MIDR_EL1, read f
 
 - `--kernel <name>` forces one of `r1legacy`, `r1none`, `r2pf512`, `il16sdot`, `il8mmla`.
 - `il8mmla` needs i8mm. Without it `--kernel il8mmla` exits with status 4, and a table row that picks it gets `il16sdot`.
-- `il16sdot` and `il8mmla` work on an interleaved copy of the weights made at load time.
+- `il16sdot` and `il8mmla` work on an interleaved layout of the weights, written as the model is loaded (the only copy in memory).
 
 The measurements behind each row are in [aarch64/DESIGN.md](../aarch64/DESIGN.md), "Run-time kernel selection".
 
@@ -97,12 +97,12 @@ Q4 matrices ([MODELS.md](MODELS.md#qwen3-with-4-bit-weights-q4_0-q4_k)) have the
 | Kernel | Works on |
 |---|---|
 | `q4r1` | the file layout, one row at a time |
-| `q4il` | a copy made at load time: four rows interleaved with their scale data inline, one sequential stream per row group |
+| `q4il` | a layout written at load time: four rows interleaved with their scale data inline, one sequential stream per row group |
 
 - `--q4-kernel q4r1|q4il` forces the Q4 kernel. `--kernel` still selects the kernel for the Q8_0 matrices of the file, by default the embedding / LM head.
 - For a model with Q4 tensors the statistics line ends with `kernel=<name>, q4=<name>`.
 - In exact mode (`A64_EXACT=1`) a Q4 file gives the x86 engine's output byte for byte at any thread count.
-- The NUMA copy and worker mode work with Q4 files.
+- The NUMA placement and worker mode work with Q4 files.
 
 The Q4 column comes from forcing each kernel on the real Qwen3-1.7B at 1, 8 and 32 threads on Graviton2-5 (2026-11-30). Decode tok/s, `q4r1` / `q4il`:
 
@@ -121,7 +121,7 @@ The Q4 column comes from forcing each kernel on the real Qwen3-1.7B at 1, 8 and 
 
 ## NUMA
 
-On a machine with more than one NUMA node online, at 3 threads or more, the fast build copies the matmul weights into memory interleaved across the nodes and releases the file pages of the copied layer matrices (the embedding stays resident twice). `--numa-interleave=0` or `=1` overrides the automatic choice.
+On a machine with more than one NUMA node online, at 3 threads or more, the fast build loads the model into memory interleaved across the nodes (`set_mempolicy` around the load; no second copy). `--numa-interleave=0` or `=1` overrides the automatic choice. The table below was measured when this was a copy of mapped weights; the placement is the same, the load path is not, and it has not been measured again.
 
 Measured on Graviton5 (2 nodes), decode tok/s:
 

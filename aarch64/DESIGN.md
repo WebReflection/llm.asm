@@ -817,17 +817,19 @@ with clang.
 
 ### Interleaved repack (`Q8T_REPACK=1`, tunable build only, default off)
 
-`aarch64/q8il.inc`. At the end of `model_init`, `q8_prepare_model` gives every
-matrix that the transformer passes to `tp_matmul_q8_0` (fused QKV, o_proj,
-fused gate/up, down_proj per layer, then the tied embedding as the LM head)
-to `q8_register`. That makes an interleaved copy in its own anonymous mmap
-(`madvise(MADV_HUGEPAGE=14)` when `Q8T_THP=1`; 14 and `__NR_madvise` 233 come
-from the asm-generic uapi headers), single-threaded, and adds `{W, copy}` to a
-table. `matmul_q8_0_range` looks W up in that table. The table is written
-before `tp_init` and is read-only afterwards. A miss (test drivers, the stress
-driver) takes the plain A5 path. `dequant_row_q8_0` (embedding lookup) keeps
-reading the file mapping. Every other build links no-op stubs, so the shared
-objects (transformer.o, q8_bench.o) call them unconditionally.
+`aarch64/q8il.inc`. The loader ("Streaming loader") writes every matrix that
+the transformer passes to `tp_matmul_q8_0` (fused QKV, o_proj, fused gate/up,
+down_proj per layer, then the tied embedding as the LM head) in the
+interleaved layout as it reads it, with the kernel's repack function
+(`q8_layout`), into memory with `madvise(MADV_HUGEPAGE=14)` when `Q8T_THP=1`
+(14 and `__NR_madvise` 233 come from the asm-generic uapi headers), and adds
+`{W, W}` to a table. `matmul_q8_0_range` looks W up in that table. The table
+is written before `tp_init` and is read-only afterwards. A miss (test
+drivers, the stress driver) takes the plain A5 path. The embedding lookup
+unpacks its row from the interleaved matrix (`q8_emb_row`). Every other
+build links stubs that say "file layout", so the shared objects call them
+unconditionally. `q8_register` (a copy of a matrix that is already in
+memory) remains for `q8_bench`.
 
 Layout: each group of 4 rows is K/32 blocks of 128 + 4*ss bytes (ss = 2 for
 fp16 scales, 4 for fp32). Block b holds its 128 weight bytes, chunk c
@@ -888,8 +890,8 @@ clamped to [1, 64] as `tp_init` does. MIDR_EL1 is read from
 which matches no row). HWCAP2 comes from the auxiliary vector (`AT_HWCAP2` =
 26, `HWCAP2_I8MM` = 1 << 13); smmla never runs without it: `--kernel il8mmla`
 then exits with status 4 and a message, and a table row that picks `il8mmla`
-gets `il16sdot`. The copies (`q8_prepare_model`, `MADV_HUGEPAGE`) are made
-only for `il16sdot` and `il8mmla`. The table is `q8_sel_tab` in `q8sel.inc`:
+gets `il16sdot`. The interleaved layout (and `MADV_HUGEPAGE`) is used only
+for `il16sdot` and `il8mmla`. The table is `q8_sel_tab` in `q8sel.inc`:
 
 | CPU (MIDR implementer / part) | AWS | kernel |
 |---|---|---|
@@ -1004,73 +1006,69 @@ llama.cpp on the same machine: 193.8 tok/s at 16 threads, 284 under `numactl
   `--numa-interleave=0` / `=1` override both conditions. `--numa-online
   <list>` replaces the sysfs text (test hook). Other builds reject
   `--numa-interleave` (exit 1).
-- `q8_prepare_model` (end of `model_init`, single-threaded, before
+- `q8_load_policy` around the load (`ld_linux_load`, single-threaded, before
   `tp_init`): when on, `set_mempolicy(MPOL_INTERLEAVE = 3, mask, 65)`
-  (aarch64 syscall 237; maxnode 65 = 64 mask bits), then every matrix that
-  goes to `tp_matmul_q8_0` (the same list as the repack) is copied into a new
-  anonymous mapping by `q8_register` and entered in `q8_tab`, then
+  (aarch64 syscall 237; maxnode 65 = 64 mask bits), then the loader
+  allocates the model and writes it, then
   `set_mempolicy(MPOL_DEFAULT, NULL, 0)`. The policy is the calling thread's;
-  pages are placed when the copy first touches them, so the copy is
+  pages are placed when they are first written, so the weights are
   interleaved and later allocations (KV cache, worker stacks, activations)
   are not. A failing call (ENOSYS, EPERM, EINVAL: qemu-user, restricted
-  containers) is ignored: the copies are still made, with the default policy.
-- Plain kernels: a plain byte copy (same layout), no `madvise` (the measured
-  case was 4 KiB page-cache pages). The dispatcher finds W in `q8_tab` and
-  runs the selected plain kernel on the copy. Interleaved kernels: their
-  repacked copy is the only copy, made under the same policy (and
-  `MADV_HUGEPAGE`, as before).
+  containers) is ignored: the model is loaded with the default policy.
+- This is no longer a copy: the loader's memory is the only place the
+  weights are, for plain and interleaved kernels alike, so the placement
+  costs no memory. (Before the loader, the file was mapped, the weights
+  were copied under the policy and the file pages of the copied layer
+  matrices were released; the measurements above are from that
+  arrangement. The placement itself is the same: anonymous pages first
+  touched under the interleave policy.)
 - `q8_tab` is kept sorted by W and the dispatcher does a binary search
-  (113 entries for Qwen3-0.6B: 7 steps instead of a scan of up to 113 on
-  every call; the plain kernels are called per chunk, often with few rows).
-  The tunable repack build still scans it linearly, which works on a sorted
-  table too.
-- Single node, option not forced: no copy, no syscall, table empty: the plain
-  kernels read the file mapping. Memory cost when on: see "Releasing the
-  copied file pages". On Graviton5, strace shows set_mempolicy called twice
-  when the copy is made and never at one thread.
+  (113 entries for Qwen3-0.6B with an interleaved kernel). With a plain
+  kernel the table is empty.
+- Single node, option not forced: no system call.
 
-### Releasing the copied file pages
+### One copy of the weights
 
-Keeping the file mapping resident next to a copy (NUMA or the interleaved
-repack) doubles the weights in memory. `q8_prepare_model` therefore calls
-`q8_release_src(W, M, K)` right after each layer matrix's copy is made:
-`madvise(MADV_DONTNEED)` on the pages lying wholly inside the matrix's M rows
-(`[roundup(W, page), rounddown(W + M * row_stride, page))`). Pages shared
-with data still read from the mapping (the per-layer norm weights between
-the matrices) are kept, and so is the whole tied embedding: it is copied for
-the LM head, but token lookups (`dequant_row_q8_0`) keep reading the file.
-The mapping is private and never written, so a stray later read would only
-fault the same bytes back in. The page size is not looked up: 4 KiB
-alignment first, then 16 and 64 KiB while madvise returns EINVAL. Releasing
-per matrix (not after all copies) keeps the peak at about one copy plus one
-matrix. For Qwen3-0.6B every layer matrix is released and the embedding
-(151936 x 1088 bytes, about 165 MB) stays resident twice. Measured peak RSS
-(Qwen3-0.6B, 8 threads): no copy 631 MB; NUMA copy or interleaved copy 849
-MB (787 MB on Graviton5); without the release 1250 MB. Load time for a
-16-token run: 0.08-0.15 s wall without a copy, 0.18-0.37 s with one.
-`--keep-mapped-weights` (test hook, every build) skips the release.
+The model file is not mapped. The loader reads each tensor once, into the
+layout its kernel uses, so the resident size is the same for every kernel:
+about the file size (the interleaved Q4_K layout is 2.8% larger than the
+file's matrices), where the copying kernels used to keep the embedding twice
+(copy for the LM head, file pages for token lookups). Under Linux the
+tokenizer's merge table (8 MiB, sparsely used) is mapped from the file
+rather than read, so its untouched pages stay out of the resident size as
+before.
+
+Measured under qemu-user on the 74.2 MB fixture (`gen_synth_model.py
+--shapes rss`), peak RSS of an 8-token run (`ru_maxrss`, emulator included),
+the build before the loader against this one: `r2pf512` 72.4 / 73.2 MB;
+`r2pf512` with `--numa-interleave=1` 112.1 / 73.2 MB; `il16sdot` 112.3 /
+78.2 MB (the 8 MiB scratch buffer is part of the peak). Not measured on
+hardware: the earlier hardware figures (Qwen3-0.6B: 631 MB without a copy,
+849 MB with one) are from the mapped arrangement.
+
+What changed for the plain kernels: the weights are anonymous memory read at
+start, where they were file pages faulted in on first use. A run reads the
+whole file before its first token; two processes on the same file no longer
+share the weights; the page cache holds the file as well until the kernel
+reclaims it. Not measured: start-up time on hardware.
 
 `make test-rss-a64` (`tests/rss_test.py`, model from `gen_synth_model.py
 --shapes rss`: 12 layers of 1.9 MB next to a 41 MB embedding) starts the
 engine as a worker, waits for READY and reads VmRSS / VmHWM from
-`/proc/<pid>/status`, with and without `--keep-mapped-weights`: for the NUMA
-copy (r2pf512, r1legacy), il16sdot (with and without NUMA) and il8mmla, idle
-and peak RSS drop by the computed page interior (22.4 MB; measured under
-qemu 22.0-22.3 MB), nothing changes without a copy, and the output of a
-single-shot run is the same. The e2e suites with copies (`test-numa-a64`,
-`test-rt-a64`, `test-repack-e2e-a64`) run with the release.
+`/proc/<pid>/status`: for the NUMA placement (r2pf512, r1legacy), il16sdot
+(with and without it) and il8mmla, idle RSS is within 5% of the file size of
+the plain kernel's, the peak is at most the idle size plus the scratch
+buffer, and the output of a single-shot run is the plain kernel's.
 
-Tests: `make test-numa-a64` (`rt_sel.py numa`: copy made or not, seen as
-peak RSS growth over a no-copy run at the same thread count, for the auto
-rule through `--numa-online` at -t 1, 2, 3, 8, 16 and for the overrides; under qemu `-strace` that
-set_mempolicy is called as interleave then default exactly when on; the
-exact build's refusal; then the e2e matrix with `--numa-interleave=1` for
-every kernel and without `--kernel`, byte-identical with V19).
-`make test-numa-plant-a64`: a broken plain copy changes the output of every
-plain kernel with `--numa-interleave=1` and not without, so the kernels do
-read the copy. Not tested here: real placement across nodes (qemu-user has
-no set_mempolicy; the host has one node), and the mask bits themselves
-beyond the node count.
+Tests: `make test-numa-a64` (`rt_sel.py numa`: peak RSS the same with and
+without `--numa-interleave=1` for r1none, r2pf512 and il16sdot; under qemu
+`-strace` that set_mempolicy is called as interleave then default exactly
+when on, for the auto rule through `--numa-online` at -t 1, 2, 3, 8, 16 and
+for the overrides; the exact build's refusal; then the e2e matrix with
+`--numa-interleave=1` for every kernel and without `--kernel`,
+byte-identical with V19). Not tested here: real placement across nodes
+(qemu-user has no set_mempolicy; the host has one node), and the mask bits
+themselves beyond the node count.
 
 ### Row independence (hard rule for every fast variant)
 
@@ -1280,7 +1278,7 @@ layer stride and section bounds use each matrix's row stride. The context
 holds `CTX_Q4_LAYERS` (groups q|k|v, o, gate|up, down), `CTX_Q4_EMBED`,
 `CTX_Q4_TYPE`. On ARM `model_layer_table` walks the uniform layout with each
 group's row stride when it fills the layer table, so `transformer_forward`
-and `q8_prepare_model` read the same pointers for Q8 and Q4 files;
+and the loader's matrix list read the same pointers for Q8 and Q4 files;
 `transformer_forward` calls `matmul_set_wq4(type)` before
 every matmul (a global the workers read after the job is published, the same
 ordering as the other job inputs) and `dequant_row_q4_0` for a Q4_0
@@ -1469,10 +1467,10 @@ get `q4r1` (no copy, no extra memory), like `r2pf512` for Q8. `--q4-kernel <name
 statistics line ends `, kernel=<q8 name>, q4=<q4 name>`; for any other model
 it is unchanged. The dispatcher indexes its function pointers by the weight
 type of the current matmul (`q8_hit_fn[3]`, `q8_miss_fn[3]`, `q8_rp_fn[3]`);
-the copy table, the NUMA copy (a plain byte copy for `q4r1`, the interleaved
-copy for `q4il`, both under the interleave policy), the page release and
-worker mode work per matrix with its type. The fixed-variant, tunable and
-repack builds run Q4 matrices with the plain Q4 kernels on the file mapping.
+the kernel table, the loader's layout choice (`q8_layout`: file layout for
+`q4r1`, interleaved for `q4il`), the NUMA placement and worker mode work per
+matrix with its type. The fixed-variant, tunable and repack builds run Q4
+matrices with the plain Q4 kernels on the file layout.
 
 ### `--dump-all-logits`
 
@@ -1636,8 +1634,8 @@ q_dim 4096 > dim), both engines:
 
 - File offsets and sizes: the header stores the section offsets, the layer
   stride and the file size as u64 (only the dimensions are u32); both
-  loaders add them to the mapping base with 64-bit arithmetic, `fstat`'s
-  64-bit `st_size` is the mmap length, and every `row * stride`, `layer *
+  loaders use them with 64-bit arithmetic, `fstat`'s 64-bit `st_size` is
+  the file size the offsets are checked against, and every `row * stride`, `layer *
   stride` and KV-cache product is a 64-bit multiply. The Qwen3-4B v2 file
   (4,284,422,336 B) is just under 2^32 bytes, the v1 file over it; offsets
   above 2^31 occur in both. Nothing needed a change.
@@ -1729,10 +1727,10 @@ exporter and the x86 kernel are the work of an upstream pull request (author
 tcsenpai); their commits are in this branch unchanged apart from merges. The
 x86 code is under `%ifdef QWEN35` in `shared/*.asm`.
 
-Files: `aarch64/transformer.s` (loader, layer table, `deltanet_layer`,
-`deltanet_heads_range`, `rope_heads`, `model_check_v3`), `aarch64/math.s`
-(`sigmoid_mul_avx2`, `scale_f32_avx2`, `conv4_step_avx2`,
-`deltanet_head_avx2`), `aarch64/q8il.inc` (`q8_prepare_model`),
+Files: `aarch64/transformer.s` (layer table, `deltanet_layer`,
+`deltanet_heads_range`, `rope_heads`, `model_check_v3`), `aarch64/loader.s`,
+`aarch64/math.s` (`sigmoid_mul_avx2`, `scale_f32_avx2`, `conv4_step_avx2`,
+`deltanet_head_avx2`),
 `aarch64/tokenizer.s`, `aarch64/main.s`; x86: `shared/transformer.asm`
 (`model_check` for v3), `01-qwen3-inference/main.asm`.
 
@@ -1757,9 +1755,8 @@ Files: `aarch64/transformer.s` (loader, layer table, `deltanet_layer`,
   into one table (`CTX_LAYER_TAB`, 128 bytes per layer: type, 12 tensor
   pointers in descriptor-slot order, rows of the fused projection, columns of
   the output projection). For v1 / v2 the table is the pointer walk over the
-  uniform layer stride, done once at load; `transformer_forward` and
-  `q8_prepare_model` (copy registration for the interleaved and NUMA copies)
-  only read the table. A v1 / v2 file is a model whose layers are all type 0,
+  uniform layer stride, done once at load; `transformer_forward` only reads
+  the table. A v1 / v2 file is a model whose layers are all type 0,
   rotary dims = head_dim, no output gate, sampling limit = vocabulary, the
   Qwen3 token ids. The Qwen3 output is unchanged (every Qwen3 suite passes
   on the new code, see "Verified").
@@ -2159,9 +2156,10 @@ a whole, and no tensor is in memory twice.
 
 (`LD_OPS_*` in constants.inc.) The loader makes no system call, so the
 bare-metal image runs it before it leaves the firmware (docs/BAREMETAL.md,
-`engine_load`). Under Linux the three functions are `pread`, `mmap` and
-`munmap` (`ld_linux_load`); `--stream-load` (a test hook, not in the usage
-text) makes `model_init` use it instead of mapping the file.
+`engine_load`). Under Linux `model_init` opens the file and calls
+`ld_linux_load`: the three functions are `pread`, `mmap` and `munmap`. It is
+the only way a model is loaded on either platform; the file is not mapped
+(but for the one exception below).
 
 Steps:
 
@@ -2178,16 +2176,20 @@ Steps:
    repack function of the kernel selected for that weight type, or 0 when the
    kernel reads the file layout. The list is sorted by file offset; every
    matrix must lie inside the file and none may overlap another.
-4. Gaps: the byte ranges between the matrices (header, tokenizer, norm
-   vectors, the DeltaNet tensors, padding). They are read as they are into
-   one block, each at the file's alignment modulo 64.
-5. Small pointers: an offset from the header becomes a pointer only through
-   `ld_xlate(offset, length)`, which wants the whole length inside one gap:
-   tokenizer section header, byte table (1024 bytes), merge table
-   ((mask + 1) * 16), token offsets ((vocab + 1) * 4; they must ascend, the
-   last one is the length of the token bytes), final norm, and every small
-   slot of every layer with the slot lengths `model_check_v3` computes
-   (`g_slot_len`; for v1 / v2 the four norm vectors).
+4. Items: everything else the engine reads, each a byte range of known
+   length: the tokenizer's byte table (1024 bytes), merge table
+   ((mask + 1) * 16), token offsets ((vocab + 1) * 4) and token bytes (their
+   length is the last offset, read ahead for this), the final norm, and every
+   small slot of every layer with the slot lengths `model_check_v3` computes
+   (`g_slot_len`; for v1 / v2 the four norm vectors). Each range is checked
+   against the file size and gets a place in one block, at the file's
+   alignment modulo 64. Bytes of the file that nothing names are not read
+   (the 4 GiB hole of the `test-bigfile` model, for one).
+5. The items are read, and each pointer is stored where the engine keeps it.
+   The token offsets must ascend. A platform with demand paging may pass
+   `map(offset, length)`: an item of 1 MiB or more is then mapped from the
+   file instead of read (Linux: the merge table and the token bytes), the
+   same bytes at another address.
 6. Weights: one block for all matrices. A matrix in the file layout is read
    straight into place. For an interleaved kernel its rows are read into a
    scratch buffer, 8 MiB at a time (at least 481 rows), and written by the
@@ -2218,7 +2220,7 @@ Errors. `model_load` returns `model_init`'s codes: -2 the header cannot be
 read (empty file, a directory), -3 bad magic or version, -5 with one
 `error:` line in `g_model_err`: the `model_check` lines, and
 
-    error: a tensor in the model header lies outside the file       (also: an offset that is in no gap)
+    error: a tensor in the model header lies outside the file
     error: tensors in the model file overlap
     error: tokenizer offsets in the model file do not ascend
     error: not enough memory for the model
@@ -2230,12 +2232,13 @@ Not checked by the loader: the contents of the tokenizer tables (token ids
 in the byte table and the merge table are used as they are, as with the
 mapped file).
 
-Verified under emulation (2026-11-30): the exact build with `--stream-load`
-gives the bytes, exit codes and error lines of the build before the loader
-on all 87 model files of the Qwen3 and Qwen3.5 fixture sets (39 of them
-files the engine refuses); the fast build likewise on the 24 loadable models
-with every Q8 kernel and both Q4 kernels forced (360 runs). On the
-bare-metal image: docs/BAREMETAL.md. Not run on hardware.
+Verified under emulation (2026-11-30): the exact build gives the bytes, exit
+codes and error lines of the build before the loader on all 87 model files
+of the Qwen3 and Qwen3.5 fixture sets (39 of them files the engine refuses);
+the fast build likewise on the 24 loadable models with every Q8 kernel and
+both Q4 kernels forced (360 runs), and with `--numa-interleave=1`. The test
+suites: docs/VERIFICATION.md. On the bare-metal image: docs/BAREMETAL.md.
+Not run on hardware.
 
 ## Bare-metal UEFI image (`aarch64/baremetal/`)
 
