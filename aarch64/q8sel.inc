@@ -697,6 +697,20 @@ q8_numa_init:
         .size q8_numa_init, . - q8_numa_init
 
 // ----------------------------------------------------------------------------
+// q8_load_policy(x0 on): around a streaming load (loader.s). With the NUMA
+// copy on, the weights are allocated and first written under the interleave
+// policy (on = 1) and the default policy is restored afterwards (on = 0).
+// ----------------------------------------------------------------------------
+        .global q8_load_policy
+        .type q8_load_policy, %function
+q8_load_policy:
+        adrp    x9, q8_numa_on
+        ldr     x9, [x9, :lo12:q8_numa_on]
+        cbnz    x9, q8_mempolicy
+        ret
+        .size q8_load_policy, . - q8_load_policy
+
+// ----------------------------------------------------------------------------
 // q8_mempolicy(x0 on): on != 0 -> set_mempolicy(MPOL_INTERLEAVE, q8_numa_mask,
 // 65), else set_mempolicy(MPOL_DEFAULT, NULL, 0). The result is ignored: when
 // the call fails (ENOSYS / EPERM / EINVAL, e.g. under qemu-user or in a

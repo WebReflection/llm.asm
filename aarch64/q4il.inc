@@ -401,3 +401,45 @@ q4_repack_rows_k:
         ldp     x19, x20, [sp], #16
         ret
         .size q4_repack_rows_k, . - q4_repack_rows_k
+
+// ----------------------------------------------------------------------------
+// q4_unpack_row_0(x0 interleaved base, x1 row, x2 K, x3 dst): the reverse of
+// q4_repack_rows_0 for one row (token lookups in an interleaved Q4_0
+// embedding): K/2 code bytes, then K/32 fp16 scales. Leaf; clobbers x6-x17.
+// ----------------------------------------------------------------------------
+        .type q4_unpack_row_0, %function
+q4_unpack_row_0:
+        lsr     x8, x2, #1
+        add     x8, x8, x2, lsr #4              // row stride
+        lsl     x9, x8, #2                      // group stride
+        lsr     x10, x2, #6                     // pairs
+        lsr     x12, x1, #2
+        madd    x15, x12, x9, x0                // group base -> pair ptr
+        and     x13, x1, #3                     // r
+        mov     x14, x3                         // codes
+        add     x7, x3, x2, lsr #1              // scales
+1:
+        add     x6, x15, x13, lsl #2
+        ldr     w17, [x6]
+        ldr     w11, [x6, #16]
+        stp     w17, w11, [x14]
+        ldr     w17, [x6, #32]
+        ldr     w11, [x6, #48]
+        stp     w17, w11, [x14, #8]
+        ldr     w17, [x6, #64]
+        ldr     w11, [x6, #80]
+        stp     w17, w11, [x14, #16]
+        ldr     w17, [x6, #96]
+        ldr     w11, [x6, #112]
+        stp     w17, w11, [x14, #24]
+        add     x6, x15, x13, lsl #1
+        ldrh    w17, [x6, #128]                 // block 2p
+        strh    w17, [x7], #2
+        ldrh    w17, [x6, #136]                 // block 2p+1
+        strh    w17, [x7], #2
+        add     x14, x14, #32
+        add     x15, x15, #Q4I_PAIR
+        subs    x10, x10, #1
+        b.ne    1b
+        ret
+        .size q4_unpack_row_0, . - q4_unpack_row_0

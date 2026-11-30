@@ -317,6 +317,75 @@ q8_repack_rows\sfx:
         ret
         .size q8_repack_rows\sfx, . - q8_repack_rows\sfx
 
+// ----------------------------------------------------------------------------
+// q8_unpack_row(x0 interleaved base, x1 row, x2 K, x3 dst): the reverse of
+// q8_repack_rows for one row: its K weights and scales as in the file
+// (token lookups in an interleaved embedding). Leaf; clobbers x6-x17, v0, v1.
+// ----------------------------------------------------------------------------
+        .type q8_unpack_row\sfx, %function
+q8_unpack_row\sfx:
+        adrp    x6, g_fp16_scales
+        ldr     w6, [x6, :lo12:g_fp16_scales]
+        cmp     w6, #0
+        mov     x7, #4
+        mov     x8, #2
+        csel    x7, x8, x7, ne                  // ss
+        lsr     x8, x2, #3
+        lsr     x9, x2, #4
+        csel    x8, x9, x8, ne
+        add     x8, x8, x2                      // row stride
+        lsl     x9, x8, #2                      // group stride
+        lsr     x10, x2, #5                     // nb
+        lsr     x12, x1, #2
+        madd    x12, x12, x9, x0                // group base
+        and     x13, x1, #3                     // r
+        mov     x14, x3
+        mov     x15, #Q8_IL
+        madd    x15, x13, x15, x12              // src + r*IL
+        mov     x16, x10
+1:
+        .if     Q8_IL == 8
+        ldr     x6, [x15]
+        ldr     x17, [x15, #32]
+        stp     x6, x17, [x14]
+        ldr     x6, [x15, #64]
+        ldr     x17, [x15, #96]
+        stp     x6, x17, [x14, #16]
+        .elseif Q8_IL == 16
+        ldr     q0, [x15]
+        ldr     q1, [x15, #64]
+        stp     q0, q1, [x14]
+        .else
+        ldp     q0, q1, [x15]
+        stp     q0, q1, [x14]
+        .endif
+        add     x14, x14, #32
+        add     x15, x15, #128
+        add     x15, x15, x7, lsl #2            // block stride 128 + 4*ss
+        subs    x16, x16, #1
+        b.ne    1b
+        add     x14, x3, x2                     // dst scales
+        add     x15, x12, #128
+        madd    x15, x13, x7, x15               // src + 128 + r*ss
+        mov     x16, x10
+        cmp     x7, #2
+        b.ne    3f
+2:
+        ldrh    w6, [x15]
+        strh    w6, [x14], #2
+        add     x15, x15, #136
+        subs    x16, x16, #1
+        b.ne    2b
+        ret
+3:
+        ldr     w6, [x15]
+        str     w6, [x14], #4
+        add     x15, x15, #144
+        subs    x16, x16, #1
+        b.ne    3b
+        ret
+        .size q8_unpack_row\sfx, . - q8_unpack_row\sfx
+
 .endm
 
         .if     Q8_RTSEL
@@ -479,6 +548,154 @@ q8_register:
         ldp     x29, x30, [sp], #80
         ret
         .size q8_register, . - q8_register
+
+// ----------------------------------------------------------------------------
+// What loader.s needs to put a matrix straight into its kernel's layout.
+//
+// q8_layout(x0 M, x1 K, x2 wtype) -> x0 = repack function of the kernel
+//   selected for that weight type (rows [lo, hi) of a plain matrix into the
+//   interleaved one, as q8_repack_rows), or 0: the kernel reads the file
+//   layout. With a function: x1 = bytes of the interleaved matrix, x2 = 1 if
+//   huge pages are wanted for it. Clobbers x9-x13.
+// q8_layout_id() -> x0: names the layouts q8_layout hands out (the selected
+//   kernels), so a model loaded earlier is not run with other kernels.
+// q8_tab_add(x0 W, x1 copy) -> 0, or -1 (table full): matmul on W uses copy.
+// q8_emb_row(x0 W, x1 row, x2 K, x3 wtype, x4 file row stride) -> x0 = that
+//   row in the file layout: in place, or, when W is an interleaved matrix
+//   (W is in the table and its kernel has a repack function), unpacked into
+//   q8_row_tmp. One caller at a time (transformer_forward, token lookup).
+// ----------------------------------------------------------------------------
+        .global q8_layout
+        .global q8_layout_id
+        .global q8_tab_add
+        .global q8_emb_row
+        .type q8_layout, %function
+q8_layout:
+        .if     Q8_RTSEL
+        adrp    x9, q8_rp_fn
+        add     x9, x9, :lo12:q8_rp_fn
+        ldr     x13, [x9, x2, lsl #3]
+        cbz     x13, 8f
+        .else
+        cbnz    x2, 8f                          // tunable repack build: Q8_0 only
+        adrp    x13, q8_repack_rows_t
+        add     x13, x13, :lo12:q8_repack_rows_t
+        .endif
+        mov     x11, x30
+        add     x12, x0, #3
+        lsr     x12, x12, #2                    // groups
+        mov     x0, x1
+        mov     x1, x2
+        bl      q8_group_stride
+        mul     x1, x0, x12
+        mov     x0, x13
+        mov     x2, #Q8_THP
+        ret     x11
+8:
+        mov     x0, #0
+        ret
+        .size q8_layout, . - q8_layout
+
+        .type q8_layout_id, %function
+q8_layout_id:
+        .if     Q8_RTSEL
+        adrp    x9, q8_sel_id
+        ldr     x0, [x9, :lo12:q8_sel_id]
+        adrp    x9, q4_sel_id
+        ldr     x9, [x9, :lo12:q4_sel_id]
+        orr     x0, x0, x9, lsl #8
+        orr     x0, x0, #0x10000
+        .else
+        mov     x0, #0x20000
+        .endif
+        ret
+        .size q8_layout_id, . - q8_layout_id
+
+        .type q8_tab_add, %function
+q8_tab_add:
+        adrp    x9, q8_tab_n                    // insert {W, copy}, sorted by W
+        ldr     x10, [x9, :lo12:q8_tab_n]
+        cmp     x10, #Q8_TAB_MAX
+        b.hs    8f
+        adrp    x11, q8_tab
+        add     x11, x11, :lo12:q8_tab
+        add     x15, x10, #1
+1:
+        cbz     x10, 2f
+        sub     x12, x10, #1
+        add     x13, x11, x12, lsl #4
+        ldp     x14, x16, [x13]
+        cmp     x14, x0
+        b.ls    2f
+        stp     x14, x16, [x13, #16]
+        mov     x10, x12
+        b       1b
+2:
+        add     x13, x11, x10, lsl #4
+        stp     x0, x1, [x13]
+        str     x15, [x9, :lo12:q8_tab_n]
+        mov     x0, #0
+        ret
+8:
+        mov     x0, #-1
+        ret
+        .size q8_tab_add, . - q8_tab_add
+
+        .type q8_emb_row, %function
+q8_emb_row:
+        adrp    x9, q8_tab_n
+        ldr     x9, [x9, :lo12:q8_tab_n]
+        adrp    x10, q8_tab
+        add     x10, x10, :lo12:q8_tab
+1:
+        cbz     x9, 8f
+        ldp     x11, x12, [x10], #16
+        cmp     x11, x0
+        b.eq    2f
+        sub     x9, x9, #1
+        b       1b
+2:
+        mov     x0, x12                         // the copy
+        .if     Q8_RTSEL
+        adrp    x9, q8_rp_fn
+        add     x9, x9, :lo12:q8_rp_fn
+        ldr     x9, [x9, x3, lsl #3]
+        adrp    x11, q8_unpack_row_il16
+        add     x11, x11, :lo12:q8_unpack_row_il16
+        adrp    x10, q8_repack_rows_il16
+        add     x10, x10, :lo12:q8_repack_rows_il16
+        cmp     x9, x10
+        b.eq    3f
+        adrp    x11, q8_unpack_row_il8m
+        add     x11, x11, :lo12:q8_unpack_row_il8m
+        adrp    x10, q8_repack_rows_il8m
+        add     x10, x10, :lo12:q8_repack_rows_il8m
+        cmp     x9, x10
+        b.eq    3f
+        adrp    x11, q4_unpack_row_0
+        add     x11, x11, :lo12:q4_unpack_row_0
+        adrp    x10, q4_repack_rows_0
+        add     x10, x10, :lo12:q4_repack_rows_0
+        cmp     x9, x10
+        b.ne    8f                              // a plain copy: the file layout
+        .else
+        adrp    x11, q8_unpack_row_t
+        add     x11, x11, :lo12:q8_unpack_row_t
+        .endif
+3:
+        stp     x29, x30, [sp, #-16]!
+        mov     x29, sp
+        adrp    x3, q8_row_tmp
+        add     x3, x3, :lo12:q8_row_tmp
+        blr     x11
+        adrp    x0, q8_row_tmp
+        add     x0, x0, :lo12:q8_row_tmp
+        ldp     x29, x30, [sp], #16
+        ret
+8:
+        madd    x0, x1, x4, x0
+        ret
+        .size q8_emb_row, . - q8_emb_row
 
         .if     Q8_RTSEL
 // ----------------------------------------------------------------------------
@@ -784,4 +1001,7 @@ q8_keep_src:
         .skip   8
 q8_tab:
         .skip   (Q8_TAB_MAX * 16)
+        .balign 64
+q8_row_tmp:                                     // one row in the file layout (q8_emb_row)
+        .skip   (MODEL_MAX_K + MODEL_MAX_K / 8 + 64)
         .text

@@ -25,6 +25,8 @@
 //     <list> replaces the sysfs node list, a test hook).
 //     --keep-mapped-weights (test hook, every build): keep the file pages of
 //     weight matrices that were copied (q8_prepare_model releases them).
+//     --stream-load (test hook, every build): read the model through the
+//     streaming loader (loader.s) instead of mapping the file.
 //     None of these options is in the usage text (the usage cases compare it).
 // ============================================================================
 
@@ -330,9 +332,14 @@ _start:
         STQ     x0, opt_proc_cg
         b       .Larg_next
 .Lchk_keep:
-        FLAG    flg_keep, .Lchk_help
+        FLAG    flg_keep, .Lchk_stream
         mov     x0, #1
         bl      q8_set_keep_source
+        b       .Larg_next
+.Lchk_stream:
+        FLAG    flg_stream, .Lchk_help
+        mov     x10, #1
+        STQ     x10, g_ld_stream
         b       .Larg_next
 .Lchk_help:
         mov     x0, x22
@@ -1735,6 +1742,7 @@ flg_cpus:       .asciz "--cpus"
 flg_cg_root:    .asciz "--cgroup-root"
 flg_proc_cg:    .asciz "--proc-cgroup"
 flg_keep:       .asciz "--keep-mapped-weights"
+flg_stream:     .asciz "--stream-load"
 flg_h:          .asciz "-h"
 flg_help:       .asciz "--help"
 

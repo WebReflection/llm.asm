@@ -19,6 +19,7 @@
 .equ SYS_exit_group,        94
 .equ SYS_openat,            56
 .equ SYS_sched_getaffinity, 123     // not in the x86 file; listed in DESIGN.md
+.equ SYS_pread64,           67      // (fd, buf, count, offset); loader.s under Linux
 
 // --- Linux file / mmap / clone / futex constants (same values as x86-64) ---
 .equ AT_FDCWD,              -100
@@ -149,6 +150,32 @@
 .equ MODEL_MAX_LAYERS,      255         // q8il.inc copy table: 4 matrices per layer + LM head <= Q8_TAB_MAX
 .equ MODEL_HT_MASK,         0x7FFFF     // 2^19 - 1 (HT_SHIFT)
 .equ TOK_HEADER_BYTES,      64          // tokenizer section header
+
+// --- Streaming loader (loader.s). The platform's side is three functions:
+// read a byte range of the model file, allocate memory, give it back ---
+.equ LD_OPS_READ,           0           // int64 read(x0 offset, x1 length, x2 dst): 0, or nonzero
+.equ LD_OPS_ALLOC,          8           // void *alloc(x0 bytes, x1 LD_ALLOC_* flags): memory or 0
+.equ LD_OPS_FREE,           16          // void free(x0 block, x1 bytes)
+.equ LD_ALLOC_HUGE,         1           // weights of an interleaved kernel: huge pages welcome
+.equ LD_SCRATCH_BYTES,      0x800000    // rows on their way into a kernel layout
+// g_ld (loader state)
+.equ LD_READ,               0           // the three functions above
+.equ LD_ALLOC,              8
+.equ LD_FREE,               16
+.equ LD_SIZE,               24          // file size
+.equ LD_STATE,              32          // 1: a model is loaded (model_init skips the file)
+.equ LD_LAYOUT,             40          // q8_layout_id() the weights were laid out for
+.equ LD_BYTES,              48          // bytes allocated and kept
+.equ LD_SCR,                56          // scratch buffer or 0
+.equ LD_SMALL,              64          // block of everything that is not a matmul matrix
+.equ LD_SMALL_BYTES,        72
+.equ LD_WBLK,               80          // block of the matrices, in their kernel layouts
+.equ LD_WBLK_BYTES,         88
+.equ LD_NMAT,               96
+.equ LD_NGAP,               104
+.equ LD_FILE_BYTES,         112         // bytes read from the file
+.equ LD_HDR,                128         // copy of the file header (ASMBIN_V3_HEADER bytes)
+.equ LD_END,                384
 
 // --- Limits ---
 .equ MAX_THREADS,           64

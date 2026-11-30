@@ -46,6 +46,13 @@
         .global transformer_forward
         .global gqa_attn_range
         .global deltanet_heads_range
+        // shared with loader.s
+        .global model_check
+        .global model_check_v3
+        .global model_layer_table
+        .global g_slot_len
+        .global me_range, me_v3_q35q4, me_v3_q4tab
+        .global mc_tok_default, mi_tok_zero
 
 .macro  ADDR reg, sym
         adrp    \reg, \sym
@@ -95,6 +102,21 @@ model_init:
         ADDR    x19, g_ctx
         mov     x20, x1                         // max_seq_override
 
+        // A model loaded before this program started (bare metal: the load
+        // step of the engine interface, loader.s): only the arena is left.
+        ADDR    x9, g_ld
+        ldr     x10, [x9, #LD_STATE]
+        cbz     x10, 1f
+        ldr     x21, [x9, #LD_LAYOUT]
+        bl      q8_layout_id
+        cmp     x0, x21
+        b.eq    .Lmi_loaded
+        adr     x0, me_layout
+        adrp    x9, g_model_err
+        str     x0, [x9, :lo12:g_model_err]
+        mov     x0, #-5
+        b       .Lmi_ret
+1:
         // Open .asmbin read-only
         bl      sys_openat_ro
         tbnz    x0, #63, .Lmi_err
@@ -105,6 +127,29 @@ model_init:
         bl      sys_fstat
         tbnz    x0, #63, .Lmi_err_close
         ldr     x22, [sp, #MI_STAT + STAT_ST_SIZE]
+
+        // --stream-load: read the file through the streaming loader instead
+        // of mapping it
+        ADDR    x9, g_ld_stream
+        ldr     x9, [x9]
+        cbz     x9, 2f
+        mov     x0, x21
+        mov     x1, x22
+        bl      ld_linux_load
+        mov     x23, x0
+        mov     x0, x21
+        bl      sys_close
+        mov     x0, x23
+        cbnz    x0, .Lmi_ret
+.Lmi_loaded:
+        mov     x28, #1                         // no mapping; the layer table is the loader's
+        ldr     x9, [x19, #CTX_MAX_SEQ]         // the header's value
+        cbz     x20, .Lmi_arena
+        cmp     x20, x9
+        b.hi    .Lmi_arena
+        str     x20, [x19, #CTX_MAX_SEQ]
+        b       .Lmi_arena
+2:
 
         // mmap entire .asmbin read-only
         mov     x0, x22
@@ -199,6 +244,13 @@ model_init:
         bl      model_check
         b       2f
 1:
+        mov     x2, #0                          // header, and the layer table inside the file
+        bl      model_check_v3
+        cbnz    x0, .Lmi_err_shape
+        mov     x0, x23
+        mov     x1, x22
+        ldr     x2, [x23, #HDR_OFF_LAYER_TABLE]
+        add     x2, x2, x23
         bl      model_check_v3
 2:
         cbnz    x0, .Lmi_err_shape
@@ -371,6 +423,8 @@ model_init:
         add     x9, x9, x23
         str     x9, [x19, #CTX_FINAL_NORM_PTR]
 
+        mov     x28, #0                         // mapped file
+.Lmi_arena:
         // Arena layout: exact 64-byte aligned relative offsets, relocated below
         mov     x24, #0
 
@@ -475,10 +529,11 @@ model_init:
         ldr     x9, [x19, #CTX_CONV_DIM]
         lsl     x9, x9, #2
         ALLOC_BUF CTX_BUF_ONES, x9
+        cbnz    x28, 1f                         // loader.s keeps its own table
         ldr     x9, [x19, #CTX_N_LAYERS]
         lsl     x9, x9, #7                      // LT_STRIDE
         ALLOC_BUF CTX_LAYER_TAB, x9
-
+1:
         ALIGN64 x24
         str     x24, [x19, #CTX_ARENA_SIZE]
 
@@ -499,6 +554,7 @@ model_init:
         b.ne    4b
         add     x9, x19, #CTX_BUF_DN_STATE
         mov     w10, #CTX_N_RELOC2
+        sub     w10, w10, w28                   // CTX_LAYER_TAB is the last of them
 5:
         ldr     x11, [x9]
         add     x11, x11, x0
@@ -522,18 +578,24 @@ model_init:
         ldr     s0, [x19, #CTX_ROPE_THETA]
         bl      init_rope_freqs
 
+        cbnz    x28, 8f                         // loaded: table and kernel layouts exist
         mov     x0, x19
+        mov     x2, x23
+        ldr     x1, [x23, #HDR_OFF_LAYER_TABLE] // (v3 only; unused otherwise)
+        add     x1, x1, x23
         bl      model_layer_table
 
         // fast tunable repack build: interleaved copies of the matmul weights
         // (a no-op stub in every other build; see matmul.s / q8il.inc)
         mov     x0, x19
         bl      q8_prepare_model
-
+8:
         mov     x0, #0                          // success
         b       .Lmi_ret
 
 .Lmi_err_arena:
+        mov     x0, #-4
+        cbnz    x28, .Lmi_ret
         mov     x0, x23
         mov     x1, x22
         bl      sys_munmap
@@ -572,14 +634,16 @@ model_init:
         .size model_init, . - model_init
 
 // ----------------------------------------------------------------------------
-// void model_layer_table(x0 ctx): fill CTX_LAYER_TAB, one LT_STRIDE entry per
+// void model_layer_table(x0 ctx, x1 descriptors, x2 base): fill CTX_LAYER_TAB, one LT_STRIDE entry per
 // layer: type, the 12 slot pointers (descriptor order), rows of W_proj,
 // columns of W_out. v1 / v2: the pointer walk over the uniform layer layout of
 // export_weights.py (in_norm, q_norm, k_norm, post_norm, then q / k / v / o /
 // gate / up / down, each matrix 64-byte aligned); every layer is type 0 and
 // its q, k, v matrices follow each other like the rows of a v3 W_proj; a
 // Q4 projection group has the shorter Q4 row stride.
-// v3: base + the descriptor's file offsets. Leaf; clobbers x1-x3, x9-x17.
+// v3: x2 + the file offsets of the descriptors at x1 (x2 = the mapping, or 0
+// for loader.s, which wants the offsets). v1 / v2 start from CTX_LAYERS_PTR.
+// Leaf; clobbers x1-x3, x9-x17.
 // ----------------------------------------------------------------------------
 // dst = row_stride(k) of projection group bit: (k >> q4) + (k >> scale shift),
 // q4 = 1 for a Q4 group (w3 = CTX_Q4_LAYERS, x17 = scale shift). Clobbers x2.
@@ -651,9 +715,8 @@ model_layer_table:
         ret
 
 .Llt_v3:
-        ldr     x15, [x0, #CTX_MMAP_BASE]
-        ldr     x16, [x15, #HDR_OFF_LAYER_TABLE]
-        add     x16, x16, x15                   // descriptor
+        mov     x15, x2
+        mov     x16, x1                         // descriptor
         ldr     x1, [x0, #CTX_GATE_DIM]
         add     x14, x14, x1                    // attention W_proj rows incl. the gate
         ldr     x1, [x0, #CTX_CONV_DIM]
@@ -685,9 +748,13 @@ model_layer_table:
         .size model_layer_table, . - model_layer_table
 
 // ----------------------------------------------------------------------------
-// const char *model_check_v3(x0 base, x1 size): model_check for .asmbin v3.
+// const char *model_check_v3(x0 base, x1 size, x2 table): model_check for
+// .asmbin v3. x0 = the header, x2 = the layer table (its descriptors), or 0:
+// then only the header and the table's place in the file are checked, so the
+// caller can fetch the table and call again.
 // 0 if the engine supports the header's shape and every tensor of the layer
-// table lies inside the file, else the "error: ...\n" line. Same checks, order
+// table lies inside the file, else the "error: ...\n" line. On success with
+// a table the slot lengths are left in g_slot_len. Same checks, order
 // and text as shared/transformer.asm model_check (QWEN35). 64-bit arithmetic.
 // Frame: [sp + 0..95] byte length of slots 0..11 of a type 0 layer (0 = slot
 // not used), [sp + 96..191] the same for a type 1 layer. Leaf; clobbers x0-x17.
@@ -708,7 +775,8 @@ model_layer_table:
 
         .type model_check_v3, %function
 model_check_v3:
-        sub     sp, sp, #192
+        sub     sp, sp, #208
+        str     x2, [sp, #192]                  // table
         mov     x15, x0                         // base
         mov     x14, x1                         // file size
         ldr     x9, [x15, #HDR_FILE_SIZE]
@@ -803,7 +871,9 @@ model_check_v3:
         mov     x1, #DESC_STRIDE
         mul     x1, x1, x12
         M3_IN_FILE x0, x1
-        add     x3, x0, x15                     // (M3_FAIL loads x0)
+        ldr     x3, [sp, #192]                  // (M3_FAIL loads x0)
+        mov     x0, #0
+        cbz     x3, .Lmc3_ret                   // header pass
         mov     x1, x12
         mov     x5, #0                          // number of DeltaNet layers
 3:
@@ -890,8 +960,7 @@ model_check_v3:
         str     x0, [sp, #96 + 80]
         str     x0, [sp, #96 + 88]
 6:
-        ldr     x7, [x15, #HDR_OFF_LAYER_TABLE]
-        add     x7, x7, x15                     // descriptor
+        ldr     x7, [sp, #192]                  // descriptor
 7:
         ldr     w1, [x7, #DESC_TYPE]
         mov     x2, #96
@@ -924,12 +993,21 @@ model_check_v3:
         mov     x1, #TOK_HEADER_BYTES
         ldr     x0, [x15, #HDR_OFF_TOKENIZER]
         M3_IN_FILE x0, x1
+        adrp    x1, g_slot_len
+        add     x1, x1, :lo12:g_slot_len
+        mov     x2, #0
+10:
+        ldr     x3, [sp, x2, lsl #3]
+        str     x3, [x1, x2, lsl #3]
+        add     x2, x2, #1
+        cmp     x2, #24
+        b.lo    10b
         mov     x0, #0
         b       .Lmc3_ret
 .Lmc3_range:
         adr     x0, me_range
 .Lmc3_ret:
-        add     sp, sp, #192
+        add     sp, sp, #208
         ret
         .size model_check_v3, . - model_check_v3
 
@@ -1142,6 +1220,7 @@ me_v3_q35q4: .asciz "error: Qwen3.5 model file with Q4 flags, which is not suppo
 me_v3_q4tab: .asciz "error: .asmbin v3 with a uniform layer stride and a 256-byte header: neither a Q4 nor a Qwen3.5 file\n"
 me_lin:    .asciz "error: unsupported Gated DeltaNet shape (needs equal key and value heads, 1 to 32 heads, head dim 128, conv kernel 4)\n"
 me_slot:   .asciz "error: a layer tensor is missing from the layer table\n"
+me_layout: .asciz "error: the model was loaded for another kernel than the one selected\n"
         .balign 4
 // Qwen3 template ids, in the order of the v3 header fields (HDR_TOK_ENDOFTEXT ..)
 mc_tok_default:
@@ -1248,10 +1327,15 @@ transformer_forward:
         ldr     w13, [x19, #CTX_Q4_EMBED]
         lsr     x14, x9, x13
         add     x11, x11, x14                   // emb_row_stride = (dim >> q4_embed) + (dim >> shift)
-        ldr     x12, [x19, #CTX_EMB_PTR]
-        madd    x0, x20, x11, x12
-        ldr     x1, [x19, #CTX_BUF_X]
+        ldr     x0, [x19, #CTX_EMB_PTR]
+        mov     x1, x20
         mov     x2, x9
+        mov     w3, w13
+        mov     x4, x11
+        bl      q8_emb_row                      // the row, also of an interleaved embedding
+        ldr     x1, [x19, #CTX_BUF_X]
+        ldr     x2, [x19, #CTX_DIM]
+        ldr     w13, [x19, #CTX_Q4_EMBED]
         cbz     w13, 1f
         bl      dequant_row_q4_0
         b       2f
@@ -1944,6 +2028,8 @@ gqa_attn_range:
         .balign 64
 g_ctx:
         .skip   CTX_SIZE
+g_slot_len:                                     // byte length of the 12 slots of a type 0 layer,
+        .skip   192                             // then of a type 1 layer (0: slot not used)
 g_model_err:                                    // message of the last model_init -5
         .skip   8
         .balign 64

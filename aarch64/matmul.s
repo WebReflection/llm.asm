@@ -1461,6 +1461,36 @@ q8_register:
         mov     x0, #0
         ret
         .size q8_register, . - q8_register
+// The same for loader.s: every kernel of these builds reads the file layout.
+        .global q8_layout
+        .global q8_layout_id
+        .global q8_tab_add
+        .global q8_emb_row
+        .type q8_layout, %function
+q8_layout:
+        .type q8_layout_id, %function
+q8_layout_id:
+        mov     x0, #0
+        ret
+        .size q8_layout_id, . - q8_layout_id
+        .size q8_layout, . - q8_layout
+        .type q8_tab_add, %function
+q8_tab_add:
+        mov     x0, #-1
+        ret
+        .size q8_tab_add, . - q8_tab_add
+        .type q8_emb_row, %function
+q8_emb_row:                                     // (x0 W, x1 row, x2 K, x3 wtype, x4 row stride)
+        madd    x0, x1, x4, x0
+        ret
+        .size q8_emb_row, . - q8_emb_row
+        .endif
+        .if     !Q8_RTSEL
+        .global q8_load_policy
+        .type q8_load_policy, %function
+q8_load_policy:
+        ret
+        .size q8_load_policy, . - q8_load_policy
         .endif
         .if     !Q8_RTSEL
 // Run-time selection API stubs (q8sel.inc has the real ones).
