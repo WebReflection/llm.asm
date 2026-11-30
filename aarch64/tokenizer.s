@@ -129,10 +129,10 @@ tok_bpe_piece:
 
 // ----------------------------------------------------------------------------
 // uint64 tok_encode_bpe(const uint8 *text, uint64 len, uint32 *out_toks, uint64 max_toks)
-// The text as one piece (as x86; the exact build's default), or cut into the
-// pieces of the reference tokenizer's pre-tokenizer (pretok.s; the fast
-// build's default), each encoded by itself: merges do not cross a piece.
-// g_tok_pretok (matmul.s) says which.
+// The text cut into the pieces of the reference tokenizer's pre-tokenizer
+// (pretok.s), each encoded by itself: merges do not cross a piece. With
+// --no-pretok (g_tok_pretok = 0) the text is one piece, as upstream's
+// tokenizer has it. Same on x86 (shared/tokenizer.asm).
 // ----------------------------------------------------------------------------
         .type tok_encode_bpe, %function
 tok_encode_bpe:
@@ -295,5 +295,10 @@ tok_write_stdout:
         ret
         .size tok_write_stdout, . - tok_write_stdout
 
+        .data
+        .balign 8
+        .global g_tok_pretok
+g_tok_pretok:                                   // 1 = pre-tokenize as the reference does (the default;
+        .quad   1                               // --no-pretok / --pretok), as shared/tokenizer.asm
         .bss
         .balign 8

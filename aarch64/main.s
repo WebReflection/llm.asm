@@ -23,10 +23,9 @@
 //     off / on (default: on when more than one NUMA node is online and
 //     -t >= 3, Q8_NUMA_MIN_THREADS in q8sel.inc; --numa-online
 //     <list> replaces the sysfs node list, a test hook).
-//   - --pretok / --no-pretok: cut text into the pieces of the reference
-//     tokenizer's pre-tokenizer before BPE (pretok.s), or do not. Default: on
-//     in the fast build, off in the exact build: the x86 engine has no such
-//     step, and token ids of prompts would differ from it.
+//   - --no-pretok / --pretok: do not / do cut text into the pieces of the
+//     reference tokenizer's pre-tokenizer before BPE (pretok.s). Default: on,
+//     in both builds and in the x86 engine (shared/pretok.asm).
 //     None of these options is in the usage text (the usage cases compare it).
 // ============================================================================
 

@@ -27,9 +27,10 @@ global tok_write_stdout
 ; ----------------------------------------------------------------------------
 ; uint64 tok_encode_bpe(const uint8 *text, uint64 len, uint32 *out_toks, uint64 max_toks)
 ; rdi = text, rsi = len, rdx = out_toks, rcx = max_toks -> rax = n_tokens
-; The text as one piece, or (g_tok_pretok, --pretok) cut into the pieces of
-; the reference tokenizer's pre-tokenizer (pretok.asm), each encoded by
-; itself: merges do not cross a piece.
+; The text cut into the pieces of the reference tokenizer's pre-tokenizer
+; (pretok.asm), each encoded by itself: merges do not cross a piece. With
+; --no-pretok (g_tok_pretok = 0), and in the bare-metal kernel, the text is
+; one piece.
 ; ----------------------------------------------------------------------------
 tok_encode_bpe:
 %ifndef BARE_METAL
@@ -345,6 +346,6 @@ tok_write_stdout:
 %ifndef BARE_METAL
 section .data
 align 8
-; 1 = pre-tokenize as the reference does (--pretok / --no-pretok)
-g_tok_pretok:   dq 0
+; 1 = pre-tokenize as the reference does (the default; --no-pretok / --pretok)
+g_tok_pretok:   dq 1
 %endif

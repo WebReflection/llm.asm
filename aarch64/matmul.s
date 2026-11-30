@@ -280,17 +280,6 @@ quantize_x_q8_0:
         .error  "Q8_RTSEL=1 needs A64_EXACT=0"
         .endif
 
-// The pre-tokenizer switch of tokenizer.s lives here because this is the one
-// object assembled per mode: 1 = cut text as the reference tokenizer does
-// (pretok.s). On in the fast build; off in the exact build, whose token ids
-// are the x86 engine's. --pretok / --no-pretok set it in either build.
-        .data
-        .balign 8
-        .global g_tok_pretok
-g_tok_pretok:
-        .quad   1 - A64_EXACT
-        .text
-
         .if     A64_EXACT
 
 // One 32-byte block: acc_lo/acc_hi += float(int8dot) * v24.s[lane]
