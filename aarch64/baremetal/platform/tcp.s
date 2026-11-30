@@ -1,0 +1,745 @@
+// ============================================================================
+// tcp.s -- TCP for a server: passive open only, a handful of connections.
+//
+// What is there: three-way handshake (MSS option), in-order receive into a
+// per-connection buffer, cumulative ACKs, send buffer with retransmission
+// (timeout with exponential backoff, go-back-N), peer window respected with
+// a zero-window probe, FIN in both directions, RST in and out.
+// What is not: out-of-order reassembly (such segments are dropped and
+// re-ACKed), congestion control, window scaling, SACK, timestamps, delayed
+// ACK, Nagle, urgent data, active open, simultaneous open.
+//
+// The application polls: it looks at T_RX / T_RX_LEN and the TF_* flags,
+// queues bytes with tcp_write / tcp_send_all and ends with tcp_close or
+// tcp_abort. A record is reused once the application has let go of it and the
+// connection is finished.
+// ============================================================================
+
+        .arch   armv8.2-a
+        .include "bm.inc"
+
+        .equ    F_FIN,          1
+        .equ    F_SYN,          2
+        .equ    F_RST,          4
+        .equ    F_PSH,          8
+        .equ    F_ACK,          16
+        .equ    RTO_NS,         500000000
+        .equ    MAX_BACKOFF,    8
+        .equ    OUR_MSS,        1460
+
+        .text
+        .global tcp_init, tcp_input, tcp_timers, tcp_write, tcp_send_all
+        .global tcp_close, tcp_abort, tcp_flush, g_tcbs, g_tcp_port
+
+// tcp_init() -> x0 = 0; buffers for every connection record
+        .type tcp_init, %function
+tcp_init:
+        ENTER
+        ADRL    x19, g_tcbs
+        mov     x20, #0
+1:      mov     x0, #TCP_RX_SIZE
+        bl      plat_alloc
+        cbz     x0, 8f
+        str     x0, [x19, #T_RX]
+        mov     x0, #TCP_TX_SIZE
+        bl      plat_alloc
+        cbz     x0, 8f
+        str     x0, [x19, #T_TX]
+        add     x19, x19, #T_SIZE
+        add     x20, x20, #1
+        cmp     x20, #TCP_MAX_CONN
+        b.lo    1b
+        mrs     x9, cntvct_el0
+        STG     x9, g_tcp_rand
+        mov     x0, #0
+        b       9f
+8:      mov     x0, #1
+9:      LEAVE
+        .size tcp_init, . - tcp_init
+
+// ----------------------------------------------------------------------------
+// tcp_xmit(x0 = tcb, w1 = flags, x2 = data, x3 = length, w4 = sequence number)
+// One segment with the current acknowledgement and window.
+// ----------------------------------------------------------------------------
+        .type tcp_xmit, %function
+tcp_xmit:
+        ENTER
+        mov     x19, x0
+        mov     w20, w1
+        mov     x21, x3
+        ADRL    x22, g_net_tx
+        add     x23, x22, #34                   // TCP header
+        ldrh    w9, [x19, #T_LOCAL_PORT]
+        strh    w9, [x23]
+        ldrh    w9, [x19, #T_PEER_PORT]
+        strh    w9, [x23, #2]
+        rev     w9, w4
+        str     w9, [x23, #4]
+        ldr     w9, [x19, #T_RCV_NXT]
+        rev     w9, w9
+        str     w9, [x23, #8]
+        mov     x24, #20                        // header length
+        tbz     w20, #1, 1f
+        mov     x24, #24                        // SYN carries the MSS option
+        ldr     w9, =0xB4050402                 // kind 2, length 4, 1460
+        str     w9, [x23, #20]
+1:      lsl     w9, w24, #2                     // data offset in the high nibble
+        strb    w9, [x23, #12]
+        strb    w20, [x23, #13]
+        ldr     x9, [x19, #T_RX_LEN]            // window: room left for the request
+        mov     x10, #TCP_RX_SIZE
+        sub     x9, x10, x9
+        mov     x10, #0xFFFF
+        cmp     x9, x10
+        csel    x9, x9, x10, lo
+        rev16   w9, w9
+        strh    w9, [x23, #14]
+        str     wzr, [x23, #16]                 // checksum, urgent pointer
+        cbz     x21, 2f
+        add     x0, x23, x24
+        mov     x1, x2
+        mov     x2, x21
+        bl      k_memcpy
+2:      add     x25, x24, x21                   // TCP length
+        LDG     w26, g_net_ip
+        ldr     w27, [x19, #T_PEER_IP]
+        // pseudo header: both addresses, protocol 6, TCP length
+        and     x2, x26, #0xFFFF
+        add     x2, x2, x26, lsr #16
+        and     x9, x27, #0xFFFF
+        add     x2, x2, x9
+        add     x2, x2, x27, lsr #16
+        add     x2, x2, #0x0600
+        rev16   w9, w25
+        and     x9, x9, #0xFFFF
+        add     x2, x2, x9
+        mov     x0, x23
+        mov     x1, x25
+        bl      inet_sum
+        mvn     w0, w0
+        strh    w0, [x23, #16]
+        add     x0, x19, #T_MAC
+        mov     w1, w27
+        mov     w2, #6
+        mov     x3, x25
+        mov     w4, w26
+        bl      ip_send
+        ldr     w9, [x19, #T_FLAGS]
+        and     w9, w9, #~TF_ACK_NOW
+        str     w9, [x19, #T_FLAGS]
+        LEAVE
+        .size tcp_xmit, . - tcp_xmit
+        .ltorg
+
+// tcp_arm(x19 = tcb): (re)start the retransmission timer. Clobbers x0, x9-x12.
+tcp_arm:
+        stp     x29, x30, [sp, #-16]!
+        bl      plat_clock_ns
+        ldr     w9, [x19, #T_BACKOFF]
+        mov     w10, #4
+        cmp     w9, w10
+        csel    w9, w9, w10, lo
+        ldr     x10, =RTO_NS
+        lsl     x10, x10, x9
+        add     x0, x0, x10
+        str     x0, [x19, #T_RTO_AT]
+        ldp     x29, x30, [sp], #16
+        ret
+        .ltorg
+
+// ----------------------------------------------------------------------------
+// tcp_flush(x0 = tcb): send what the peer's window allows, then FIN if it is
+// due, or a bare ACK if one is owed.
+// ----------------------------------------------------------------------------
+        .type tcp_flush, %function
+tcp_flush:
+        ENTER
+        mov     x19, x0
+        ldr     w9, [x19, #T_STATE]
+        cmp     w9, #TS_OPEN
+        b.ne    9f
+        ldr     w9, [x19, #T_FLAGS]
+        tbnz    w9, #4, 9f                      // dead
+1:      ldr     x20, [x19, #T_TX_LEN]
+        ldr     w21, [x19, #T_SENT]
+        subs    x22, x20, x21                   // not yet sent
+        b.eq    3f
+        ldr     w9, [x19, #T_SND_WND]
+        subs    x9, x9, x21                     // window left
+        b.ls    3f
+        cmp     x22, x9
+        csel    x22, x22, x9, lo
+        ldr     w9, [x19, #T_MSS]
+        cmp     x22, x9
+        csel    x22, x22, x9, lo
+        ldr     w4, [x19, #T_SND_UNA]
+        add     w4, w4, w21
+        mov     x0, x19
+        mov     w1, #(F_ACK | F_PSH)
+        ldr     x2, [x19, #T_TX]
+        add     x2, x2, x21
+        mov     x3, x22
+        bl      tcp_xmit
+        add     w21, w21, w22
+        str     w21, [x19, #T_SENT]
+        ldr     x9, [x19, #T_RTO_AT]
+        cbnz    x9, 1b
+        bl      tcp_arm
+        b       1b
+3:      cmp     x20, x21                        // data held back by a closed window:
+        b.eq    31f                             // keep a timer running to probe it
+        ldr     x9, [x19, #T_RTO_AT]
+        cbnz    x9, 31f
+        bl      tcp_arm
+31:     ldr     w9, [x19, #T_FLAGS]
+        and     w10, w9, #(TF_FIN_QUEUED | TF_FIN_SENT)
+        cmp     w10, #TF_FIN_QUEUED
+        b.ne    4f
+        cmp     x20, x21                        // everything before it is out
+        b.ne    4f
+        orr     w9, w9, #TF_FIN_SENT
+        str     w9, [x19, #T_FLAGS]
+        ldr     w4, [x19, #T_SND_UNA]
+        add     w4, w4, w21
+        mov     x0, x19
+        mov     w1, #(F_ACK | F_FIN)
+        mov     x3, #0
+        bl      tcp_xmit
+        ldr     x9, [x19, #T_RTO_AT]
+        cbnz    x9, 9f
+        bl      tcp_arm
+        b       9f
+4:      tbz     w9, #3, 9f                      // TF_ACK_NOW
+        ldr     w4, [x19, #T_SND_UNA]
+        add     w4, w4, w21
+        ubfx    w10, w9, #2, #1                 // our FIN takes one number
+        add     w4, w4, w10
+        mov     x0, x19
+        mov     w1, #F_ACK
+        mov     x3, #0
+        bl      tcp_xmit
+9:      LEAVE
+        .size tcp_flush, . - tcp_flush
+
+// tcp_kill(x19 = tcb): the connection is over; free the record if the
+// application is done with it.
+tcp_kill:
+        ldr     w9, [x19, #T_FLAGS]
+        orr     w9, w9, #TF_DEAD
+        str     w9, [x19, #T_FLAGS]
+        str     xzr, [x19, #T_RTO_AT]
+        tbz     w9, #5, 1f
+        str     wzr, [x19, #T_STATE]
+1:      ret
+
+// ----------------------------------------------------------------------------
+// tcp_input(x0 = frame, x1 = IP header, x2 = TCP header, x3 = TCP length)
+// ----------------------------------------------------------------------------
+        .type tcp_input, %function
+tcp_input:
+        ENTER   16
+        mov     x20, x0
+        mov     x21, x1
+        mov     x22, x2
+        mov     x23, x3
+        cmp     x23, #20
+        b.lo    .Lti_ret
+        // checksum over the pseudo header and the segment
+        ldr     w9, [x21, #12]
+        ldr     w10, [x21, #16]
+        and     x2, x9, #0xFFFF
+        add     x2, x2, x9, lsr #16
+        and     x11, x10, #0xFFFF
+        add     x2, x2, x11
+        add     x2, x2, x10, lsr #16
+        add     x2, x2, #0x0600
+        rev16   w11, w23
+        and     x11, x11, #0xFFFF
+        add     x2, x2, x11
+        mov     x0, x22
+        mov     x1, x23
+        bl      inet_sum
+        mov     w9, #0xFFFF
+        cmp     w0, w9
+        b.ne    .Lti_ret
+        ldrb    w24, [x22, #12]
+        lsr     w24, w24, #4
+        lsl     w24, w24, #2                    // header length
+        cmp     w24, #20
+        b.lo    .Lti_ret
+        cmp     x24, x23
+        b.hi    .Lti_ret
+        ldrb    w25, [x22, #13]                 // flags
+        ldr     w26, [x22, #4]
+        rev     w26, w26                        // sequence number
+        ldr     w27, [x22, #8]
+        rev     w27, w27                        // acknowledgement
+        sub     x28, x23, x24                   // data length
+
+        // find the connection
+        ADRL    x19, g_tcbs
+        mov     x9, #0
+        ldr     w10, [x21, #12]
+        ldr     w11, [x22]                      // both ports, as on the wire
+1:      ldr     w12, [x19, #T_STATE]
+        cbz     w12, 2f
+        ldr     w12, [x19, #T_PEER_IP]
+        cmp     w12, w10
+        b.ne    2f
+        ldr     w12, [x19, #T_PEER_PORT]        // peer port, local port
+        cmp     w12, w11
+        b.eq    .Lti_have
+2:      add     x19, x19, #T_SIZE
+        add     x9, x9, #1
+        cmp     x9, #TCP_MAX_CONN
+        b.lo    1b
+
+        // ---- no connection ----
+        tbnz    w25, #2, .Lti_ret               // RST: nothing to say
+        mov     w9, #(F_SYN | F_ACK)
+        and     w9, w25, w9
+        cmp     w9, #F_SYN
+        b.ne    .Lti_refuse
+        ldrh    w9, [x22, #2]
+        LDG     w10, g_tcp_port
+        cmp     w9, w10
+        b.ne    .Lti_refuse
+        ADRL    x19, g_tcbs
+        mov     x9, #0
+3:      ldr     w12, [x19, #T_STATE]
+        cbz     w12, 4f
+        add     x19, x19, #T_SIZE
+        add     x9, x9, #1
+        cmp     x9, #TCP_MAX_CONN
+        b.lo    3b
+        b       .Lti_ret                        // table full: the client will retry
+4:      ldp     x13, x14, [x19, #T_RX]          // keep the buffers
+        ldr     x15, [x19, #T_TX]
+        stp     xzr, xzr, [x19, #0]
+        stp     xzr, xzr, [x19, #16]
+        stp     xzr, xzr, [x19, #32]
+        stp     xzr, xzr, [x19, #48]
+        stp     xzr, xzr, [x19, #64]
+        stp     xzr, xzr, [x19, #80]
+        stp     xzr, xzr, [x19, #96]
+        stp     xzr, xzr, [x19, #112]
+        str     x13, [x19, #T_RX]
+        str     x15, [x19, #T_TX]
+        mov     w9, #TS_SYN_RCVD
+        str     w9, [x19, #T_STATE]
+        ldr     w9, [x21, #12]
+        str     w9, [x19, #T_PEER_IP]
+        ldr     w9, [x22]
+        str     w9, [x19, #T_PEER_PORT]         // and T_LOCAL_PORT
+        ldr     w9, [x20, #6]
+        ldrh    w10, [x20, #10]
+        str     w9, [x19, #T_MAC]
+        strh    w10, [x19, #T_MAC + 4]
+        add     w9, w26, #1
+        str     w9, [x19, #T_RCV_NXT]
+        ldrh    w9, [x22, #14]
+        rev16   w9, w9
+        str     w9, [x19, #T_SND_WND]
+        // MSS option of the SYN (536 if absent)
+        mov     w13, #536
+        add     x9, x22, #20
+        add     x10, x22, x24
+5:      cmp     x9, x10
+        b.hs    7f
+        ldrb    w11, [x9]
+        cbz     w11, 7f                         // end of options
+        cmp     w11, #1
+        b.ne    6f
+        add     x9, x9, #1
+        b       5b
+6:      add     x12, x9, #2
+        cmp     x12, x10
+        b.hi    7f
+        ldrb    w12, [x9, #1]
+        cmp     w12, #2
+        b.lo    7f
+        cmp     w11, #2
+        b.ne    61f
+        cmp     w12, #4
+        b.ne    61f
+        ldrh    w13, [x9, #2]
+        rev16   w13, w13
+61:     add     x9, x9, x12
+        b       5b
+7:      mov     w9, #OUR_MSS
+        cmp     w13, w9
+        csel    w13, w13, w9, lo
+        cmp     w13, #64
+        mov     w9, #64
+        csel    w13, w13, w9, hs
+        str     w13, [x19, #T_MSS]
+        // initial sequence number: counter mixed with the clock
+        LDG     x9, g_tcp_rand
+        mrs     x10, cntvct_el0
+        ldr     x11, =0x9E3779B97F4A7C15
+        add     x9, x9, x10
+        mul     x9, x9, x11
+        STG     x9, g_tcp_rand
+        lsr     x9, x9, #32
+        str     w9, [x19, #T_SND_UNA]
+        bl      plat_clock_ns
+        str     x0, [x19, #T_SEEN_AT]
+.Lti_synack:
+        mov     x0, x19
+        mov     w1, #(F_SYN | F_ACK)
+        mov     x3, #0
+        ldr     w4, [x19, #T_SND_UNA]
+        bl      tcp_xmit
+        bl      tcp_arm
+        b       .Lti_ret
+
+.Lti_refuse:                                    // RST for a segment nobody owns
+        ADRL    x19, g_tcp_scratch              // a throwaway record for tcp_xmit
+        ldr     w9, [x21, #12]
+        str     w9, [x19, #T_PEER_IP]
+        ldr     w9, [x22]
+        str     w9, [x19, #T_PEER_PORT]
+        ldr     w9, [x20, #6]
+        ldrh    w10, [x20, #10]
+        str     w9, [x19, #T_MAC]
+        strh    w10, [x19, #T_MAC + 4]
+        mov     x9, #TCP_RX_SIZE
+        str     x9, [x19, #T_RX_LEN]            // window 0
+        tbz     w25, #4, 8f
+        str     wzr, [x19, #T_RCV_NXT]
+        mov     x0, x19
+        mov     w1, #F_RST
+        mov     x3, #0
+        mov     w4, w27                         // sequence = their acknowledgement
+        bl      tcp_xmit
+        b       .Lti_ret
+8:      add     w9, w26, w28
+        ubfx    w10, w25, #1, #1                // SYN counts
+        add     w9, w9, w10
+        and     w10, w25, #1                    // FIN counts
+        add     w9, w9, w10
+        str     w9, [x19, #T_RCV_NXT]
+        mov     x0, x19
+        mov     w1, #(F_RST | F_ACK)
+        mov     x3, #0
+        mov     w4, #0
+        bl      tcp_xmit
+        b       .Lti_ret
+
+        // ---- segment for a known connection (x19) ----
+.Lti_have:
+        tbz     w25, #2, 1f                     // RST
+        ldr     w9, [x19, #T_RCV_NXT]           // only if it is in sequence
+        cmp     w26, w9
+        b.ne    .Lti_ret
+        bl      tcp_kill
+        b       .Lti_ret
+1:      bl      plat_clock_ns
+        str     x0, [x19, #T_SEEN_AT]
+        ldr     w9, [x19, #T_STATE]
+        cmp     w9, #TS_SYN_RCVD
+        b.ne    .Lti_open
+        tbz     w25, #1, 2f                     // SYN again: answer again
+        b       .Lti_synack
+2:      tbz     w25, #4, .Lti_ret
+        ldr     w9, [x19, #T_SND_UNA]
+        add     w9, w9, #1
+        cmp     w27, w9
+        b.ne    .Lti_ret
+        str     w9, [x19, #T_SND_UNA]           // our SYN is acknowledged
+        mov     w9, #TS_OPEN
+        str     w9, [x19, #T_STATE]
+        str     xzr, [x19, #T_RTO_AT]
+        str     wzr, [x19, #T_BACKOFF]
+
+.Lti_open:
+        ldr     w9, [x19, #T_FLAGS]
+        tbnz    w9, #4, .Lti_ret                // dead: ignore
+        // ---- acknowledgement ----
+        tbz     w25, #4, .Lti_data
+        ldrh    w9, [x22, #14]
+        rev16   w9, w9
+        str     w9, [x19, #T_SND_WND]
+        ldr     w9, [x19, #T_SND_UNA]
+        subs    w10, w27, w9                    // newly acknowledged
+        b.eq    .Lti_data
+        ldr     x11, [x19, #T_TX_LEN]
+        ldr     w12, [x19, #T_FLAGS]
+        ubfx    w13, w12, #2, #1                // FIN sent: one more number
+        add     x13, x11, x13
+        cmp     x10, x13
+        b.hi    .Lti_data                       // acknowledges nothing we sent
+        cmp     x10, x11
+        b.ls    3f
+        orr     w12, w12, #TF_FIN_ACKED
+        str     w12, [x19, #T_FLAGS]
+        mov     x10, x11                        // data part
+3:      str     w27, [x19, #T_SND_UNA]
+        sub     x11, x11, x10
+        str     x11, [x19, #T_TX_LEN]
+        ldr     w13, [x19, #T_SENT]
+        subs    w13, w13, w10
+        csel    w13, wzr, w13, lo
+        str     w13, [x19, #T_SENT]
+        str     wzr, [x19, #T_BACKOFF]
+        cbz     x11, 4f
+        ldr     x0, [x19, #T_TX]                // drop the acknowledged bytes
+        add     x1, x0, x10
+        mov     x2, x11
+        bl      k_memcpy
+4:      str     xzr, [x19, #T_RTO_AT]
+        ldr     w13, [x19, #T_SENT]
+        ldr     w12, [x19, #T_FLAGS]
+        mov     w14, #(TF_FIN_SENT | TF_FIN_ACKED)
+        and     w14, w12, w14
+        cmp     w14, #TF_FIN_SENT
+        ccmp    w13, #0, #0, ne
+        b.eq    .Lti_data                       // nothing in flight
+        bl      tcp_arm
+
+        // ---- data ----
+.Lti_data:
+        cbz     x28, .Lti_fin
+        ldr     w9, [x19, #T_RCV_NXT]
+        sub     w10, w9, w26                    // bytes of this segment we already have
+        cmp     x10, x28
+        b.hs    .Lti_ack                        // old data, or a gap before it
+        sub     x11, x28, x10                   // new bytes
+        ldr     x12, [x19, #T_RX_LEN]
+        mov     x13, #TCP_RX_SIZE
+        sub     x13, x13, x12                   // room
+        cmp     x11, x13
+        csel    x11, x11, x13, lo
+        str     x11, [x29, #96]
+        ldr     x0, [x19, #T_RX]
+        add     x0, x0, x12
+        add     x1, x22, x24
+        add     x1, x1, x10
+        mov     x2, x11
+        bl      k_memcpy
+        ldr     x11, [x29, #96]
+        ldr     x12, [x19, #T_RX_LEN]
+        add     x12, x12, x11
+        str     x12, [x19, #T_RX_LEN]
+        ldr     w9, [x19, #T_RCV_NXT]
+        add     w9, w9, w11
+        str     w9, [x19, #T_RCV_NXT]
+.Lti_fin:
+        tbz     w25, #0, .Lti_ack0
+        add     w9, w26, w28                    // FIN's sequence number
+        ldr     w10, [x19, #T_RCV_NXT]
+        cmp     w9, w10
+        b.ne    .Lti_ack
+        add     w10, w10, #1
+        str     w10, [x19, #T_RCV_NXT]
+        ldr     w9, [x19, #T_FLAGS]
+        orr     w9, w9, #TF_FIN_RCVD
+        str     w9, [x19, #T_FLAGS]
+        b       .Lti_ack
+.Lti_ack0:
+        cbz     x28, .Lti_out
+.Lti_ack:
+        ldr     w9, [x19, #T_FLAGS]
+        orr     w9, w9, #TF_ACK_NOW
+        str     w9, [x19, #T_FLAGS]
+.Lti_out:
+        mov     x0, x19
+        bl      tcp_flush
+        // both directions closed and the application is done: free the record
+        ldr     w9, [x19, #T_FLAGS]
+        mov     w10, #(TF_FIN_RCVD | TF_FIN_ACKED | TF_APP_DONE)
+        and     w11, w9, w10
+        cmp     w11, w10
+        b.ne    .Lti_ret
+        str     wzr, [x19, #T_STATE]
+.Lti_ret:
+        LEAVE   16
+        .size tcp_input, . - tcp_input
+        .ltorg
+
+// ----------------------------------------------------------------------------
+// tcp_timers(): retransmission, lingering closes, idle connections
+// ----------------------------------------------------------------------------
+        .type tcp_timers, %function
+tcp_timers:
+        ENTER
+        bl      plat_clock_ns
+        mov     x20, x0
+        ADRL    x19, g_tcbs
+        mov     x21, #0
+1:      ldr     w22, [x19, #T_STATE]
+        cbz     w22, .Ltt_next
+        ldr     w23, [x19, #T_FLAGS]
+        tbnz    w23, #4, .Ltt_dead
+        // the peer has been silent too long
+        ldr     x9, [x19, #T_SEEN_AT]
+        sub     x9, x20, x9
+        tbz     w23, #5, 3f                     // (the application times out its own waits)
+        ldr     x10, =5000000000                // closed by us, peer silent for 5 s
+        cmp     x9, x10
+        b.lo    3f
+        mov     x0, x19
+        bl      tcp_reset
+        b       .Ltt_next
+3:      ldr     x9, [x19, #T_RTO_AT]
+        cbz     x9, .Ltt_next
+        cmp     x20, x9
+        b.lo    .Ltt_next
+        ldr     w9, [x19, #T_BACKOFF]
+        add     w9, w9, #1
+        str     w9, [x19, #T_BACKOFF]
+        cmp     w9, #MAX_BACKOFF
+        b.ls    4f
+        mov     x0, x19
+        bl      tcp_reset
+        b       .Ltt_next
+4:      cmp     w22, #TS_SYN_RCVD
+        b.ne    5f
+        mov     x0, x19
+        mov     w1, #(F_SYN | F_ACK)
+        mov     x3, #0
+        ldr     w4, [x19, #T_SND_UNA]
+        bl      tcp_xmit
+        bl      tcp_arm
+        b       .Ltt_next
+5:      // go back to the first unacknowledged byte
+        str     wzr, [x19, #T_SENT]
+        tbnz    w23, #6, 6f
+        and     w23, w23, #~TF_FIN_SENT
+        str     w23, [x19, #T_FLAGS]
+6:      ldr     w9, [x19, #T_SND_WND]
+        cbnz    w9, 7f
+        mov     w9, #1                          // zero window: probe with one byte
+        str     w9, [x19, #T_SND_WND]
+7:      str     xzr, [x19, #T_RTO_AT]
+        mov     x0, x19
+        bl      tcp_flush
+        ldr     x9, [x19, #T_RTO_AT]
+        cbnz    x9, .Ltt_next
+        ldr     x9, [x19, #T_TX_LEN]
+        cbz     x9, .Ltt_next
+        bl      tcp_arm
+        b       .Ltt_next
+.Ltt_dead:
+        tbz     w23, #5, .Ltt_next
+        str     wzr, [x19, #T_STATE]
+.Ltt_next:
+        add     x19, x19, #T_SIZE
+        add     x21, x21, #1
+        cmp     x21, #TCP_MAX_CONN
+        b.lo    1b
+        LEAVE
+        .size tcp_timers, . - tcp_timers
+        .ltorg
+
+// tcp_reset(x0 = tcb): send RST and mark the connection dead
+        .type tcp_reset, %function
+tcp_reset:
+        stp     x29, x30, [sp, #-32]!
+        mov     x29, sp
+        str     x19, [sp, #16]
+        mov     x19, x0
+        ldr     w9, [x19, #T_STATE]
+        cmp     w9, #TS_OPEN
+        b.ne    1f
+        ldr     w9, [x19, #T_FLAGS]
+        tbnz    w9, #4, 1f
+        ldr     w4, [x19, #T_SND_UNA]
+        ldr     w9, [x19, #T_SENT]
+        add     w4, w4, w9
+        mov     w1, #(F_RST | F_ACK)
+        mov     x3, #0
+        bl      tcp_xmit
+1:      bl      tcp_kill
+        ldr     x19, [sp, #16]
+        ldp     x29, x30, [sp], #32
+        ret
+        .size tcp_reset, . - tcp_reset
+
+// tcp_abort(x0 = tcb): reset the connection; the application is done with it
+        .type tcp_abort, %function
+tcp_abort:
+        ldr     w9, [x0, #T_FLAGS]
+        orr     w9, w9, #TF_APP_DONE
+        str     w9, [x0, #T_FLAGS]
+        b       tcp_reset
+        .size tcp_abort, . - tcp_abort
+
+// tcp_close(x0 = tcb): send what is queued, then FIN; the application is done
+        .type tcp_close, %function
+tcp_close:
+        ldr     w9, [x0, #T_FLAGS]
+        mov     w10, #(TF_FIN_QUEUED | TF_APP_DONE)
+        orr     w9, w9, w10
+        str     w9, [x0, #T_FLAGS]
+        tbz     w9, #4, tcp_flush
+        str     wzr, [x0, #T_STATE]             // already dead: free it now
+        ret
+        .size tcp_close, . - tcp_close
+
+// tcp_write(x0 = tcb, x1 = data, x2 = length) -> x0 = bytes queued (maybe 0)
+        .type tcp_write, %function
+tcp_write:
+        stp     x29, x30, [sp, #-32]!
+        mov     x29, sp
+        stp     x19, x20, [sp, #16]
+        mov     x19, x0
+        ldr     x9, [x19, #T_TX_LEN]
+        mov     x10, #TCP_TX_SIZE
+        sub     x10, x10, x9
+        cmp     x2, x10
+        csel    x20, x2, x10, lo
+        cbz     x20, 1f
+        ldr     x0, [x19, #T_TX]
+        add     x0, x0, x9
+        mov     x2, x20
+        bl      k_memcpy
+        ldr     x9, [x19, #T_TX_LEN]
+        add     x9, x9, x20
+        str     x9, [x19, #T_TX_LEN]
+        mov     x0, x19
+        bl      tcp_flush
+1:      mov     x0, x20
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #32
+        ret
+        .size tcp_write, . - tcp_write
+
+// tcp_send_all(x0 = tcb, x1 = data, x2 = length) -> x0 = 0, or 1 if the
+// connection died. Polls the network while the send buffer is full.
+        .type tcp_send_all, %function
+tcp_send_all:
+        stp     x29, x30, [sp, #-48]!
+        mov     x29, sp
+        stp     x19, x20, [sp, #16]
+        str     x21, [sp, #32]
+        mov     x19, x0
+        mov     x20, x1
+        mov     x21, x2
+1:      ldr     w9, [x19, #T_FLAGS]
+        tbnz    w9, #4, 8f
+        cbz     x21, 7f
+        mov     x0, x19
+        mov     x1, x20
+        mov     x2, x21
+        bl      tcp_write
+        add     x20, x20, x0
+        sub     x21, x21, x0
+        cbz     x21, 7f
+        bl      net_poll
+        b       1b
+7:      mov     x0, #0
+        b       9f
+8:      mov     x0, #1
+9:      ldp     x19, x20, [sp, #16]
+        ldr     x21, [sp, #32]
+        ldp     x29, x30, [sp], #48
+        ret
+        .size tcp_send_all, . - tcp_send_all
+
+        .bss
+        .balign 16
+g_tcp_port:     .quad 0                         // listen port, network byte order
+g_tcp_rand:     .quad 0
+g_tcp_scratch:  .skip T_SIZE
+g_tcbs:         .skip TCP_MAX_CONN * T_SIZE

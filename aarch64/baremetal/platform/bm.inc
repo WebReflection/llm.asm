@@ -1,0 +1,217 @@
+// ============================================================================
+// bm.inc -- shared definitions of the bare-metal platform (aarch64/baremetal/)
+// ============================================================================
+
+.macro  ADRL reg, sym
+        adrp    \reg, \sym
+        add     \reg, \reg, :lo12:\sym
+.endm
+
+// load / store a 64-bit (x) or 32-bit (w) global; \tmp is a scratch x register
+.macro  LDG reg, sym, tmp=x16
+        adrp    \tmp, \sym
+        ldr     \reg, [\tmp, :lo12:\sym]
+.endm
+.macro  STG reg, sym, tmp=x16
+        adrp    \tmp, \sym
+        str     \reg, [\tmp, :lo12:\sym]
+.endm
+
+// function prologue / epilogue saving x19..x28 (96 bytes) plus \extra locals
+.macro  ENTER extra=0
+        stp     x29, x30, [sp, #-(96 + \extra)]!
+        mov     x29, sp
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        stp     x25, x26, [sp, #64]
+        stp     x27, x28, [sp, #80]
+.endm
+.macro  LEAVE extra=0
+        ldp     x19, x20, [sp, #16]
+        ldp     x21, x22, [sp, #32]
+        ldp     x23, x24, [sp, #48]
+        ldp     x25, x26, [sp, #64]
+        ldp     x27, x28, [sp, #80]
+        ldp     x29, x30, [sp], #(96 + \extra)
+        ret
+.endm
+
+// print a literal on the console (after ExitBootServices)
+.macro  KPUTS text
+        .pushsection .rodata
+.Lkputs\@:
+        .asciz  "\text"
+        .popsection
+        adrp    x0, .Lkputs\@
+        add     x0, x0, :lo12:.Lkputs\@
+        bl      kputs
+.endm
+
+// --- Linux errno values returned by the syscall layer ---
+.equ    ENOENT,         2
+.equ    EBADF,          9
+.equ    EAGAIN,         11
+.equ    ENOMEM,         12
+.equ    EINVAL,         22
+.equ    EROFS,          30
+.equ    ENOSYS,         38
+
+// --- exception frame on the per-CPU kernel stack ---
+.equ    FR_X0,          0               // x0..x30 at 8 * n
+.equ    FR_ELR,         248
+.equ    FR_SPSR,        256
+.equ    FR_SP,          264             // thread stack pointer (SP_EL0)
+.equ    FR_SIZE,        272
+
+// --- per-CPU record (g_cpus, CPU_SIZE bytes each) ---
+.equ    CPU_MPIDR,      0
+.equ    CPU_STATE,      8               // CPU_OFF / CPU_RUN / CPU_PARKED / CPU_DEAD
+.equ    CPU_KSTACK,     16              // top of the kernel stack
+.equ    CPU_SEQ,        24              // bumped when a new function is placed in CPU_FN
+.equ    CPU_INDEX,      32
+.equ    CPU_FN,         40              // function to run, and its argument
+.equ    CPU_ARG,        48
+.equ    CPU_SIZE,       128
+.equ    CPU_OFF,        0
+.equ    CPU_RUN,        1
+.equ    CPU_PARKED,     2
+.equ    CPU_DEAD,       3
+.equ    MAX_CPUS,       64
+.equ    KSTACK_SIZE,    16384
+.equ    MAIN_STACK_SIZE, 262144
+
+// --- configuration (LLM.CFG), g_cfg: pointers to NUL-terminated values or 0 ---
+.equ    CFG_MODE,       0
+.equ    CFG_MODEL,      8
+.equ    CFG_THREADS,    16
+.equ    CFG_CTX,        24
+.equ    CFG_PORT,       32
+.equ    CFG_TOKEN,      40
+.equ    CFG_NAME,       48
+.equ    CFG_PROMPT,     56              // console mode: run this prompt once, then exit
+.equ    CFG_ENGINE,     64              // free-form option string handed to engine_init
+.equ    CFG_ONEXIT,     72
+.equ    CFG_IP,         80
+.equ    CFG_GW,         88
+.equ    CFG_MAXTOK,     96
+.equ    CFG_TRACE,      104             // 1: print every step of device bring-up
+.equ    CFG_UART,       112             // console override, see console.s
+.equ    CFG_COUNT,      15
+.equ    CFG_BUF_SIZE,   4096
+
+// --- boot milestones (boot.s): milliseconds since entry ---
+.equ    BOOT_MODEL,     0               // payload file read
+.equ    BOOT_EBS,       1               // ExitBootServices returned
+.equ    BOOT_PLATFORM,  2               // console, page tables, cores found
+.equ    BOOT_ENGINE,    3               // engine_init returned (model prepared, threads started)
+.equ    BOOT_NIC,       4               // network card started
+.equ    BOOT_DHCP,      5               // address configured
+.equ    BOOT_LISTEN,    6               // HTTP server listening
+.equ    BOOT_FIRST_REQ, 7               // first chat request read
+.equ    BOOT_FIRST_TOKEN, 8             // its first output
+.equ    BOOT_FIRST_DONE, 9              // its answer sent
+.equ    BOOT_COUNT,     10
+.equ    MEM_PT,         0               // allocated after the page tables were built
+.equ    MEM_ENGINE0,    1               // before / after engine_init
+.equ    MEM_ENGINE1,    2
+.equ    MEM_COUNT,      3
+
+// --- UART kinds (g_uart_type) ---
+.equ    UART_NONE,      0
+.equ    UART_PL011,     1
+.equ    UART_8250_8,    2               // 16550, byte registers
+.equ    UART_8250_32,   3               // 16550, 32-bit registers (stride 4)
+
+// --- engine interface (docs/BAREMETAL.md) ---
+// struct plat_env, argument of engine_init
+.equ    ENV_PAYLOAD,    0               // payload file in memory
+.equ    ENV_PAYLOAD_LEN, 8
+.equ    ENV_NAME,       16              // its file name
+.equ    ENV_THREADS,    24              // 0 = engine default
+.equ    ENV_CTX,        32              // 0 = engine default
+.equ    ENV_OPTIONS,    40              // LLM.CFG engine= string, or 0
+.equ    ENV_SIZE,       48
+// struct engine_info, filled by engine_info
+.equ    EI_NAME,        0               // model id, NUL-terminated
+.equ    EI_CTX,         8
+.equ    EI_MAX_TOKENS,  16              // largest completion
+.equ    EI_THREADS,     24
+.equ    EI_SIZE,        32
+// struct gen_req, argument of engine_generate
+.equ    GR_NMSG,        0
+.equ    GR_MSGS,        8               // -> MSG_SIZE bytes each
+.equ    GR_MAX_TOKENS,  16
+.equ    GR_TEMP,        24              // float32
+.equ    GR_TOP_P,       28              // float32
+.equ    GR_SEED,        32
+.equ    GR_FLAGS,       40              // GRF_*
+.equ    GR_EMIT,        48              // emit(ctx, bytes, n) -> nonzero: stop
+.equ    GR_POLL,        56              // poll(ctx) -> nonzero: cancel; may be 0
+.equ    GR_CTX,         64
+.equ    GR_STOP,        72              // out: GS_*
+.equ    GR_NPROMPT,     80              // out: prompt tokens
+.equ    GR_NGEN,        88              // out: completion tokens
+.equ    GR_PREFILL_NS,  96
+.equ    GR_DECODE_NS,   104
+.equ    GR_ERRMSG,      112             // out: text for status 1, or 0
+.equ    GR_SIZE,        128
+.equ    GRF_THINK,      1
+.equ    MSG_ROLE,       0               // ROLE_*
+.equ    MSG_TEXT,       8
+.equ    MSG_LEN,        16
+.equ    MSG_SIZE,       24
+.equ    ROLE_SYSTEM,    0
+.equ    ROLE_USER,      1
+.equ    ROLE_ASSISTANT, 2
+.equ    GS_STOP,        1               // natural end
+.equ    GS_LENGTH,      2               // max_tokens or context full
+.equ    GS_CANCELLED,   3
+// engine_generate status
+.equ    GEN_OK,         0
+.equ    GEN_BAD_REQUEST, 1
+.equ    GEN_TOO_LONG,   2
+
+// --- NIC driver record (nic.s) ---
+.equ    NICD_PROBE,     0
+.equ    NICD_TX,        8
+.equ    NICD_RX,        16
+.equ    NICD_MAC,       24
+.equ    NICD_NAME,      32
+.equ    NICD_SIZE,      40
+.equ    NIC_MTU_BUF,    2048            // buffer size for one frame
+
+// --- TCP connection record (tcp.s); T_APP.. belongs to the application ---
+.equ    T_STATE,        0               // TS_*
+.equ    T_FLAGS,        4               // TF_*
+.equ    T_PEER_IP,      8
+.equ    T_PEER_PORT,    12              // network byte order
+.equ    T_LOCAL_PORT,   14
+.equ    T_MAC,          16              // peer's (or the router's) Ethernet address
+.equ    T_SND_UNA,      24              // oldest unacknowledged sequence number
+.equ    T_SENT,         28              // bytes of T_TX already sent
+.equ    T_RCV_NXT,      32
+.equ    T_SND_WND,      36
+.equ    T_MSS,          40
+.equ    T_BACKOFF,      44
+.equ    T_RTO_AT,       48              // retransmission deadline (ns), 0 = none
+.equ    T_SEEN_AT,      56              // last segment from the peer (ns)
+.equ    T_RX,           64              // received bytes, T_RX_LEN of them
+.equ    T_RX_LEN,       72
+.equ    T_TX,           80              // bytes from T_SND_UNA on, T_TX_LEN of them
+.equ    T_TX_LEN,       88
+.equ    T_APP,          96              // 32 bytes for the application
+.equ    T_SIZE,         128
+.equ    TS_FREE,        0
+.equ    TS_SYN_RCVD,    1
+.equ    TS_OPEN,        2
+.equ    TF_FIN_RCVD,    1               // peer closed its side
+.equ    TF_FIN_QUEUED,  2               // close after the queued data
+.equ    TF_FIN_SENT,    4
+.equ    TF_ACK_NOW,     8
+.equ    TF_DEAD,        16              // reset or timed out
+.equ    TF_APP_DONE,    32              // application let go of it
+.equ    TF_FIN_ACKED,   64
+.equ    TCP_MAX_CONN,   8
+.equ    TCP_RX_SIZE,    262144          // one request
+.equ    TCP_TX_SIZE,    65536

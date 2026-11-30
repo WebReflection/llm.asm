@@ -1,0 +1,129 @@
+// ============================================================================
+// cfg.s -- \LLM.CFG: "key=value" lines, '#' comments. Values stay in the file
+// buffer (NUL-terminated in place); g_cfg holds one pointer per known key.
+//
+//   mode=server|console   default server (console is also the fallback when
+//                         no network comes up)
+//   model=FILE            payload file in the volume root (default MODEL.BIN)
+//   threads=N             0 or absent: the engine's own default
+//   ctx=N                 context length, 0 or absent: the engine's default
+//   port=N                HTTP listen port (default 8080)
+//   token=SECRET          require "Authorization: Bearer SECRET" on /v1/*
+//   name=ID               model id reported by the API (default: engine's)
+//   prompt=TEXT           console mode: answer this prompt once and exit
+//   max_tokens=N          default completion length
+//   engine=TEXT           passed to the engine untouched
+//   onexit=poweroff|halt|reboot   default poweroff
+//   ip=A.B.C.D/LEN        static address instead of DHCP;  gw=A.B.C.D
+//   trace=1               print every step of network card bring-up
+//   uart=KIND:HEXADDR     console UART instead of the ACPI SPCR's:
+//                         pl011, 8250 (byte registers), 8250w (32-bit
+//                         registers), or pciserial:<PCI I/O window base>
+//                         for a 16550 PCI card (QEMU pci-serial)
+// ============================================================================
+
+        .include "bm.inc"
+
+        .text
+        .global cfg_parse, cfg_defaults
+
+// cfg_parse(x0 = buffer, x1 = length); the buffer has room for one more byte
+        .type cfg_parse, %function
+cfg_parse:
+        ENTER
+        mov     x19, x0
+        add     x20, x0, x1                     // end
+        strb    wzr, [x20]
+.Lline:
+        cmp     x19, x20
+        b.hs    .Ldone
+        mov     x21, x19                        // line start
+1:      cmp     x19, x20                        // find the end of the line
+        b.hs    2f
+        ldrb    w9, [x19]
+        cmp     w9, #'\n'
+        b.eq    2f
+        cmp     w9, #'\r'
+        b.eq    2f
+        add     x19, x19, #1
+        b       1b
+2:      mov     x22, x19                        // line end
+        cmp     x19, x20
+        b.hs    3f
+        strb    wzr, [x19], #1
+3:      ldrb    w9, [x21]
+        cbz     w9, .Lline
+        cmp     w9, #'#'
+        b.eq    .Lline
+        mov     x23, x21                        // find '='
+4:      ldrb    w9, [x23]
+        cbz     w9, .Lline
+        cmp     w9, #'='
+        b.eq    5f
+        add     x23, x23, #1
+        b       4b
+5:      strb    wzr, [x23], #1                  // x21 = key, x23 = value
+        ADRL    x24, cfg_keys
+        mov     x25, #0
+6:      cmp     x25, #CFG_COUNT
+        b.hs    .Lline
+        mov     x0, x21
+        mov     x1, x24
+        bl      k_streq
+        cbnz    x0, 7f
+        mov     x0, x24
+        bl      k_strlen
+        add     x24, x24, x0
+        add     x24, x24, #1
+        add     x25, x25, #1
+        b       6b
+7:      ADRL    x9, g_cfg
+        str     x23, [x9, x25, lsl #3]
+        b       .Lline
+.Ldone:
+        LEAVE
+        .size cfg_parse, . - cfg_parse
+
+        .type cfg_defaults, %function
+cfg_defaults:
+        ADRL    x9, g_cfg
+        ldr     x10, [x9, #CFG_MODEL]
+        cbnz    x10, 1f
+        ADRL    x10, s_def_model
+        str     x10, [x9, #CFG_MODEL]
+1:      ldr     x10, [x9, #CFG_MODE]
+        cbnz    x10, 2f
+        ADRL    x10, s_def_mode
+        str     x10, [x9, #CFG_MODE]
+2:      ldr     x10, [x9, #CFG_PORT]
+        cbnz    x10, 3f
+        ADRL    x10, s_def_port
+        str     x10, [x9, #CFG_PORT]
+3:      ret
+        .size cfg_defaults, . - cfg_defaults
+
+        .section .rodata
+cfg_keys:                                       // order = CFG_* offsets
+        .asciz  "mode"
+        .asciz  "model"
+        .asciz  "threads"
+        .asciz  "ctx"
+        .asciz  "port"
+        .asciz  "token"
+        .asciz  "name"
+        .asciz  "prompt"
+        .asciz  "engine"
+        .asciz  "onexit"
+        .asciz  "ip"
+        .asciz  "gw"
+        .asciz  "max_tokens"
+        .asciz  "trace"
+        .asciz  "uart"
+s_def_model:    .asciz "MODEL.BIN"
+s_def_mode:     .asciz "server"
+s_def_port:     .asciz "8080"
+
+        .bss
+        .balign 8
+        .global g_cfg
+g_cfg:  .skip   8 * CFG_COUNT

@@ -1,0 +1,215 @@
+// ============================================================================
+// main.s -- what the machine does once the platform is up: start the engine,
+// then serve HTTP (default) or fall back to the serial console.
+// Talks to the payload only through the engine interface (docs/BAREMETAL.md).
+// ============================================================================
+
+        .arch   armv8.2-a
+        .include "bm.inc"
+
+        .equ    LINE_MAX,       4096
+
+        .text
+        .global plat_main, g_engine_info
+
+        .type plat_main, %function
+plat_main:
+        ENTER
+        KPUTS   "platform: EL"
+        LDG     w9, g_el2
+        add     x0, x9, #1
+        bl      kputu
+        KPUTS   ", "
+        bl      plat_ncpus
+        bl      kputu
+        KPUTS   " cpus, "
+        bl      plat_mem_total
+        lsr     x0, x0, #20
+        bl      kputu
+        KPUTS   " MiB free, payload "
+        LDG     x0, g_payload_len
+        bl      kputu
+        KPUTS   " bytes\n"
+        LDG     x9, g_mmu_fw
+        cbz     x9, 0f
+        KPUTS   "warning: no memory for page tables, using the firmware's\n"
+0:
+        ADRL    x19, g_cfg
+        ADRL    x20, g_env
+        LDG     x9, g_payload
+        LDG     x10, g_payload_len
+        stp     x9, x10, [x20, #ENV_PAYLOAD]
+        ldr     x9, [x19, #CFG_MODEL]
+        str     x9, [x20, #ENV_NAME]
+        ldr     x0, [x19, #CFG_THREADS]
+        bl      cfg_num
+        str     x0, [x20, #ENV_THREADS]
+        ldr     x0, [x19, #CFG_CTX]
+        bl      cfg_num
+        str     x0, [x20, #ENV_CTX]
+        ldr     x9, [x19, #CFG_ENGINE]
+        str     x9, [x20, #ENV_OPTIONS]
+        mov     w0, #MEM_ENGINE0
+        bl      boot_mem_mark
+        mov     x0, x20
+        bl      engine_init
+        mov     x21, x0
+        mov     w0, #MEM_ENGINE1
+        bl      boot_mem_mark
+        mov     w0, #BOOT_ENGINE
+        bl      boot_mark
+        mov     x0, x21
+        cbz     x0, 1f
+        KPUTS   "engine_init failed\n"
+        mov     x0, #2
+        bl      plat_exit
+1:      ADRL    x21, g_engine_info
+        mov     x0, x21
+        bl      engine_info
+        ldr     x9, [x19, #CFG_NAME]            // name= overrides the model id
+        cbz     x9, 2f
+        str     x9, [x21, #EI_NAME]
+2:      KPUTS   "engine: "
+        ldr     x0, [x21, #EI_NAME]
+        bl      kputs
+        KPUTS   ", context "
+        ldr     x0, [x21, #EI_CTX]
+        bl      kputu
+        KPUTS   ", threads "
+        ldr     x0, [x21, #EI_THREADS]
+        bl      kputu
+        KPUTS   "\n"
+
+        ldr     x9, [x19, #CFG_MODE]
+        ldrb    w9, [x9]
+        cmp     w9, #'s'
+        b.ne    .Lconsole
+        bl      net_start
+        cbnz    x0, 3f
+        bl      http_serve                      // does not return
+3:      KPUTS   "no network: serial console\n"
+        mov     w0, #0
+        bl      boot_print
+
+.Lconsole:
+        ADRL    x22, g_req
+        ADRL    x23, g_msg
+        mov     x9, #1
+        str     x9, [x22, #GR_NMSG]
+        str     x23, [x22, #GR_MSGS]
+        mov     x9, #ROLE_USER
+        str     x9, [x23, #MSG_ROLE]
+        ldr     x0, [x19, #CFG_MAXTOK]
+        bl      cfg_num
+        cbnz    x0, 4f
+        mov     x0, #128
+4:      str     x0, [x22, #GR_MAX_TOKENS]
+        movz    w9, #0x3333
+        movk    w9, #0x3F73, lsl #16            // top_p 0.95, temperature 0
+        str     wzr, [x22, #GR_TEMP]
+        str     w9, [x22, #GR_TOP_P]
+        mov     x9, #42
+        str     x9, [x22, #GR_SEED]
+        str     xzr, [x22, #GR_FLAGS]
+        str     xzr, [x22, #GR_POLL]
+
+        ldr     x24, [x19, #CFG_PROMPT]
+        cbz     x24, .Lrepl
+        // one prompt, raw bytes between two marker lines, then exit
+        mov     x0, x24
+        bl      k_strlen
+        stp     x24, x0, [x23, #MSG_TEXT]
+        ADRL    x9, emit_raw
+        str     x9, [x22, #GR_EMIT]
+        KPUTS   "[generate]\n"
+        mov     x0, x22
+        bl      engine_generate
+        mov     x25, x0
+        bl      print_done
+        mov     x0, x25
+        bl      plat_exit
+
+.Lrepl:
+        ADRL    x9, emit_text
+        str     x9, [x22, #GR_EMIT]
+        KPUTS   "one prompt per line, Ctrl-D to stop\n"
+5:      KPUTS   "> "
+        ADRL    x0, g_line
+        mov     x1, #LINE_MAX
+        bl      con_readline
+        tbnz    x0, #63, 6f
+        cbz     x0, 5b
+        ADRL    x9, g_line
+        stp     x9, x0, [x23, #MSG_TEXT]
+        mov     x0, x22
+        bl      engine_generate
+        mov     x25, x0
+        bl      print_done
+        tbz     x25, #63, 5b
+6:      mov     x0, #0
+        bl      plat_exit
+        .size plat_main, . - plat_main
+
+// "[done status=S stop=R prompt=P completion=C]"; x25 = status, x22 = request
+print_done:
+        stp     x29, x30, [sp, #-16]!
+        mov     x29, sp
+        KPUTS   "\n[done status="
+        mov     x0, x25
+        tbz     x25, #63, 1f
+        KPUTS   "-"
+        neg     x0, x25
+1:      bl      kputu
+        KPUTS   " stop="
+        ldr     x0, [x22, #GR_STOP]
+        bl      kputu
+        KPUTS   " prompt="
+        ldr     x0, [x22, #GR_NPROMPT]
+        bl      kputu
+        KPUTS   " completion="
+        ldr     x0, [x22, #GR_NGEN]
+        bl      kputu
+        KPUTS   "]\n"
+        ldp     x29, x30, [sp], #16
+        ret
+
+// emit callbacks of the console: (ctx, bytes, n) -> 0
+emit_raw:
+        stp     x29, x30, [sp, #-32]!
+        mov     x29, sp
+        stp     x19, x20, [sp, #16]
+        mov     x19, x1
+        add     x20, x1, x2
+1:      cmp     x19, x20
+        b.hs    2f
+        ldrb    w0, [x19], #1
+        bl      kputc
+        b       1b
+2:      mov     x0, #0
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #32
+        ret
+emit_text:
+        stp     x29, x30, [sp, #-16]!
+        mov     x29, sp
+        mov     x0, x1
+        mov     x1, x2
+        bl      kwrite
+        mov     x0, #0
+        ldp     x29, x30, [sp], #16
+        ret
+
+// cfg_num(x0 = decimal string or 0) -> x0 = value (0 if absent)
+        .global cfg_num
+cfg_num:
+        cbz     x0, 1f
+        b       k_atou
+1:      ret
+
+        .bss
+        .balign 16
+g_env:          .skip ENV_SIZE
+g_engine_info:  .skip EI_SIZE
+g_req:          .skip GR_SIZE
+g_msg:          .skip MSG_SIZE
+g_line:         .skip LINE_MAX

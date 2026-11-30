@@ -1532,3 +1532,79 @@ image-test:
 
 clean:
 	rm -rf $(BUILD)
+
+# --- 9. Bare-metal UEFI image (aarch64/baremetal/, docs/BAREMETAL.md) ------------------
+# Platform objects (model-agnostic, aarch64/baremetal/platform/) are built once.
+# BM_ENGINE picks the engine objects linked with them:
+#   asmllm  the inference engine of aarch64/*.s, its Linux objects unchanged,
+#           run through engine/linux_abi.s; A64_EXACT / Q8_VARIANT as for the
+#           Linux binary (build/a64/bm/asmllm-exact, build/a64/bm/asmllm-fast)
+#   echo    engine/echo.s: no model, for platform tests (build/a64/bm/echo)
+#
+#   make baremetal-a64 [BM_ENGINE=..] [A64_EXACT=1]    -> .../BOOTAA64.EFI
+#   make baremetal-image-a64 MODEL=x.asmbin [BM_CFG=file]  -> .../disk.img (GPT + ESP)
+#   make baremetal-run-a64 MODEL=x.asmbin               boot it under QEMU, serial on stdio
+#   make test-baremetal-a64                             QEMU boots compared with the Linux binary
+#   make test-ena-a64 / test-baremetal-big-a64          ENA driver against a device model / 644 MB model
+BM_DIR      := $(A64_DIR)/baremetal
+BM_BUILD    := $(A64_BUILD)/bm
+BM_ENGINE   ?= asmllm
+BM_PLAT_SRC := pe efi cfg util acpi console kernel mmu smp main boot pci nic virtio_net ena ena_mmio smmu net tcp http api
+BM_PLAT_OBJS := $(foreach o,$(BM_PLAT_SRC),$(BM_BUILD)/platform/$(o).o)
+BM_ASMLLM   := $(BM_BUILD)/engine/linux_abi.o $(BM_BUILD)/engine/asmllm.o \
+               $(subst @MM@,,$(filter-out @MM@,$(A64_P1_TMPL)))
+BM_ENG_asmllm-exact := $(BM_ASMLLM) $(A64_XDIR)/matmul.o
+BM_ENG_asmllm-fast  := $(BM_ASMLLM) $(A64_FDIR)/matmul.o
+BM_ENG_echo := $(BM_BUILD)/engine/echo.o
+BM_TAG      := $(BM_ENGINE)$(if $(filter asmllm,$(BM_ENGINE)),-$(A64_MODE))
+BM_EFI      := $(BM_BUILD)/$(BM_TAG)/BOOTAA64.EFI
+BM_ASFLAGS  := -march=armv8.2-a+lse -I$(BM_DIR)/platform
+BM_CFG      ?= $(BM_DIR)/llm.cfg
+BM_SMP      ?= 4
+BM_RAM      ?= 2G
+BM_PORT     ?= 8080
+BM_QEMU     ?= qemu-system-aarch64
+BM_FW       ?= $(firstword $(wildcard /usr/share/qemu-efi-aarch64/QEMU_EFI.fd /usr/share/AAVMF/AAVMF_CODE.fd /usr/share/edk2/aarch64/QEMU_EFI.fd))
+BM_TEST_MODELS ?= $(WORKER_MODELS)/synth-s1-v2.asmbin $(WORKER_MODELS)/synth-s3-v1.asmbin
+BM_TEST_SMP ?= 1,4
+BM_TEST_PY  := $(BM_DIR)/tests/bm_test.py
+
+.PHONY: baremetal-a64 baremetal-image-a64 baremetal-run-a64 test-baremetal-a64 \
+        test-baremetal-console-a64 test-baremetal-server-a64 test-baremetal-echo-a64 test-ena-a64 test-baremetal-big-a64 test-baremetal-models-a64
+baremetal-a64: $(BM_EFI)
+
+$(BM_BUILD)/platform/%.o: $(BM_DIR)/platform/%.s $(BM_DIR)/platform/bm.inc
+	@mkdir -p $(dir $@)
+	$(A64_AS) $(BM_ASFLAGS) $< -o $@
+
+$(BM_BUILD)/engine/%.o: $(BM_DIR)/engine/%.s $(BM_DIR)/platform/bm.inc
+	@mkdir -p $(dir $@)
+	$(A64_AS) $(BM_ASFLAGS) $< -o $@
+
+# $(1) = image tag: link platform + engine at address 0 as a PIE, flatten to PE32+
+define BM_IMAGE_RULES
+$(BM_BUILD)/$(1)/image.elf: $$(BM_PLAT_OBJS) $$(BM_ENG_$(1)) $$(BM_DIR)/platform/link.ld
+	@mkdir -p $$(dir $$@)
+	$$(A64_LD) -pie --no-dynamic-linker --no-warn-rwx-segments -z text -z norelro -z noexecstack \
+		-T $$(BM_DIR)/platform/link.ld $$(BM_PLAT_OBJS) $$(BM_ENG_$(1)) -o $$@
+
+$(BM_BUILD)/$(1)/BOOTAA64.EFI: $(BM_BUILD)/$(1)/image.elf
+	$$(A64_OBJCOPY) -O binary $$< $$@
+	truncate -s %4096 $$@
+	@ls -l $$@
+endef
+$(foreach t,asmllm-exact asmllm-fast echo,$(eval $(call BM_IMAGE_RULES,$(t))))
+
+# Disk image: GPT, one FAT32 EFI system partition with the image, LLM.CFG and
+# the model as MODEL.BIN (the default model= name).
+baremetal-image-a64: $(BM_EFI)
+	sh $(BM_DIR)/mkimage.sh $(BM_BUILD)/$(BM_TAG)/disk.img $(BM_EFI) $(BM_CFG) \
+		$(if $(filter echo,$(BM_ENGINE)),,"$(MODEL)" MODEL.BIN)
+
+# Serial console on stdio, HTTP on 127.0.0.1:$(BM_PORT). Ctrl-A X leaves QEMU.
+baremetal-run-a64: baremetal-image-a64
+	$(BM_QEMU) -M virt -cpu max -smp $(BM_SMP) -m $(BM_RAM) -bios $(BM_FW) \
+		-drive if=none,file=$(BM_BUILD)/$(BM_TAG)/disk.img,format=raw,id=d0 \
+		-device nvme,drive=d0,serial=bm0,bootindex=0 \
+		-netdev user,id=n0,hostfwd=tcp:127.0.0.1:$(BM_PORT)-:8080 -device virtio-net-pci,netdev=n0 \
+		-nographic
