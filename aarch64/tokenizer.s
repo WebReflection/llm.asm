@@ -18,6 +18,7 @@
         .global tok_encode_bpe
         .global tok_build_chat_prompt
         .global tok_write_stdout
+        .global g_tok_pretok
 
 .macro  ADDR reg, sym
         adrp    \reg, \sym
@@ -34,8 +35,8 @@
 // Leaf function: x9 = b2t, x10 = ht, x11 = ht_mask, x2 = toks, x12 = n,
 // x13 = best_rank, x14 = best_idx, x15 = best_merged, x16 = FIB_MULT_64.
 // ----------------------------------------------------------------------------
-        .type tok_encode_bpe, %function
-tok_encode_bpe:
+        .type tok_bpe_piece, %function
+tok_bpe_piece:
         cmp     x1, x3
         csel    x1, x1, x3, ls                  // len = min(len, max_toks)
         cbz     x1, .Lbpe_ret_zero
@@ -124,6 +125,53 @@ tok_encode_bpe:
         ret
 .Lbpe_done:
         mov     x0, x12
+        ret
+        .size tok_bpe_piece, . - tok_bpe_piece
+
+// ----------------------------------------------------------------------------
+// uint64 tok_encode_bpe(const uint8 *text, uint64 len, uint32 *out_toks, uint64 max_toks)
+// The text as one piece (the default, as x86), or with --pretok cut into the
+// pieces of the reference tokenizer's pre-tokenizer (pretok.s), each encoded
+// by itself: merges do not cross a piece.
+// ----------------------------------------------------------------------------
+        .type tok_encode_bpe, %function
+tok_encode_bpe:
+        ADDR    x9, g_tok_pretok
+        ldr     x9, [x9]
+        cbz     x9, tok_bpe_piece
+        stp     x29, x30, [sp, #-64]!
+        mov     x29, sp
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        mov     x19, x0
+        mov     x20, x1
+        mov     x21, x2
+        mov     x22, x3
+        mov     x23, #0                         // tokens so far
+1:
+        cbz     x20, 2f
+        cmp     x23, x22
+        b.hs    2f
+        mov     x0, x19
+        mov     x1, x20
+        bl      pretok_next
+        mov     x24, x0
+        mov     x0, x19
+        mov     x1, x24
+        add     x2, x21, x23, lsl #2
+        sub     x3, x22, x23
+        bl      tok_bpe_piece
+        add     x23, x23, x0
+        add     x19, x19, x24
+        sub     x20, x20, x24
+        b       1b
+2:
+        mov     x0, x23
+        ldp     x19, x20, [sp, #16]
+        ldp     x21, x22, [sp, #32]
+        ldp     x23, x24, [sp, #48]
+        ldp     x29, x30, [sp], #64
         ret
         .size tok_encode_bpe, . - tok_encode_bpe
 
@@ -246,3 +294,8 @@ tok_write_stdout:
 1:
         ret
         .size tok_write_stdout, . - tok_write_stdout
+
+        .bss
+        .balign 8
+g_tok_pretok:                                   // --pretok: 1 = pre-tokenize as the reference does
+        .skip   8

@@ -23,6 +23,9 @@
 //     off / on (default: on when more than one NUMA node is online and
 //     -t >= 3, Q8_NUMA_MIN_THREADS in q8sel.inc; --numa-online
 //     <list> replaces the sysfs node list, a test hook).
+//   - --pretok: cut text into the pieces of the reference tokenizer's
+//     pre-tokenizer before BPE (pretok.s). Off by default: the x86 engine has
+//     no such step, and token ids of prompts would differ from it.
 //     None of these options is in the usage text (the usage cases compare it).
 // ============================================================================
 
@@ -323,9 +326,14 @@ _start:
         STQ     x0, opt_cg_root
         b       .Larg_next
 .Lchk_proc_cg:
-        FLAG    flg_proc_cg, .Lchk_help
+        FLAG    flg_proc_cg, .Lchk_pretok
         NEXTARG
         STQ     x0, opt_proc_cg
+        b       .Larg_next
+.Lchk_pretok:
+        FLAG    flg_pretok, .Lchk_help
+        mov     x10, #1
+        STQ     x10, g_tok_pretok
         b       .Larg_next
 .Lchk_help:
         mov     x0, x22
@@ -1727,6 +1735,7 @@ flg_numa_online: .asciz "--numa-online"
 flg_cpus:       .asciz "--cpus"
 flg_cg_root:    .asciz "--cgroup-root"
 flg_proc_cg:    .asciz "--proc-cgroup"
+flg_pretok:     .asciz "--pretok"
 flg_h:          .asciz "-h"
 flg_help:       .asciz "--help"
 

@@ -443,7 +443,7 @@ A64_TARGET       := $(A64_BUILD)/asm-llm
 A64_EXACT_TARGET := $(A64_XDIR)/asm-llm
 A64_FAST_TARGET  := $(A64_FDIR)/asm-llm
 A64_P1_OBJS      := $(A64_BUILD)/syscalls.o $(A64_BUILD)/math.o $(A64_BUILD)/$(A64_MODE)/matmul.o \
-                    $(A64_BUILD)/threads.o $(A64_BUILD)/tokenizer.o $(A64_BUILD)/transformer.o \
+                    $(A64_BUILD)/threads.o $(A64_BUILD)/tokenizer.o $(A64_BUILD)/pretok.o $(A64_BUILD)/transformer.o \
                     $(A64_BUILD)/loader.o $(A64_BUILD)/gguf.o $(A64_BUILD)/main.o
 A64_COMMON_OBJS  := $(filter-out %/matmul.o,$(A64_P1_OBJS))
 # same link order as A64_P1_OBJS, so build/a64/asm-llm equals the per-mode binary
