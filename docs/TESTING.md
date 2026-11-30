@@ -55,7 +55,11 @@ Needs `qemu-system-aarch64`, AArch64 UEFI firmware (`qemu-efi-aarch64`), `mtools
 | `test-gguf-a64` | generated Qwen3-shaped GGUF files (`aarch64/tests/gen_gguf.py`): the engine prints for the GGUF what it prints for the `.asmbin` that `scripts/gguf_to_asmbin.py` makes of it (stdout with token ids, stderr, all logits), exact build and fast build with every kernel; fourteen broken files, each refused with its line and exit status 2 |
 | `test-gguf-real-a64 GGUF=file [GGUF_ASMBIN=export]` | the same on a real file, one kernel per build; with the project's export of the same model, that the tokenizer tables built from the GGUF are byte-identical with the export's and the prompts get the same ids |
 
-The chat template the generated files carry is `aarch64/tests/qwen3_chat_template.jinja`, copied from the stock Qwen3-0.6B GGUF (the loader accepts a file by the hash of this text).
+The chat template the generated files carry is `aarch64/tests/qwen3_chat_template.jinja`: Qwen's template, copied unchanged from the stock Qwen3-0.6B GGUF (Qwen/Qwen3-0.6B-GGUF, Apache License 2.0). The engine holds only its hash; the test files need the text to be accepted.
+
+| Target | Covers |
+|---|---|
+| `test-pretok-a64 [PRETOK_GGUF=file]` | `--pretok` against the reference tokenizer (the Python package `tokenizers`, given the GGUF file's vocabulary, merges and the Qwen pre-tokenizer expression; the test prints SKIP without the package): prompt token ids of 32 hand-written cases (contractions, indentation, digits, punctuation, line ends, other scripts) and of `scripts/eval_texts` in chunks. `aarch64/tests/gen_gguf.py --tokenizer-from REAL.gguf` makes a small model with a real file's vocabulary for it |
 
 ## Q4 targets
 

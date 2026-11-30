@@ -121,7 +121,7 @@ Checked with that file under emulation (2026-11-30, `make test-gguf-real-a64`):
 - The header and the whole tokenizer section built from the GGUF are byte-identical with those of the project's own export of Qwen3-0.6B, so prompts get the same token ids.
 - The weights are not the same numbers as the project's export: the two files were quantized separately (0.8% of the embedding's int8 values differ by one; in the layer matrices a third of the values and half of the block scales differ). The two prompts tried gave the same generated ids and text from both files, with different logits. Byte-identical output between a stock GGUF and an export is not to be expected in general.
 
-Not done: Q4_K_M files (Q4_K, Q6_K, F16 tensors), Qwen3.5, the regex pre-tokenizer (`tokenizer.ggml.pre` is not acted on), GGUF on hardware, GGUF versions 1 and 2, big-endian files.
+Not done: Q4_K_M files (Q4_K, Q6_K, F16 tensors), Qwen3.5, GGUF on hardware, GGUF versions 1 and 2, big-endian files. `tokenizer.ggml.pre` is not read: the pre-tokenizer is the `--pretok` option, for any model file.
 
 ## Format versions
 
@@ -208,7 +208,7 @@ Qwen3.5 files (v3, Qwen3.5 layout):
 
 The messages are listed in [aarch64/DESIGN.md](../aarch64/DESIGN.md), "Model shapes and the larger Qwen3 models".
 
-Tokenizer: there is no regex pre-tokenizer, for Qwen3 and Qwen3.5 alike (as upstream). Prompts where it matters, such as code and indentation, can tokenize differently from Hugging Face.
+Tokenizer: by default there is no regex pre-tokenizer, for Qwen3 and Qwen3.5 alike (as upstream), and prompts where it matters, such as code and indentation, can tokenize differently from Hugging Face. The ARM64 engine has the pre-tokenizer behind `--pretok` (bare-metal image: `engine=--pretok`): text is cut into the pieces of the reference's regular expression before BPE. It is off by default because the x86 engine has no such step and exact mode is compared with it byte for byte. With the Qwen3 vocabulary, 10 of 47 test chunks (hand-written cases and `scripts/eval_texts`) get other ids without it; with it all 47 get the reference's ids. Not covered: NFC normalization of the text and special tokens written inside it, which the reference handles before this step.
 
 ## Memory
 
