@@ -20,6 +20,13 @@ engine are float summation order and exp/log/sin/cos rounding.
       id may differ where the reference's own top-2 logits are closer than
       --tok-tol of the logit range; the comparison stops there. Exit 0 / 1.
 
+  ref_asmbin.py --model M.asmbin --engine "CMD ..." --prompt TEXT --golden-out FILE
+      writes a file with the fields of golden_2b.json that
+      scripts/verify_qwen35_real.sh reads (prompt ids from the engine's
+      tokenizer; 16 greedy ids from the reference with EOS not obeyed; the
+      top-5 logits after the prompt), so that script can be tried on a
+      synthetic model.
+
 Needs python3 + numpy.
 """
 import argparse
@@ -243,6 +250,7 @@ def main():
     ap.add_argument("--tok-tol", type=float, default=0.02)
     ap.add_argument("--no-act-quant", action="store_true", help="float activations (no Q8_0 input quantization)")
     ap.add_argument("--taps", action="store_true")
+    ap.add_argument("--golden-out", help="with --engine: write a golden file for verify_qwen35_real.sh")
     a = ap.parse_args()
     m = Model(a.model, act_quant=not a.no_act_quant)
     if not a.engine:
@@ -266,6 +274,29 @@ def main():
     prompt = [int(x) for x in line("PROMPT_TOKENS:").split(",")]
     g = line("GEN_TOKENS:")
     eng_gen = [int(x) for x in g.split(",")] if g else []
+    if a.golden_out:
+        import json
+        lg = None
+        for pos, t in enumerate(prompt):
+            lg = m.step(t, pos, pos == len(prompt) - 1)
+        top = [int(i) for i in np.argsort(-lg[:m.limit])[:5]]
+        forced = []
+        pos = len(prompt)
+        cur = lg
+        for _ in range(16):
+            forced.append(int(np.argmax(cur[:m.limit])))
+            cur = m.step(forced[-1], pos)
+            pos += 1
+        n_eos = next((i for i, t in enumerate(forced) if t in m.eos), len(forced))
+        with open(a.golden_out, "w") as f:
+            json.dump(dict(model=os.path.basename(a.model), dtype="numpy reference of the .asmbin weights",
+                           prompt_text=f"<|im_start|>user\n{a.prompt}<|im_end|>\n<|im_start|>assistant\n"
+                                       "<think>\n\n</think>\n\n",
+                           prompt_token_ids=prompt, generated_token_ids=forced,
+                           first_eos_index_in_generated=n_eos,
+                           first_position_top5=[dict(id=i, token="", logit=float(lg[i])) for i in top]), f, indent=1)
+        print(f"wrote {a.golden_out}: {len(prompt)} prompt ids, 16 forced ids, first EOS at index {n_eos}")
+        return 0
     first, gen, gaps = m.run(prompt, a.n)
     ok = True
     if eng_logits.shape != first.shape:
