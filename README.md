@@ -1,6 +1,6 @@
 # llm.asm for ARM64 and x86-64
 
-**Qwen3 inference in pure assembly, for AWS Graviton, Apple silicon and x86-64.** No libc, no runtime dependencies, one static binary of about 45 KB on ARM64. On Graviton2 to Graviton5 it decodes faster than llama.cpp when each runs at its best thread count: Qwen3-0.6B, 1.7B and 4B with 8-bit and 4-bit weights, Qwen3.5-2B with 8-bit weights.
+**Qwen3 inference in pure assembly, for AWS Graviton, Apple silicon and x86-64.** No libc, no runtime dependencies, one static binary of about 45 KB on ARM64. With each engine at its best thread count it decodes faster than llama.cpp on Graviton2 to Graviton4 for every model and weight format measured. On Graviton5, against llama.cpp with interleaved memory, it is faster for Qwen3 with 4-bit weights and for Qwen3-0.6B and 1.7B with 8-bit weights, and 7% behind for Qwen3-4B with 8-bit weights.
 
 This is the ARM64 home of llm.asm: a pure A64-assembly port of the Qwen3 inference engine from [alesha-pro/llm.asm](https://github.com/alesha-pro/llm.asm), together with the original x86-64 engine, an OpenAI-compatible HTTP server for both, and container images for both architectures under one tag.
 
@@ -40,13 +40,13 @@ Lead over llama.cpp in decode tok/s with 8-bit weights (Q8_0), each engine at it
 | Graviton2 | 11% | 6% | 4% | 9% |
 | Graviton3 | 15% | 10% | 6% | 20% |
 | Graviton4 | 22% | 11% | 6% | 21% |
-| Graviton5 | 22% | - | - | - |
+| Graviton5 | 14% | 7% | -7% | - |
 
 Method: median of 3 interleaved rounds on `.16xlarge` instances; one day, one instance per type. At one thread the two engines are level.
 
-Graviton5 has two NUMA nodes. Its 22% is against llama.cpp under `numactl --interleave=all` (345.5 against 284 tok/s); the other cells have no such llama.cpp run and are left out.
+Graviton5 has two NUMA nodes. Its row is against llama.cpp under `numactl --interleave=all`, from a later round than the rows above; Qwen3.5-2B has no such run. Without interleaving llama.cpp is further behind on every model.
 
-4-bit weights on Graviton2 to Graviton4, best thread counts: Q4_0 is 2% to 22% ahead of llama.cpp Q4_0 (the better of its builds with and without KleidiAI), Q4_K 9% to 29% ahead of Q4_K_M. At one thread Q4_0 is between 8% behind and 10% ahead. Full tables for every thread count, the Apple M5 and x86 numbers, the method and the caveats: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+4-bit weights on Graviton2 to Graviton5, best thread counts: Q4_0 is 2% to 22% ahead of llama.cpp Q4_0 (the better of its builds with and without KleidiAI), Q4_K 3% to 29% ahead of Q4_K_M. At one thread Q4_0 is between 8% behind and 10% ahead. Full tables for every thread count, the Apple M5 and x86 numbers, the method and the caveats: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## Models
 

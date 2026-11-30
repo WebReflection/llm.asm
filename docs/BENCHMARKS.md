@@ -55,7 +55,7 @@ Summary of the 76 points above:
 
 That is 4-22% on Graviton2-4 and 60-78% on Graviton5. The Graviton5 figures are not equalised for memory placement:
 
-- On Graviton5 most of the gap is memory placement across the two NUMA nodes: llama.cpp started under `numactl --interleave=all` reached 284 tok/s at 16 threads on Qwen3-0.6B in an earlier run the same day. Against that run the lead on Qwen3-0.6B is 22% (345.5 against 284). No interleaved llama.cpp run exists for the other models. The engine's own NUMA copy is described in [USAGE.md](USAGE.md#numa).
+- On Graviton5 most of the gap is memory placement across the two NUMA nodes: llama.cpp started under `numactl --interleave=all` reached 284 tok/s at 16 threads on Qwen3-0.6B in an earlier run the same day. Against that run the lead on Qwen3-0.6B is 22% (345.5 against 284). A later round ran all three models with llama.cpp interleaved, with another prompt and llama.cpp version: 14% on Qwen3-0.6B (328.7 against 289.2), 7% on Qwen3-1.7B (136.8 against 128.4), and 7% behind on Qwen3-4B (53.4 against 57.3). Tables: [Graviton5 with llama.cpp interleaved](#graviton5-with-llamacpp-interleaved). The engine's own NUMA copy is described in [USAGE.md](USAGE.md#numa).
 
 ## Graviton and Apple M5, Qwen3.5-2B
 
@@ -92,7 +92,7 @@ Measured on 2026-11-30 on c6g / c7g / c8g / c9g `.16xlarge` (64 vCPU), commit 87
 What the comparison does not equalise:
 
 - Formats. llama.cpp's Q4_K_M stores some tensors at higher precision than 4 bits, and the unsloth Q4_0 file holds a q6_K embedding and some q4_1 tensors, so neither file is the same format as this engine's Q4_K or Q4_0. Output quality of the GGUF files was not measured; the quality of this engine's files is in [MODELS.md](MODELS.md#quality).
-- Memory placement on Graviton5. The instance has two NUMA nodes. This engine interleaves its weight copy across them; llama.cpp ran without `numactl --interleave=all` in this round. Above 8 threads the Graviton5 columns therefore compare an interleaved engine with one that is not. In the 8-bit round, interleaving took llama.cpp from 215.6 to 284 tok/s on Qwen3-0.6B at 16 threads.
+- Memory placement on Graviton5. The instance has two NUMA nodes, and this engine interleaves its weight copy across them. In round 17 llama.cpp ran without `numactl --interleave=all`; round 18 repeats the Graviton5 sweep with it ([below](#graviton5-with-llamacpp-interleaved)), and the summary table uses round 18 for Graviton5.
 - Graviton2 on Qwen3-4B is partial: the sweep reached its time limit, and its figures are medians of 2 or 3 rounds.
 
 Qwen3-1.7B, Graviton2:
@@ -128,7 +128,7 @@ Qwen3-1.7B, Graviton4:
 | 32 | 162.0 | 218.1 | 218.0 | 191.7 | 169.6 | 176.7 | 147.3 |
 | 64 | 155.9 | 202.8 | 206.4 | 172.7 | 155.1 | 176.6 | 139.2 |
 
-Qwen3-1.7B, Graviton5:
+Qwen3-1.7B, Graviton5 (llama.cpp without interleaving):
 
 | Threads | Q8_0 | Q4_0 | Q4_K | llama.cpp Q4_0 | llama.cpp Q4_0, KleidiAI | llama.cpp Q4_K_M | llama.cpp Q8_0 |
 |---:|---:|---:|---:|---:|---:|---:|---:|
@@ -172,7 +172,7 @@ Qwen3-0.6B, Graviton4:
 | 32 | 342.9 | 391.3 | 391.7 | 322.6 | 299.8 | 303.9 | 273.3 |
 | 64 | 289.0 | 293.3 | 297.7 | 220.0 | 206.3 | 249.9 | 208.3 |
 
-Qwen3-0.6B, Graviton5:
+Qwen3-0.6B, Graviton5 (llama.cpp without interleaving):
 
 | Threads | Q8_0 | Q4_0 | Q4_K | llama.cpp Q4_0 | llama.cpp Q4_0, KleidiAI | llama.cpp Q4_K_M | llama.cpp Q8_0 |
 |---:|---:|---:|---:|---:|---:|---:|---:|
@@ -216,7 +216,7 @@ Qwen3-4B, Graviton4:
 | 32 | 85.3 | 117.7 | 113.0 | 102.3 | 90.2 | 90.2 | 78.6 |
 | 64 | 76.2 | 112.5 | 111.5 | 104.8 | 91.1 | 101.3 | 71.1 |
 
-Qwen3-4B, Graviton5:
+Qwen3-4B, Graviton5 (llama.cpp without interleaving):
 
 | Threads | Q8_0 | Q4_0 | Q4_K | llama.cpp Q4_0 | llama.cpp Q4_0, KleidiAI | llama.cpp Q4_K_M | llama.cpp Q8_0 |
 |---:|---:|---:|---:|---:|---:|---:|---:|
@@ -227,24 +227,77 @@ Qwen3-4B, Graviton5:
 | 32 | 56.3 | 86.8 | 89.9 | 52.7 | 47.5 | 47.9 | 29.8 |
 | 64 | 57.1 | 86.1 | 86.0 | 54.6 | 50.3 | 51.0 | 33.1 |
 
-Best thread count of each side, tok/s (threads):
+### Graviton5 with llama.cpp interleaved
 
-| Model | Chip | Q4_0 | llama.cpp Q4_0, better build | lead | Q4_K | llama.cpp Q4_K_M | lead |
-|---|---|---:|---:|---:|---:|---:|---:|
-| Qwen3-1.7B | Graviton2 | 116.2 (32) | 112.4 (32, plain) | +3% | 113.4 (64) | 103.9 (32) | +9% |
-| Qwen3-1.7B | Graviton3 | 164.9 (64) | 142.4 (64, plain) | +16% | 158.8 (64) | 126.4 (64) | +26% |
-| Qwen3-1.7B | Graviton4 | 218.1 (32) | 191.7 (32, plain) | +14% | 218.0 (32) | 176.7 (32) | +23% |
-| Qwen3-1.7B | Graviton5 | 193.9 (16) | 136.7 (16, plain) | +42% | 182.0 (32) | 127.1 (16) | +43% |
-| Qwen3-0.6B | Graviton2 | 260.3 (32) | 221.7 (32, plain) | +17% | 249.9 (32) | 203.1 (32) | +23% |
-| Qwen3-0.6B | Graviton3 | 327.3 (32) | 268.1 (32, plain) | +22% | 325.6 (32) | 257.9 (32) | +26% |
-| Qwen3-0.6B | Graviton4 | 391.3 (32) | 322.6 (32, plain) | +21% | 391.7 (32) | 303.9 (32) | +29% |
-| Qwen3-0.6B | Graviton5 | 392.3 (16) | 273.6 (16, plain) | +43% | 369.3 (16) | 261.3 (16) | +41% |
-| Qwen3-4B | Graviton2 | 56.5 (64) | 55.4 (32, plain) | +2% | 56.1 (64) | 51.1 (32) | +10% |
-| Qwen3-4B | Graviton3 | 84.0 (64) | 77.2 (64, plain) | +9% | 82.7 (64) | 67.4 (64) | +23% |
-| Qwen3-4B | Graviton4 | 117.7 (32) | 104.8 (64, plain) | +12% | 113.0 (32) | 101.3 (64) | +12% |
-| Qwen3-4B | Graviton5 | 91.5 (16) | 54.6 (64, plain) | +68% | 89.9 (32) | 51.0 (64) | +76% |
+Round 18, 2026-11-30, one c9g.16xlarge: the same source (871f81b), the same llama.cpp builds and the same files, with every llama.cpp run started under `numactl --interleave=all`. Threads 8, 16, 32 and 64, 3 rounds. These are the Graviton5 figures to compare with; the Graviton5 tables above show llama.cpp without interleaving.
 
-One thread, tok/s:
+Qwen3-1.7B, Graviton5, llama.cpp interleaved:
+
+| Threads | Q8_0 | Q4_0 | Q4_K | llama.cpp Q4_0 | llama.cpp Q4_0, KleidiAI | llama.cpp Q4_K_M | llama.cpp Q8_0 |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 8 | 94.7 | 130.2 | 97.4 | 111.4 | 116.4 | 99.7 | 94.2 |
+| 16 | 136.8 | 195.5 | 161.3 | 166.3 | 154.3 | 152.6 | 128.4 |
+| 32 | 129.3 | 183.5 | 187.2 | 175.7 | 151.9 | 169.9 | 120.0 |
+| 64 | 123.3 | 160.5 | 161.0 | 143.7 | 128.9 | 146.3 | 108.4 |
+
+Qwen3-0.6B, Graviton5, llama.cpp interleaved:
+
+| Threads | Q8_0 | Q4_0 | Q4_K | llama.cpp Q4_0 | llama.cpp Q4_0, KleidiAI | llama.cpp Q4_K_M | llama.cpp Q8_0 |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 8 | 240.4 | 300.2 | 255.5 | 247.8 | 253.5 | 219.1 | 231.8 |
+| 16 | 328.7 | 398.2 | 372.2 | 338.4 | 317.9 | 312.3 | 289.1 |
+| 32 | 314.9 | 361.9 | 357.5 | 299.0 | 265.7 | 289.4 | 249.9 |
+| 64 | 239.8 | 247.4 | 250.4 | 186.9 | 179.5 | 212.5 | 174.4 |
+
+Qwen3-4B, Graviton5, llama.cpp interleaved:
+
+| Threads | Q8_0 | Q4_0 | Q4_K | llama.cpp Q4_0 | llama.cpp Q4_0, KleidiAI | llama.cpp Q4_K_M | llama.cpp Q8_0 |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 8 | 35.0 | 57.5 | 42.9 | 55.5 | 56.8 | 47.3 | 42.6 |
+| 16 | 53.4 | 92.6 | 71.7 | 82.8 | 77.3 | 75.5 | 57.3 |
+| 32 | 53.0 | 86.7 | 88.7 | 90.0 | 78.5 | 85.8 | 56.6 |
+| 64 | 51.2 | 86.7 | 86.5 | 80.2 | 73.0 | 77.9 | 53.8 |
+
+The engine ran with the Q4 kernel table of commit 871f81b in both rounds, which selects `q4r1` on Graviton5 from 5 threads up. The published table selects `q4il` up to 8 threads and postdates these runs: at 8 threads on Qwen3-1.7B, forced `q4il` gives 126.1 tok/s for Q4_K against 98.1 for `q4r1` in round 18.
+
+Best thread count of each side, tok/s (threads). Graviton2 to Graviton4 from round 17, Graviton5 from round 18 (8 to 64 threads):
+
+| Model | Chip | Q4_0 | llama.cpp Q4_0, better build | lead | Q4_K | llama.cpp Q4_K_M | lead | Q8_0 | llama.cpp Q8_0 | lead |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Qwen3-1.7B | Graviton2 | 116.2 (32) | 112.4 (32, plain) | +3% | 113.4 (64) | 103.9 (32) | +9% | 80.6 (16) | 75.1 (32) | +7% |
+| Qwen3-1.7B | Graviton3 | 164.9 (64) | 142.4 (64, plain) | +16% | 158.8 (64) | 126.4 (64) | +26% | 119.6 (64) | 105.1 (64) | +14% |
+| Qwen3-1.7B | Graviton4 | 218.1 (32) | 191.7 (32, plain) | +14% | 218.0 (32) | 176.7 (32) | +23% | 162.0 (32) | 147.3 (32) | +10% |
+| Qwen3-1.7B | Graviton5, llama.cpp interleaved | 195.5 (16) | 175.7 (32, plain) | +11% | 187.2 (32) | 169.9 (32) | +10% | 136.8 (16) | 128.4 (16) | +7% |
+| Qwen3-0.6B | Graviton2 | 260.3 (32) | 221.7 (32, plain) | +17% | 249.9 (32) | 203.1 (32) | +23% | 199.5 (32) | 174.3 (32) | +14% |
+| Qwen3-0.6B | Graviton3 | 327.3 (32) | 268.1 (32, plain) | +22% | 325.6 (32) | 257.9 (32) | +26% | 259.9 (32) | 222.9 (32) | +17% |
+| Qwen3-0.6B | Graviton4 | 391.3 (32) | 322.6 (32, plain) | +21% | 391.7 (32) | 303.9 (32) | +29% | 342.9 (32) | 273.3 (32) | +25% |
+| Qwen3-0.6B | Graviton5, llama.cpp interleaved | 398.2 (16) | 338.4 (16, plain) | +18% | 372.2 (16) | 312.3 (16) | +19% | 328.7 (16) | 289.1 (16) | +14% |
+| Qwen3-4B | Graviton2 | 56.5 (64) | 55.4 (32, plain) | +2% | 56.1 (64) | 51.1 (32) | +10% | 35.9 (64) | 34.9 (32) | +3% |
+| Qwen3-4B | Graviton3 | 84.0 (64) | 77.2 (64, plain) | +9% | 82.7 (64) | 67.4 (64) | +23% | 54.7 (64) | 51.9 (64) | +6% |
+| Qwen3-4B | Graviton4 | 117.7 (32) | 104.8 (64, plain) | +12% | 113.0 (32) | 101.3 (64) | +12% | 85.3 (32) | 78.6 (32) | +9% |
+| Qwen3-4B | Graviton5, llama.cpp interleaved | 92.6 (16) | 90.0 (32, plain) | +3% | 88.7 (32) | 85.8 (32) | +3% | 53.4 (16) | 57.3 (16) | -7% |
+
+Points where llama.cpp is ahead.
+
+Graviton2 to Graviton4 (round 17, 54 points per comparison: 3 models, 3 chips, 6 thread counts):
+
+- Q4_K against Q4_K_M: none.
+- Q4_0 against the better llama.cpp Q4_0 build: three, all on Graviton3 against the KleidiAI build. One thread with Qwen3-1.7B (19.0 against 20.0) and Qwen3-4B (8.2 against 9.0), 4 threads with Qwen3-4B (28.8 against 28.9).
+- Q8_0: three, all on Qwen3-4B. Graviton3 at 4 threads (20.7 against 21.2) and 8 threads (31.6 against 34.1), Graviton4 at 8 threads (36.1 against 37.2).
+
+Graviton5 with llama.cpp interleaved (round 18, 12 points per comparison: 3 models, 4 thread counts):
+
+- Q4_0: one. Qwen3-4B at 32 threads (86.7 against 90.0, the plain build).
+- Q4_K against Q4_K_M: three. Qwen3-1.7B at 8 threads (97.4 against 99.7); Qwen3-4B at 8 threads (42.9 against 47.3) and 16 threads (71.7 against 75.5).
+- Q8_0: all four thread counts of Qwen3-4B: 35.0 against 42.6 at 8 threads, 53.4 against 57.3 at 16, 53.0 against 56.6 at 32, 51.2 against 53.8 at 64. At its best thread count this engine's Qwen3-4B Q8_0 is 7% behind (53.4 against 57.3).
+- Graviton5 at one thread was measured in round 17 only: Q4_0 on Qwen3-4B is 10.8 against 10.9 for the KleidiAI build.
+
+Other observations:
+
+- KleidiAI makes llama.cpp's Q4_0 1.12 to 1.46 times as fast at one thread (four chips) and 0.84 to 0.99 times as fast at 16 threads and above on Graviton2 to Graviton4.
+- At its best thread count this engine's Q4_K is 13% to 66% faster than its Q8_0 (Graviton5 from round 18).
+
+One thread, tok/s (round 17; Graviton5 without interleaving):
 
 | Model | Chip | Q4_0 | llama.cpp Q4_0 | llama.cpp Q4_0, KleidiAI | against the better build | Q4_K | llama.cpp Q4_K_M | lead |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
@@ -260,14 +313,6 @@ One thread, tok/s:
 | Qwen3-4B | Graviton3 | 8.2 | 7.4 | 9.0 | -8% | 7.2 | 4.9 | +46% |
 | Qwen3-4B | Graviton4 | 9.1 | 7.4 | 8.3 | +10% | 8.2 | 6.3 | +31% |
 | Qwen3-4B | Graviton5 | 10.8 | 9.1 | 10.9 | -1% | 9.2 | 7.5 | +24% |
-
-Across the 72 points of each comparison (3 models, 4 chips, 6 thread counts):
-
-- Q4_K is ahead of llama.cpp Q4_K_M at every point.
-- Q4_0 is ahead of the better llama.cpp Q4_0 build at 68 points. The four others: one thread on Graviton3 with Qwen3-1.7B (19.0 against 20.0, 5% behind) and Qwen3-4B (8.2 against 9.0, 8% behind), one thread on Graviton5 with Qwen3-4B (10.8 against 10.9), and 4 threads on Graviton3 with Qwen3-4B (28.8 against 28.9). In all four the better build is the KleidiAI one.
-- KleidiAI makes llama.cpp's Q4_0 1.12 to 1.46 times as fast at one thread and 0.80 to 0.99 times as fast at 16 threads and above.
-- Q8_0 in this round: this engine is ahead of llama.cpp Q8_0 at 69 of the 72 points. The three others are Qwen3-4B on Graviton3 at 4 threads (20.7 against 21.2) and 8 threads (31.6 against 34.1) and on Graviton4 at 8 threads (36.1 against 37.2).
-- At its best thread count this engine's Q4_K is 14% to 56% faster than its Q8_0.
 
 Load and memory of this engine, an 8-token run at one thread: wall seconds on Graviton2 / 3 / 4 / 5, and peak RSS:
 
@@ -342,7 +387,7 @@ Resident memory during these runs is in [MODELS.md](MODELS.md#memory).
 
 ## Where llama.cpp wins or ties, and other caveats
 
-- With Q4 weights: four points of 72 against llama.cpp's KleidiAI build, three of them at one thread, and three Q8_0 points on Qwen3-4B at 4 and 8 threads in that round ([above](#graviton-qwen3-with-q4-weights)).
+- In the Q4 rounds: Qwen3-4B with Q8_0 on Graviton5 at every thread count from 8 up when llama.cpp is interleaved, and a few 4-bit points, all listed [above](#graviton5-with-llamacpp-interleaved).
 - Two one-thread points on Graviton, about 1% (above). One-thread results differ by a few percent between instances of the same type, so treat one thread as a tie.
 - x86 from 8 threads up is a tie on all three models (the x86 engine is upstream's, with a worker mode added).
 - The M5 numbers come from a Linux VM on a laptop with other work running. Treat them as indicative. Qwen3-4B there swung by up to 2x between rounds; its row is the median of 3.

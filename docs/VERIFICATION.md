@@ -159,6 +159,7 @@ Commit 871f81b, built on each instance; c6g / c7g / c8g / c9g `.16xlarge`, 2026-
 | Decode speed, load time and peak RSS against Q8_0 and against llama.cpp b12855 with and without KleidiAI | Graviton2, 3, 4, 5 | 2026-11-30 | [BENCHMARKS.md](BENCHMARKS.md#graviton-qwen3-with-q4-weights); Graviton2 on 4B is partial |
 | Forced `q4r1` and `q4il` at 1, 8 and 32 threads on Qwen3-1.7B | each Graviton | 2026-11-30 | [USAGE.md](USAGE.md#kernel-selection) |
 | Quality of the Qwen3-1.7B Q8_0, Q4_0 and Q4_K files against the FP32 reference (`scripts/eval_quant.py`, 704 predictions) | Graviton3 | 2026-11-30 | [MODELS.md](MODELS.md#quality) |
+| Round 18: the Graviton5 speed sweep repeated with every llama.cpp run under `numactl --interleave=all`, threads 8 to 64, same source, files and llama.cpp builds; kernel agreement and stdout hashes as above | Graviton5 (one c9g.16xlarge) | 2026-11-30 | [BENCHMARKS.md](BENCHMARKS.md#graviton5-with-llamacpp-interleaved); no kernel disagreement, the same hashes as in the round above |
 | Q4 kernel table after the change of the Graviton5 threshold from 4 to 8 threads: `check-a64-clang`, `test-kernels-a64`, `test-rt-a64`, `test-q4-a64`, `test-rt-plant-a64`, `test-q4-plant-a64`, `test-v3-cross` | development host only | 2026-11-30 | pass |
 
 ## Not tested
@@ -187,7 +188,7 @@ Q4 weights:
 
 - x86 hardware: the x86 engine's Q4 kernels ran on the development host only.
 - The Q4 kernel table as shipped: the Graviton5 threshold (`q4il` up to 8 threads) was set from the round above and has run under qemu only. Forced kernels were measured at 1, 8 and 32 threads, nothing between 8 and 32.
-- The Graviton5 comparison with llama.cpp above 8 threads: llama.cpp ran without NUMA interleaving.
+- Graviton5 against llama.cpp with interleaved memory: measured for Qwen3 at 8 to 64 threads with the Q4 kernel table of commit 871f81b. Not measured: the published table there, one thread, and Qwen3.5-2B.
 - Quality of llama.cpp's GGUF files: not measured, so the speed comparison is not at a measured equal quality. Quality of this engine's Q4 files was measured on Qwen3-1.7B only.
 - Q4 weights for Qwen3.5: not implemented; the exporter refuses them.
 - The page placement of a NUMA copy of Q4 matrices.
