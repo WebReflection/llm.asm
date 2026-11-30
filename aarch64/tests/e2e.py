@@ -275,15 +275,21 @@ def set_decode_threads(masked_stderr, old, new):
 
 # ", kernel=<name>" after threads=<T>: printed only by the run-time kernel
 # selection build (matmul.s Q8_RTSEL=1); never by the exact build.
-KERNEL_SUFFIX_RE = re.compile(rb"(\[asm-llm\] decode : [^\n]*threads=[0-9]+), kernel=([a-z0-9]+)")
+# For a model with Q4 tensors it is followed by ", q4=<name>" (the Q4 kernel).
+KERNEL_SUFFIX_RE = re.compile(rb"(\[asm-llm\] decode : [^\n]*threads=[0-9]+), kernel=([a-z0-9]+)"
+                              rb"(?:, q4=([a-z0-9]+))?")
 
 
-def strip_kernel_suffix(stderr):
-    """Remove ", kernel=<name>" from decode lines. Returns (bytes, [names])."""
+def strip_kernel_suffix(stderr, q4_names=None):
+    """Remove ", kernel=<name>[, q4=<name>]" from decode lines. Returns
+    (bytes, [names]); the Q4 kernel names are appended to q4_names (None for a
+    line without the q4 part)."""
     names = []
 
     def sub(m):
         names.append(m.group(2).decode())
+        if q4_names is not None:
+            q4_names.append(m.group(3).decode() if m.group(3) else None)
         return m.group(1)
     return KERNEL_SUFFIX_RE.sub(sub, stderr), names
 
@@ -308,6 +314,12 @@ BIG_MODELS = [f"synth-{s}-v{v}.asmbin" for s in ("s4", "s5") for v in (1, 2)]
 SHAPE_ERRORS = ("truncated", "untied", "no_qknorm", "ht_mask", "zero_layers", "layers_256", "dim_not_32",
                 "head_dim_48", "gqa_3_2", "row_16416", "q_dim_16448", "vocab_small", "eos_past_vocab",
                 "stride_small", "norm_outside", "layers_outside")
+# .asmbin v3 with 4-bit weights (gen_synth_model.py Q4_MODELS): Q4_0 / Q4_K
+# projections, all or some groups, Q8_0 or Q4_0 embedding. Case names start
+# with "q4-" (selectable with E2E='^q4-|^tdet-q4|^err-q4').
+Q4_MODEL_NAMES = ("q0-q40e", "q1-q4k", "q1-q4ke", "q1-mixk", "q2-q40", "q2-mix0")
+Q4_ERRORS = ("nofp16", "mask_qkv", "mask_gate_up", "q4k_rows_64", "q4_0_rows_32", "q4_embed_dim_32",
+             "stride_small", "read_as_q8", "truncated")
 LONG_MODEL = "long_ctx.asmbin"   # synth-s3-v2 with max_seq 8448 (gen_synth_model.py)
 
 LONG_EN = ("The quick brown fox jumps over the lazy dog while the assistant explains how attention "
@@ -565,6 +577,52 @@ def build_matrix():
         add(f"tdet-s5-greedy-t{t}", ["-m", "synth-s5-v2.asmbin", "-p", "Hi", "-n", "4", "--dump-logits", "@DUMP@",
                                      "--print-tokens", "-t", str(t)], group="s5-greedy",
             timeout_scale=2 if t >= 8 else 1)
+
+    # --- Q4 weights (.asmbin v3). Added after every older case: the order of
+    # the older cases, and so their recordings, stay as they were. ---
+    for name in Q4_MODEL_NAMES:
+        m = f"synth-{name}.asmbin"
+        add(f"q4-{name}-greedy-default-prompt", ["-m", m, "-n", "24", "-t", "1", "--print-tokens"])
+        add(f"q4-{name}-sample-t0.8-p0.9-seed7", ["-m", m, "-p", "Write a short poem about the sea.", "-n", "24",
+                                                  "-t", "2", "--temp", "0.8", "--topp", "0.9", "--seed", "7",
+                                                  "--print-tokens"])
+        add(f"q4-{name}-dump-logits", ["-m", m, "-p", "The capital of France is", "-n", "6", "-t", "3",
+                                       "--dump-logits", "@DUMP@"])
+        add(f"q4-{name}-dump-logits-long", ["-m", m, "-p", LONG_EN * 2, "-n", "2", "-t", "1",
+                                            "--dump-logits", "@DUMP@", "--print-tokens"])
+        add(f"q4-{name}-chat-3turns-clear", ["-m", m, "--chat", "-n", "12", "-t", "2"],
+            stdin="Hello there\nWhat is 2+2?\n/clear\nCafé ünïcode 日本語 😀\n")
+        add(f"q4-{name}-tokens-dump-all", ["-m", m, "--raw", "--tokens", "9707,17,42,151645,198,271,5", "-n", "3",
+                                           "-t", "2", "--dump-all-logits", "@DUMP@", "--print-tokens"])
+    for name in Q4_ERRORS:
+        add(f"err-q4-{name}", ["-m", f"bad_q4_{name}.asmbin", "-n", "4", "-t", "1"])
+    # --dump-all-logits on Q8 models: every prompt position, file rewritten per chat turn
+    add("s1v2-dump-all-logits", ["-m", s1b, "-p", "The capital of France is", "-n", "3", "-t", "2",
+                                 "--dump-all-logits", "@DUMP@", "--print-tokens"])
+    add("s3v1-dump-all-logits-chat", ["-m", s3, "--chat", "-n", "3", "-t", "1", "--dump-all-logits", "@DUMP@"],
+        stdin="one\ntwo words\n")
+    add("dump-all-logits-unwritable-path", ["-m", s1, "-n", "3", "-t", "1", "--dump-all-logits",
+                                            "/nonexistent-e2e-dir/all.bin"])
+    add("usage-missing-value--dump-all-logits", ["-m", s1, "--dump-all-logits"])
+    # thread determinism on Q4 models
+    for name, kinds in (("q1-q4k", ("greedy", "sample", "chat")), ("q2-q40", ("greedy", "sample")),
+                        ("q1-q4ke", ("greedy",)), ("q2-mix0", ("greedy",)), ("q1-mixk", ("greedy",)),
+                        ("q0-q40e", ("greedy",))):
+        m = f"synth-{name}.asmbin"
+        for kind in kinds:
+            if kind == "greedy":
+                args, stdin, pause = ["-m", m, "-p", "The capital of France is", "-n", "6", "--dump-logits",
+                                      "@DUMP@", "--print-tokens"], None, 0
+            elif kind == "sample":
+                args, stdin, pause = ["-m", m, "-p", "Write a short poem about the sea.", "-n", "6", "--temp",
+                                      "0.8", "--topp", "0.9", "--seed", "11", "--print-tokens"], None, 0
+            else:
+                args, stdin, pause = ["-m", m, "--chat", "-n", "5", "--print-tokens"], \
+                    "Hello there\n/clear\nCafé 日本語\n", 0.25
+            threads = TDET_THREADS if (name, kind) in (("q1-q4k", "greedy"), ("q2-q40", "greedy")) else (1, 3, 8)
+            for t in threads:
+                add(f"tdet-q4-{name}-{kind}-t{t}", args + ["-t", str(t)], stdin=stdin, stdin_pause=pause,
+                    group=f"q4-{name}-{kind}", timeout_scale=2 if t >= 8 else 1)
     return cases
 
 
@@ -584,7 +642,7 @@ Q35_ERRORS = ("truncated", "untied", "no_qknorm", "ht_mask", "zero_layers", "lay
               "head_dim_48", "gqa_3_2", "row_16416", "q_dim_16448", "rot_24", "rot_over_head_dim",
               "eos_past_vocab", "limit_past_vocab", "tok_past_vocab", "table_outside", "layer_type_2",
               "lin_heads_differ", "lin_heads_33", "lin_dim_64", "conv_k_3", "slot_missing", "slot_outside",
-              "embed_outside", "norm_outside", "version_9")
+              "embed_outside", "norm_outside", "version_9", "q4_flags")
 Q35_TDET_THREADS = (1, 2, 3, 5, 8, 16)
 
 

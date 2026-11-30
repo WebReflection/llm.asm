@@ -34,6 +34,7 @@ OP = dict(expf8=1, expf1=2, sincos64=3, sincosf=4, log64=5, exp64=6,
           initrope=7, ropecs=8, ropeapply=9, rms=10, softmax=11, silu=12,
           vecadd=13, argmax=14, sample=15, setfp16=16, quant=17, dequant=18,
           matmul=19, dot=20, saxpy=21, sigmul=22, scalef=23, conv4=24, dnhead=25,
+          quant4=26, dequant4=27, matmul4=28,
           strlen=30, streq=31, parseu64=32, parsef32=33, writeu64=34,
           writef64=35, writecstr=36, file=37, contract=50)
 
@@ -675,6 +676,160 @@ def k_matmul_q8_0_range(rng):
     return recs
 
 
+# ----------------------------------------------------------------------------
+# Q4 weights (.asmbin v3). New groups go at the END of KERNELS: every group is
+# seeded by its index there, so the vectors of the older groups do not change.
+# ----------------------------------------------------------------------------
+def k_quantize_x_q4(rng):
+    """quantize_x_q8_0 with its Q4 side output q8_xsum (xs * block sum)."""
+    recs = []
+    for i in range(300):
+        K = int(rng.choice([64, 128, 192, 256, 1024, 2048, 3072, 64 * int(rng.integers(1, 32))]))
+        if i == 0:
+            K = 16384
+        mode = i % 5
+        if mode == 0:
+            x = anybits32(rng, K)
+        elif mode == 1:
+            x = quant_block_edges(rng, K)
+        elif mode == 2:
+            x = mixed32(rng, K, float(rng.choice([1e-3, 1.0, 100.0])))
+        elif mode == 3:
+            x = denormals32(rng, K)
+            x[rng.integers(0, 3, size=K) == 0] = 0.0
+        else:
+            x = (rng.standard_normal(K) * 1.5).astype(np.float32)
+        if i % 7 == 3:                      # blocks whose codes sum to 0, some with an inf scale
+            for b in range(0, K // 32, 3):
+                v = np.float32(rng.choice([1.0, 3e38, np.inf, 1e-40]))
+                x[b * 32:(b + 1) * 32] = np.tile(np.array([v, -v], dtype=np.float32), 16)
+        r = Rec(OP["quant4"], f"quantize4 K={K} mode={mode} case={i}")
+        r.args[0] = r.add(x.tobytes())
+        r.args[1] = K
+        r.out_new(K + K // 8 + K // 8)
+        recs.append(r)
+    return recs
+
+
+def q4_scales_f16(rng, n, edge):
+    """fp16 block scales as uint16 bits: small, either sign (the exporter's
+    RMSE search yields negative d); edge: any finite half."""
+    if edge:
+        return finite_f16_bits(rng, n)
+    s = (rng.standard_normal(n) * 0.01).astype(np.float16)
+    s[rng.integers(0, 16, size=n) == 0] = 0.0
+    return s.view(np.uint16)
+
+
+def make_weights_q4_0(rng, M, K, edge=False):
+    """M rows of Q4_0: K/2 packed bytes (every nibble value), K/32 fp16 scales."""
+    packed = rng.integers(0, 256, size=(M, K // 2), dtype=np.uint8)
+    kind = int(rng.integers(0, 6))
+    if kind == 0:                           # codes clustered around 8 (small weights)
+        c = np.clip(np.rint(rng.standard_normal((M, K)) * 2.5 + 8), 0, 15).astype(np.uint8).reshape(M, K // 64, 2, 32)
+        packed = (c[:, :, 0, :] | (c[:, :, 1, :] << 4)).reshape(M, K // 2)
+    elif kind == 1:                         # extremes only: codes 0 and 15
+        packed = rng.choice(np.array([0x00, 0x0F, 0xF0, 0xFF], dtype=np.uint8), size=(M, K // 2))
+    s = q4_scales_f16(rng, M * (K // 32), edge).reshape(M, K // 32)
+    return np.concatenate([packed, s.astype("<u2").view(np.uint8).reshape(M, K // 16)], axis=1).tobytes()
+
+
+def make_weights_q4k(rng, M, K, edge=False):
+    """M rows of Q4_K (asm layout): K/2 packed bytes, K/256 x 16-byte headers
+    (fp16 d, fp16 dmin, 8 scale/min nibble bytes, u32 high bits)."""
+    nsb = K // 256
+    packed = rng.integers(0, 256, size=(M, K // 2), dtype=np.uint8)
+    if rng.integers(0, 5) == 0:
+        packed = rng.choice(np.array([0x00, 0x0F, 0xF0, 0xFF], dtype=np.uint8), size=(M, K // 2))
+    hdr = np.zeros((M, nsb, 16), dtype=np.uint8)
+    if edge:
+        d = finite_f16_bits(rng, M * nsb * 2).reshape(M, nsb, 2)
+    else:
+        d = np.abs(rng.standard_normal((M, nsb, 2)) * 0.002).astype(np.float16)
+        d[rng.integers(0, 12, size=(M, nsb, 2)) == 0] = 0.0
+        d = d.view(np.uint16)
+    hdr[:, :, 0:4] = d.astype("<u2").view(np.uint8).reshape(M, nsb, 4)
+    hdr[:, :, 4:16] = rng.integers(0, 256, size=(M, nsb, 12), dtype=np.uint8)
+    kind = int(rng.integers(0, 6))
+    if kind == 0:                           # every 6-bit scale and min at 63
+        hdr[:, :, 4:16] = 0xFF
+    elif kind == 1:                         # zero mins
+        hdr[:, :, 4:12] &= 0x0F
+        hdr[:, :, 14:16] = 0
+    return np.concatenate([packed, hdr.reshape(M, nsb * 16)], axis=1).tobytes()
+
+
+def k_dequant_row_q4_0(rng):
+    recs = []
+    for i in range(300):
+        K = int(rng.choice([64, 128, 192, 256, 1024, 2560, 64 * int(rng.integers(1, 48))]))
+        row = make_weights_q4_0(rng, 1, K, edge=bool(i % 2))
+        r = Rec(OP["dequant4"], f"dequant4 K={K} case={i}")
+        r.args[0] = r.add(row)
+        r.args[1] = K
+        r.out_new(K * 4)
+        recs.append(r)
+    return recs
+
+
+def q4_matmul_cases(rng, wtype, Ks, make):
+    recs = []
+    i = 0
+    name = "q4_0" if wtype == 1 else "q4_k"
+    for K in Ks:
+        reps = 40 if K <= 512 else (24 if K <= 3072 else 10)
+        for _ in range(reps):
+            M = int(rng.integers(1, 25 if K <= 1024 else 9))
+            choice = int(rng.choice([0, 0, 0, 1, 1, 2, 3, 4, 5, 5]))
+            if choice == 0:
+                r0, r1 = 0, M
+            elif choice == 1:
+                r0 = int(rng.integers(0, M)); r1 = int(rng.integers(r0, M + 1))
+            elif choice == 2:
+                r0 = int(rng.integers(0, M)); r1 = r0 + 1
+            elif choice == 3:
+                r0 = r1 = int(rng.integers(0, M + 1))                   # empty
+            elif choice == 4:
+                r1 = int(rng.integers(0, M)); r0 = int(rng.integers(r1 + 1, M + 1))  # r0 > r1: no-op
+            else:
+                r0 = int(rng.integers(0, M)); r1 = M
+            xmode = int(rng.choice([0, 0, 0, 0, 1, 1, 1, 2, 2, 3]))
+            if xmode == 0:
+                x = (rng.standard_normal(K) * float(rng.choice([0.01, 1.5, 100.0]))).astype(np.float32)
+            elif xmode == 1:
+                x = mixed32(rng, K, float(rng.choice([1e-3, 1.0, 100.0])), big=False)
+            elif xmode == 2:
+                x = quant_block_edges(rng, K)
+            else:
+                x = mixed32(rng, K, 1e30)
+            edge = bool(rng.integers(0, 4) == 0)
+            W = make(rng, M, K, edge)
+            r = Rec(OP["matmul4"], f"matmul {name} K={K} M={M} rows=[{r0},{r1}) xmode={xmode} "
+                                   f"edge_scales={int(edge)} case={i}")
+            r.args[:6] = [wtype, r.add(W), r.add(x.tobytes()), K, r0, r1]
+            r.out_new(M * 4, fill=b"\xA5\xA5\xA5\x7F")
+            recs.append(r)
+            i += 1
+    K, M = 16384, 3                                                 # Q8_MAX_K
+    x = (rng.standard_normal(K) * 1.5).astype(np.float32)
+    r = Rec(OP["matmul4"], f"matmul {name} K={K} M={M} rows=[0,{M})")
+    r.args[:6] = [wtype, r.add(make(rng, M, K, False)), r.add(x.tobytes()), K, 0, M]
+    r.out_new(M * 4, fill=b"\xA5\xA5\xA5\x7F")
+    recs.append(r)
+    return recs
+
+
+def k_matmul_q4_0_range(rng):
+    # multiples of 64, with and without the 64-weight tail; Qwen3 row lengths
+    Ks = [64, 128, 192, 256, 320, 448, 512, 1024, 1088, 2048, 3072, 2560, 4096, 6144, 9728]
+    return q4_matmul_cases(rng, 1, Ks, make_weights_q4_0)
+
+
+def k_matmul_q4k_range(rng):
+    Ks = [256, 512, 768, 1024, 1280, 2048, 3072, 2560, 4096, 6144, 9728]
+    return q4_matmul_cases(rng, 2, Ks, make_weights_q4k)
+
+
 def k_dot_f32_avx2(rng):
     recs = []
     for i in range(500):
@@ -840,6 +995,10 @@ KERNELS = [
     ("scale_f32_avx2", k_scale_f32_avx2, "records"),
     ("conv4_step_avx2", k_conv4_step_avx2, "records"),
     ("deltanet_head_avx2", k_deltanet_head_avx2, "records"),
+    ("quantize_x_q4", k_quantize_x_q4, "records"),
+    ("dequant_row_q4_0", k_dequant_row_q4_0, "records"),
+    ("matmul_q4_0_range", k_matmul_q4_0_range, "records"),
+    ("matmul_q4k_range", k_matmul_q4k_range, "records"),
 ]
 
 

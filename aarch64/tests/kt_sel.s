@@ -5,7 +5,8 @@
 // (--defsym KT_KERNEL=<id>, ids in q8sel.inc), including the il16sdot /
 // il8mmla interleaved kernels (unregistered matrices are repacked per call).
 // HWCAP2 comes from the auxiliary vector, so il8mmla fails cleanly (exit 7)
-// on a CPU without i8mm instead of running smmla.
+// on a CPU without i8mm instead of running smmla. --defsym KT_Q4KERNEL=<id>
+// does the same for the Q4 kernel (q4il repacks unregistered matrices per call).
 // ============================================================================
 
         .arch   armv8.2-a
@@ -43,6 +44,11 @@ q8_test_setup:
         mov     x1, #KT_KERNEL
         bl      q8_kernel_test
         cbnz    x0, 4f
+        .ifdef  KT_Q4KERNEL                     // Q4 kernel id (q8sel.inc), same way
+        mov     x0, #KT_Q4KERNEL
+        bl      q4_kernel_test
+        cbnz    x0, 4f
+        .endif
         ldp     x29, x30, [sp], #16
         ret
 4:

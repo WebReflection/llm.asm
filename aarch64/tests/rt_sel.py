@@ -13,6 +13,11 @@ Q8_RTSEL=1, q8sel.inc). Python 3 stdlib only.
       That suffix must be present on exactly as many lines as the V19 stderr
       has decode lines, and name K (or one single name for the startup choice).
 
+      A kernel written "q4:K" forces the Q4 kernel instead ("--q4-kernel K";
+      the Q8 kernel is then the startup choice). On a model with Q4 tensors
+      every decode line must also end with ", q4=<name>" (K when forced), on
+      any other model it must not.
+
       --rt-args "..." adds arguments to every rt engine run (e.g.
       "--numa-interleave=1": the same comparison with the NUMA weight copy).
 
@@ -20,7 +25,8 @@ Q8_RTSEL=1, q8sel.inc). Python 3 stdlib only.
       The selection table through the --midr test hook (MIDR_EL1 value given
       on the command line instead of sysfs) at several thread counts, the
       i8mm fallback and the error paths (unknown name, il8mmla without i8mm,
-      --kernel on a build without run-time selection).
+      --kernel on a build without run-time selection). With --q4-model M4 the
+      Q4 column of the table, --q4-kernel and its error paths as well.
 
   rt_sel.py numa --rt BIN --model M [--run R] [--exact BIN]
       The NUMA weight copy: whether it is made (peak RSS of the process grows
@@ -48,6 +54,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import e2e  # noqa: E402
 
 KERNELS = ["r1legacy", "r1none", "r2pf512", "il16sdot", "il8mmla"]
+Q4_KERNELS = ["q4r1", "q4il"]
 NUMA_MIN_THREADS = 3    # q8sel.inc Q8_NUMA_MIN_THREADS
 KSUFFIX_RE = e2e.KERNEL_SUFFIX_RE
 DECODE_RE = re.compile(rb"\[asm-llm\] decode : ")
@@ -70,24 +77,37 @@ def cmd_e2e(a):
         ea = e2e.mask_timing(ra["stderr"])[0]
         n_dec = len(DECODE_RE.findall(ra["stderr"]))
         out = []
+        # the model that runs is the last -m (models with Q4 tensors: synth-q*,
+        # except the Qwen3.5 fixtures synth-q*-v3*)
+        ms = [c["args"][i + 1] for i, x in enumerate(c["args"][:-1]) if x == "-m"]
+        is_q4 = bool(ms) and ms[-1].startswith("synth-q") and "-v3" not in ms[-1]
         for k in kernels:
             ck = dict(c)
-            ck["args"] = a.rt_args.split() + (["--kernel", k] if k else []) + list(c["args"])
+            q4k = k[3:] if k and k.startswith("q4:") else None
+            force = ["--q4-kernel", q4k] if q4k else (["--kernel", k] if k else [])
+            ck["args"] = a.rt_args.split() + force + list(c["args"])
             rb = e2e.run_case(ck, a.rt, a.run, models_dir, a.timeout)
             bad = []
             if ra["rc"] != rb["rc"]:
                 bad.append(f"rc {ra['rc']} != {rb['rc']}")
             if ra["stdout"] != rb["stdout"]:
                 bad.append(f"stdout differs at byte {e2e.first_diff(ra['stdout'], rb['stdout'])}")
-            eb, names = strip_kernel(e2e.mask_timing(rb["stderr"])[0])
+            q4n = []
+            eb, names = strip_kernel(e2e.mask_timing(rb["stderr"])[0], q4n)
             if ea != eb:
                 bad.append(f"stderr differs at byte {e2e.first_diff(ea, eb)}")
             if len(names) != n_dec:
                 bad.append(f"{len(names)} kernel suffixes for {n_dec} decode lines")
-            if k and any(n != k for n in names):
+            if k and not q4k and any(n != k for n in names):
                 bad.append(f"kernel names {sorted(set(names))} != {k}")
-            if not k and len(set(names)) > 1:
+            if (not k or q4k) and len(set(names)) > 1:
                 bad.append(f"startup choice changed within a run: {sorted(set(names))}")
+            if any((n is not None) != is_q4 for n in q4n):
+                bad.append(f"q4 kernel suffix {'missing' if is_q4 else 'printed for a model without Q4 tensors'}")
+            if q4k and any(n not in (None, q4k) for n in q4n):
+                bad.append(f"q4 kernel names {sorted(set(map(str, q4n)))} != {q4k}")
+            if len(set(q4n)) > 1:
+                bad.append(f"q4 kernel changed within a run: {sorted(set(map(str, q4n)))}")
             if ra["files"] != rb["files"]:
                 bad.append("dump files differ")
             out.append((k or "auto", names[0] if names else None, bad))
@@ -112,6 +132,8 @@ def cmd_e2e(a):
     rc = 0
     for k in fails:
         what = f"--kernel {k}" if k != "auto" else f"no --kernel (chose {', '.join(sorted(auto_names)) or '-'})"
+        if k.startswith("q4:"):
+            what = f"--q4-kernel {k[3:]}"
         if a.rt_args:
             what = a.rt_args + " " + what
         st = "PASS" if not fails[k] else "FAIL"
@@ -229,6 +251,47 @@ def cmd_sel(a):
               rc == 1 and not out and b"needs the default fast build" in err, err)
         rc, out, err = run(a.run, a.exact, ["-m", model, "-p", "a", "-n", "2"])
         check("exact build prints no kernel name", rc == 0 and b"kernel=" not in err, err)
+    if a.q4_model:
+        # Q4 column of the table (q8sel.inc): (MIDR, -t, Q8 kernel, Q4 kernel)
+        m4 = os.path.abspath(a.q4_model)
+
+        def chosen4(runner, binary, extra):
+            rc, _, err = run(runner, binary, ["-m", m4, "-p", "a", "-n", "2"] + extra)
+            m = KSUFFIX_RE.search(err)
+            return rc, (m.group(2).decode() if m else None), (m.group(3).decode() if m and m.group(3) else None), err
+
+        for midr, t, k8, k4 in [("0x413fd0c1", 16, "il16sdot", "q4il"), ("0x413fd0c1", 17, "r1legacy", "q4r1"),
+                                ("0x411fd401", 64, "il16sdot", "q4il"),
+                                ("0x410fd4f1", 8, "il16sdot", "q4il"), ("0x410fd4f1", 9, "il8mmla", "q4il"),
+                                ("0x410fd840", 4, "il16sdot", "q4il"), ("0x410fd840", 5, "r1none", "q4r1"),
+                                ("0x610f0220", 3, "il16sdot", "q4il"),
+                                ("0x410fd0b0", 1, "r2pf512", "q4r1"), ("0x0", 2, "r2pf512", "q4r1")]:
+            if k8 == "il8mmla" and not i8mm:
+                k8 = "il16sdot"
+            rc, g8, g4, err = chosen4(a.run, a.rt, ["--midr", midr, "-t", str(t)])
+            check(f"Q4 model, MIDR {midr} -t {t} -> {k8} + {k4} (got {g8} + {g4}, rc {rc})",
+                  rc == 0 and g8 == k8 and g4 == k4, err if rc else b"")
+        for k4 in Q4_KERNELS:
+            for extra, k8 in ((["--midr", "0x413fd0c1", "-t", "17"], "r1legacy"), (["--kernel", "il16sdot"], "il16sdot"),
+                              (["--midr", "0x0"], "r2pf512")):
+                rc, g8, g4, err = chosen4(a.run, a.rt, ["--q4-kernel", k4] + extra)
+                check(f"--q4-kernel {k4} {' '.join(extra)} -> {k8} + {k4} (got {g8} + {g4})",
+                      rc == 0 and g8 == k8 and g4 == k4, err if rc else b"")
+        rc, k, err = chosen(a.run, a.rt, model, ["--q4-kernel", "q4il"])
+        check("a model without Q4 tensors prints no q4 kernel, also with --q4-kernel",
+              rc == 0 and k is not None and b", q4=" not in err, err)
+        rc, out, err = run(a.run, a.rt, ["-m", m4, "-n", "1", "--q4-kernel", "il16sdot"])
+        check("unknown --q4-kernel name: exit 1, names listed, no stdout",
+              rc == 1 and not out and b"error: unknown --q4-kernel name; one of: q4r1 q4il\n" == err, err)
+        rc, out, err = run(a.run, a.rt, ["-m", m4, "--q4-kernel"])
+        check("--q4-kernel without a value: usage, exit 1", rc == 1 and b"Usage" in err, err)
+        if a.exact:
+            rc, out, err = run(a.run, a.exact, ["-m", m4, "-n", "1", "--q4-kernel", "q4r1"])
+            check("exact build rejects --q4-kernel: exit 1, message",
+                  rc == 1 and not out and b"--q4-kernel needs the default fast build" in err, err)
+            rc, out, err = run(a.run, a.exact, ["-m", m4, "-p", "a", "-n", "2"])
+            check("exact build prints no kernel names for a Q4 model",
+                  rc == 0 and b"kernel=" not in err and b"q4=" not in err, err)
     print(f"rt_sel sel: {len(fails)} failure(s)")
     return 1 if fails else 0
 
@@ -365,6 +428,7 @@ def main():
                    help="runner for a CPU without i8mm (e.g. 'qemu-aarch64 -cpu neoverse-n1'); "
                         "omit to skip those checks")
     s.add_argument("--exact", default="")
+    s.add_argument("--q4-model", default="", help="a model with Q4 tensors: also test the Q4 kernel selection")
     n = sp.add_parser("numa")
     n.add_argument("--rt", required=True)
     n.add_argument("--model", required=True)

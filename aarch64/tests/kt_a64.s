@@ -288,6 +288,56 @@ h_matmul:
         ldr     x5, [x19, #A5]
         CALLK   matmul_q8_0_range
         b       L_after
+// op 22: quantize, output xq (K), xs (K/8 bytes), xsum (K/8 bytes)
+h_quant4:
+        P       x0, A0
+        ldr     x1, [x19, #A1]
+        CALLK   quantize_x_q8_0
+        OUTP    x0
+        ADDR    x1, q8_xq
+        ldr     x2, [x19, #A1]
+        bl      memcpy_
+        ldr     x2, [x19, #A1]
+        OUTP    x0
+        add     x0, x0, x2
+        ADDR    x1, q8_xs
+        lsr     x2, x2, #3
+        bl      memcpy_
+        ldr     x2, [x19, #A1]
+        OUTP    x0
+        add     x0, x0, x2
+        add     x0, x0, x2, lsr #3
+        ADDR    x1, q8_xsum
+        lsr     x2, x2, #3
+        bl      memcpy_
+        b       L_after
+// op 23: dequant_row_q4_0(row = P a0, out, K = a1)
+h_dequant4:
+        P       x0, A0
+        OUTP    x1
+        ldr     x2, [x19, #A1]
+        CALLK   dequant_row_q4_0
+        b       L_after
+// op 24: Q4 matmul: a0 = wtype (1 Q4_0, 2 Q4_K), a1 = W, a2 = x, a3 = K,
+// a4 = r0, a5 = r1 (fp16 scales)
+h_matmul4:
+        mov     x0, #1
+        CALLK   matmul_set_fp16
+        P       x0, A2
+        ldr     x1, [x19, #A3]
+        CALLK   quantize_x_q8_0
+        ldr     x0, [x19, #A0]
+        CALLK   matmul_set_wq4
+        P       x0, A1
+        P       x1, A2
+        OUTP    x2
+        ldr     x3, [x19, #A3]
+        ldr     x4, [x19, #A4]
+        ldr     x5, [x19, #A5]
+        CALLK   matmul_q8_0_range
+        mov     x0, #0
+        CALLK   matmul_set_wq4
+        b       L_after
 h_dot:
         P       x0, A0
         P       x1, A1
@@ -666,7 +716,7 @@ jt:
         .quad   h_vecadd, h_argmax, h_sample, h_setfp16, h_quant, h_dequant        // 13-18
         .quad   h_matmul, h_dot, h_saxpy                                           // 19-21
         .quad   h_sigmul, h_scalef, h_conv4, h_dnhead                              // 22-25
-        .quad   L_bad, L_bad, L_bad, L_bad                                         // 26-29
+        .quad   h_quant4, h_dequant4, h_matmul4, L_bad                             // 26-29
         .quad   h_strlen, h_streq, h_parseu64, h_parsef32, h_writeu64, h_writef64  // 30-35
         .quad   h_writecstr, h_file                                                // 36-37
         .quad   L_bad, L_bad, L_bad, L_bad, L_bad, L_bad, L_bad, L_bad, L_bad, L_bad, L_bad, L_bad // 38-49

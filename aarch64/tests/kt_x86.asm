@@ -39,9 +39,10 @@ extern rmsnorm_avx2, softmax_avx2, silu_mul_avx2, vec_add_avx2, argmax_f32
 extern sample_top_p
 extern sigmoid_mul_avx2, scale_f32_avx2, conv4_step_avx2, deltanet_head_avx2   ; math.asm, -DQWEN35
 extern matmul_set_fp16, quantize_x_q8_0, dequant_row_q8_0, matmul_q8_0_range
+extern matmul_set_wq4, dequant_row_q4_0
 extern dot_f32_avx2, saxpy_f32_avx2
 ; file-local in matmul.asm; made visible only in the test copy via objcopy
-extern q8_xq, q8_xs, g_fp16_scales
+extern q8_xq, q8_xs, q8_xsum, g_fp16_scales
 
 ; P reg, field : reg = rec + [rec + field]
 %macro P 2
@@ -288,6 +289,51 @@ h_matmul:
     mov     r9, [r12 + A5]
     call    matmul_q8_0_range
     jmp     L_after
+; op 22: quantize, output xq (K), xs (K/8 bytes), xsum (K/8 bytes)
+h_quant4:
+    P       rdi, A0
+    mov     rsi, [r12 + A1]
+    call    quantize_x_q8_0
+    OUTP    rdi
+    lea     rsi, [rel q8_xq]
+    mov     rcx, [r12 + A1]
+    rep movsb
+    lea     rsi, [rel q8_xs]
+    mov     rcx, [r12 + A1]
+    shr     rcx, 3
+    rep movsb
+    lea     rsi, [rel q8_xsum]
+    mov     rcx, [r12 + A1]
+    shr     rcx, 3
+    rep movsb
+    jmp     L_after
+; op 23: dequant_row_q4_0(row = P a0, out, K = a1)
+h_dequant4:
+    P       rdi, A0
+    OUTP    rsi
+    mov     rdx, [r12 + A1]
+    call    dequant_row_q4_0
+    jmp     L_after
+; op 24: Q4 matmul: a0 = wtype (1 Q4_0, 2 Q4_K), a1 = W, a2 = x, a3 = K,
+; a4 = r0, a5 = r1 (fp16 scales)
+h_matmul4:
+    mov     edi, 1
+    call    matmul_set_fp16
+    P       rdi, A2
+    mov     rsi, [r12 + A3]
+    call    quantize_x_q8_0
+    mov     rdi, [r12 + A0]
+    call    matmul_set_wq4
+    P       rdi, A1
+    P       rsi, A2
+    OUTP    rdx
+    mov     rcx, [r12 + A3]
+    mov     r8, [r12 + A4]
+    mov     r9, [r12 + A5]
+    call    matmul_q8_0_range
+    xor     edi, edi
+    call    matmul_set_wq4
+    jmp     L_after
 h_dot:
     P       rdi, A0
     P       rsi, A1
@@ -425,7 +471,7 @@ jt:
     dq h_vecadd, h_argmax, h_sample, h_setfp16, h_quant, h_dequant          ; 13-18
     dq h_matmul, h_dot, h_saxpy                                             ; 19-21
     dq h_sigmul, h_scalef, h_conv4, h_dnhead                                ; 22-25
-    dq bad_ent, bad_ent, bad_ent, bad_ent                                   ; 26-29
+    dq h_quant4, h_dequant4, h_matmul4, bad_ent                             ; 26-29
     dq h_strlen, h_streq, h_parseu64, h_parsef32, h_writeu64, h_writef64    ; 30-35
     dq h_writecstr, h_file                                                  ; 36-37
 NOPS equ ($ - jt) / 8

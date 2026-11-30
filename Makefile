@@ -379,10 +379,12 @@ A64_XDIR    := $(A64_BUILD)/exact
 A64_FDIR    := $(A64_BUILD)/fast
 A64_VDIR    := $(A64_BUILD)/var
 A64_RDIR    := $(A64_BUILD)/rt
-A64_MM_DEPS := $(A64_DIR)/matmul.s $(A64_DIR)/q8il.inc $(A64_DIR)/q8sel.inc $(A64_DIR)/constants.inc
+A64_MM_DEPS := $(A64_DIR)/matmul.s $(A64_DIR)/q8il.inc $(A64_DIR)/q8sel.inc $(A64_DIR)/q4.inc \
+               $(A64_DIR)/q4il.inc $(A64_DIR)/constants.inc
 Q8_FAST_DEFSYM := $(if $(filter rt,$(Q8_VARIANT)),--defsym Q8_RTSEL=1,--defsym Q8_VARIANT=$(Q8_VARIANT))
 # objcopy makes matmul's file-local shared state visible to the test drivers only
-KT_GLOBALS  := --globalize-symbol=q8_xq --globalize-symbol=q8_xs --globalize-symbol=g_fp16_scales
+KT_GLOBALS  := --globalize-symbol=q8_xq --globalize-symbol=q8_xs --globalize-symbol=g_fp16_scales \
+               --globalize-symbol=q8_xsum
 
 $(A64_XDIR) $(A64_FDIR) $(A64_VDIR) $(A64_RDIR):
 	mkdir -p $@
@@ -496,10 +498,27 @@ $(A64_RDIR)/kt_a64-%: $(A64_BUILD)/kt_a64.o $(A64_RDIR)/kt_sel-%.o $(A64_BUILD)/
 
 .PRECIOUS: $(A64_RDIR)/kt_sel-%.o
 
+# The same for the Q4 kernels (ids of q8sel.inc); the Q8 kernel stays r2pf512.
+Q4_KERNELS := q4r1 q4il
+Q4_KID_q4r1 := 0
+Q4_KID_q4il := 1
+
+$(A64_RDIR)/kt_selq4-%.o: $(A64_DIR)/tests/kt_sel.s $(A64_DIR)/constants.inc | $(A64_RDIR)
+	$(A64_AS) $(A64_ASFLAGS) --defsym KT_KERNEL=2 --defsym KT_Q4KERNEL=$(Q4_KID_$*) $< -o $@
+
+$(A64_RDIR)/kt_a64-q4%: $(A64_BUILD)/kt_a64.o $(A64_RDIR)/kt_selq4-q4%.o $(A64_BUILD)/syscalls.o $(A64_BUILD)/math.o $(A64_RDIR)/matmul_t.o
+	$(A64_LD) $(A64_LDFLAGS) $^ -o $@
+
+.PRECIOUS: $(A64_RDIR)/kt_selq4-%.o
+
 $(A64_VDIR)/q8_bench-v%: $(A64_BUILD)/q8_bench.o $(A64_BUILD)/syscalls.o $(A64_VDIR)/matmul-v%.o
 	$(A64_LD) $(A64_LDFLAGS) $^ -o $@
 
 $(A64_VDIR)/q8_bench-exact: $(A64_BUILD)/q8_bench.o $(A64_BUILD)/syscalls.o $(A64_XDIR)/matmul.o | $(A64_VDIR)
+	$(A64_LD) $(A64_LDFLAGS) $^ -o $@
+
+# q8_bench on the run-time selection build: the Q4 kernels by name (q4r1, q4il)
+$(A64_RDIR)/q8_bench: $(A64_BUILD)/q8_bench.o $(A64_BUILD)/syscalls.o $(A64_RDIR)/matmul.o
 	$(A64_LD) $(A64_LDFLAGS) $^ -o $@
 
 $(A64_VDIR)/kt_a64-v%: $(A64_BUILD)/kt_a64.o $(A64_BUILD)/syscalls.o $(A64_BUILD)/math.o $(A64_VDIR)/matmul_t-v%.o
@@ -513,7 +532,7 @@ $(A64_TESTMATH): $(A64_BUILD)/test_math.o $(A64_OBJS)
 
 a64-objs: $(A64_OBJS)
 a64-variants: $(A64_VAR_LLM) $(A64_VAR_BENCH) $(A64_VAR_KT)
-q8-bench-a64: $(A64_VAR_BENCH)
+q8-bench-a64: $(A64_VAR_BENCH) $(A64_RDIR)/q8_bench
 
 # Tunable kernel (Q8_VARIANT=0, knobs in matmul.s "Tunable build"); several
 # names coexist, only matmul.o is per name:
@@ -1061,7 +1080,8 @@ test-rt-e2e-a64: $(A64_RDIR)/asm-llm $(A64_VDIR)/asm-llm-v19 $(GOLDEN_E2E_DEP)
 
 test-rt-sel-a64: $(A64_RDIR)/asm-llm $(A64_EXACT_TARGET) $(GOLDEN_E2E_DEP)
 	$(PYTHON) $(RT_SEL_PY) sel --rt $(A64_RDIR)/asm-llm --exact $(A64_EXACT_TARGET) \
-		--model $(GOLDEN_E2E)/models/synth-s3-v2.asmbin --run "$(A64_RUN)" \
+		--model $(GOLDEN_E2E)/models/synth-s3-v2.asmbin --q4-model $(GOLDEN_E2E)/models/synth-q0-q40e.asmbin \
+		--run "$(A64_RUN)" \
 		$(if $(strip $(RT_RUN_NOI8MM)),--run-noi8mm "$(RT_RUN_NOI8MM)")
 
 test-rt-a64: test-rt-sel-a64 test-rt-kernels-a64 test-rt-e2e-a64
@@ -1097,6 +1117,118 @@ test-rt-plant-a64: $(A64_BUILD)/kt_a64.o $(A64_COMMON_OBJS) $(A64_KT) $(A64_VDIR
 	grep '^PASS\|^FAIL' $$d/e2e.log | sed 's/^/   /'; \
 	test "$$(grep -c '^FAIL' $$d/e2e.log)" = 1; grep -q '^FAIL  --kernel il16sdot' $$d/e2e.log; \
 	echo "test-rt-plant-a64: the planted il16sdot bug is caught by both tests, the other kernels pass"
+
+# --- 7a. Q4 weights (.asmbin v3: Q4_0, Q4_K; q4.inc, q4il.inc) ----------------
+# The exact Q4 kernels and the loader are covered by the golden suites above:
+# test-kernels-a64 (groups quantize_x_q4, dequant_row_q4_0, matmul_q4_0_range,
+# matmul_q4k_range) and test-e2e-a64 (cases q4-*, tdet-q4-*, err-q4-*); the
+# fast build against exact by test-fast-e2e-a64 (same cases). Here:
+#   test-q4-kernels-a64  fast Q4 kernels (plain, and q4r1 / q4il of the
+#                        run-time selection build) on the golden Q4 inputs
+#                        and on random matrices: identical bytes, row
+#                        independence, derived bound vs exact
+#   test-q4-e2e-a64      the Q4 e2e cases with --q4-kernel <each>, without
+#                        and with the NUMA copy, identical to the V19 engine;
+#                        the worker's Q4 group with --q4-kernel q4il
+#   test-q4-rss-a64      file pages of copied Q4 matrices are released
+#   test-q4-plant-a64    planted bugs in the exact Q4_K kernel, the q4il
+#                        kernel and the Q4_K repack are each caught
+Q4_PY         := $(A64_DIR)/tests/fast_q4_kernels.py
+Q4_E2E_FILTER ?= ^q4-|^tdet-q4
+Q4_KT_FAST    := --kt plain-v19:$(A64_VDIR)/kt_a64-v19 --kt plain-v2:$(A64_VDIR)/kt_a64-v2 \
+                 $(foreach k,$(Q4_KERNELS),--kt rt-$(k):$(A64_RDIR)/kt_a64-$(k))
+.PHONY: test-q4-a64 test-q4-kernels-a64 test-q4-e2e-a64 test-q4-rss-a64 test-q4-plant-a64
+
+test-q4-kernels-a64: $(A64_KT) $(A64_VDIR)/kt_a64-v19 $(A64_VDIR)/kt_a64-v2 \
+                     $(foreach k,$(Q4_KERNELS),$(A64_RDIR)/kt_a64-$(k)) $(GOLDEN_DEP)
+	$(PYTHON) $(Q4_PY) --exact-kt $(A64_KT) $(Q4_KT_FAST) --a64-run "$(A64_RUN)" --golden $(GOLDEN)
+
+test-q4-e2e-a64: $(A64_RDIR)/asm-llm $(A64_VDIR)/asm-llm-v19 $(GOLDEN_E2E_DEP)
+	$(PYTHON) $(RT_SEL_PY) e2e --rt $(A64_RDIR)/asm-llm --v19 $(A64_VDIR)/asm-llm-v19 \
+		--kernels "$(foreach k,$(Q4_KERNELS),q4:$(k))" --run "$(A64_RUN)" --golden $(GOLDEN_E2E) \
+		--filter '$(if $(E2E),$(E2E),$(Q4_E2E_FILTER))' --timeout $(E2E_TIMEOUT) $(if $(E2E_JOBS),-j $(E2E_JOBS))
+	$(PYTHON) $(RT_SEL_PY) e2e --rt $(A64_RDIR)/asm-llm --v19 $(A64_VDIR)/asm-llm-v19 --rt-args="--numa-interleave=1" \
+		--kernels "$(foreach k,$(Q4_KERNELS),q4:$(k))" --run "$(A64_RUN)" --golden $(GOLDEN_E2E) \
+		--filter '$(if $(E2E),$(E2E),$(Q4_E2E_FILTER))' --timeout $(E2E_TIMEOUT) $(if $(E2E_JOBS),-j $(E2E_JOBS))
+	$(PYTHON) $(A64_DIR)/tests/worker_test.py --bin $(A64_RDIR)/asm-llm --models $(GOLDEN_E2E)/models \
+		--run "$(A64_RUN)" --group q4 --engine-args "--q4-kernel q4il --kernel il16sdot"
+
+test-q4-a64: test-q4-kernels-a64 test-q4-e2e-a64 test-q4-rss-a64
+
+# Planted bugs, each in a copy of the sources (build/a64/q4plant/<name>):
+#   exact-q4k   exact Q4_K kernel subtracts the wrong half of the min term:
+#               the golden kernel test must fail for matmul_q4k_range only and
+#               the exact e2e run for a Q4_K model only
+#   q4il        q4il kernel: one sdot reads the wrong activation half: the
+#               fast Q4 kernel test must fail for rt-q4il only, the e2e run
+#               for --q4-kernel q4il only
+#   q4k-repack  Q4_K repack takes a min's high bits from the wrong place: as
+#               q4il, visible only through Q4_K matrices
+Q4_PLANT_X_OLD  := fsub    v17.4s, v17.4s, v25.4s
+Q4_PLANT_X_NEW  := fsub    v17.4s, v17.4s, v24.4s
+Q4_PLANT_IL_OLD := sdot    v\\uhi\\().4s, v5.16b, v3.16b
+Q4_PLANT_IL_NEW := sdot    v\\uhi\\().4s, v5.16b, v2.16b
+Q4_PLANT_RP_OLD := ubfx    w11, w20, \#18, \#2
+Q4_PLANT_RP_NEW := ubfx    w11, w20, \#16, \#2
+Q4_PLANT_SRCS   := matmul.s q8il.inc q8sel.inc q4.inc q4il.inc
+test-q4-plant-a64: $(A64_BUILD)/kt_a64.o $(A64_COMMON_OBJS) $(A64_KT) $(A64_TESTMATH) $(A64_VDIR)/kt_a64-v19 \
+                   $(A64_VDIR)/kt_a64-v2 $(A64_VDIR)/asm-llm-v19 $(foreach k,$(Q4_KERNELS),$(A64_RDIR)/kt_selq4-$(k).o) \
+                   $(GOLDEN_DEP) $(GOLDEN_E2E_DEP)
+	@set -e; d=$(A64_BUILD)/q4plant/exact-q4k; rm -rf $(A64_BUILD)/q4plant; mkdir -p $$d; \
+	for f in $(Q4_PLANT_SRCS); do cp $(A64_DIR)/$$f $$d/; done; \
+	test "$$(grep -c '$(Q4_PLANT_X_OLD)' $(A64_DIR)/q4.inc)" = 1; \
+	sed 's/$(Q4_PLANT_X_OLD)/$(Q4_PLANT_X_NEW)/' $(A64_DIR)/q4.inc > $$d/q4.inc; \
+	$(A64_AS) $(A64_MARCH) -I$$d -I$(A64_DIR) --defsym A64_EXACT=1 $$d/matmul.s -o $$d/matmul.o; \
+	$(A64_OBJCOPY) $(KT_GLOBALS) $$d/matmul.o $$d/matmul_t.o; \
+	$(A64_LD) $(A64_LDFLAGS) $(A64_BUILD)/kt_a64.o $(A64_BUILD)/syscalls.o $(A64_BUILD)/math.o $$d/matmul_t.o -o $$d/kt_a64; \
+	$(A64_LD) $(A64_P1_LDFLAGS) $(subst @MM@,$$d/matmul.o,$(A64_P1_TMPL)) -o $$d/asm-llm; \
+	echo "== planted: exact Q4_K kernel (golden kernel test must FAIL for matmul_q4k_range only)"; \
+	if $(PYTHON) $(A64_DIR)/tests/cmp_golden.py --a64 $$d/kt_a64 --a64-run "$(A64_RUN)" --golden $(GOLDEN) \
+		--kernel matmul_q4k_range > $$d/kt-q4k.log 2>&1; then echo "   matmul_q4k_range passed (wrong)"; exit 1; fi; \
+	echo "   matmul_q4k_range: fail"; \
+	$(PYTHON) $(A64_DIR)/tests/cmp_golden.py --a64 $$d/kt_a64 --a64-run "$(A64_RUN)" --golden $(GOLDEN) \
+		--kernel matmul_q4_0_range,matmul_q8_0_range,dequant_row_q4_0,quantize_x_q4 > $$d/kt-other.log 2>&1; \
+	echo "   matmul_q4_0_range, matmul_q8_0_range, dequant_row_q4_0, quantize_x_q4: pass"; \
+	echo "== planted: exact e2e (must FAIL on the Q4_K models only)"; \
+	if $(PYTHON) $(E2E_PY) compare --bin $$d/asm-llm --run "$(A64_RUN)" --golden $(GOLDEN_E2E) \
+		--filter '^q4-q1-q4k-dump-logits$$' --timeout $(E2E_TIMEOUT) > $$d/e2e-q4k.log 2>&1; then \
+		echo "   Q4_K case passed (wrong)"; exit 1; fi; \
+	echo "   q4-q1-q4k-dump-logits: fail"; \
+	$(PYTHON) $(E2E_PY) compare --bin $$d/asm-llm --run "$(A64_RUN)" --golden $(GOLDEN_E2E) \
+		--filter '^q4-q2-q40-dump-logits$$|^s1-v2-dump-logits$$' --timeout $(E2E_TIMEOUT) > $$d/e2e-other.log 2>&1; \
+	echo "   q4-q2-q40-dump-logits, s1-v2-dump-logits: pass"
+	@set -e; for b in q4il q4k-repack; do d=$(A64_BUILD)/q4plant/$$b; mkdir -p $$d; \
+	for f in $(Q4_PLANT_SRCS); do cp $(A64_DIR)/$$f $$d/; done; \
+	if [ $$b = q4il ]; then \
+		test "$$(grep -c '$(Q4_PLANT_IL_OLD)' $(A64_DIR)/q4il.inc)" = 1; \
+		sed 's/$(Q4_PLANT_IL_OLD)/$(Q4_PLANT_IL_NEW)/' $(A64_DIR)/q4il.inc > $$d/q4il.inc; \
+		bad="q4_0 q4_k"; kf='^tdet-q4-q2-q40-greedy-t[13]$$|^tdet-q4-q1-q4k-greedy-t[13]$$'; \
+	else \
+		test "$$(grep -c '$(Q4_PLANT_RP_OLD)' $(A64_DIR)/q4il.inc)" = 1; \
+		sed 's/$(Q4_PLANT_RP_OLD)/$(Q4_PLANT_RP_NEW)/' $(A64_DIR)/q4il.inc > $$d/q4il.inc; \
+		bad="q4_k"; kf='^tdet-q4-q1-q4k-greedy-t[13]$$'; \
+	fi; \
+	! cmp -s $(A64_DIR)/q4il.inc $$d/q4il.inc; \
+	$(A64_AS) $(A64_MARCH) -I$$d -I$(A64_DIR) --defsym A64_EXACT=0 --defsym Q8_RTSEL=1 $$d/matmul.s -o $$d/matmul.o; \
+	$(A64_OBJCOPY) $(KT_GLOBALS) $$d/matmul.o $$d/matmul_t.o; \
+	$(A64_LD) $(A64_P1_LDFLAGS) $(subst @MM@,$$d/matmul.o,$(A64_P1_TMPL)) -o $$d/asm-llm; \
+	for k in $(Q4_KERNELS); do \
+		$(A64_LD) $(A64_LDFLAGS) $(A64_BUILD)/kt_a64.o $(A64_RDIR)/kt_selq4-$$k.o $(A64_BUILD)/syscalls.o \
+			$(A64_BUILD)/math.o $$d/matmul_t.o -o $$d/kt_a64-$$k; done; \
+	echo "== planted: $$b, kernel level (must FAIL for rt-q4il only)"; \
+	for k in $(Q4_KERNELS); do \
+		if $(PYTHON) $(Q4_PY) --exact-kt $(A64_KT) --kt plain-v19:$(A64_VDIR)/kt_a64-v19 --kt rt-$$k:$$d/kt_a64-$$k \
+			--a64-run "$(A64_RUN)" --golden $(GOLDEN) > $$d/kt-$$k.log 2>&1; then r=pass; else r=fail; fi; \
+		echo "   fast Q4 kernel test rt-$$k: $$r"; \
+		if [ $$k = q4il ]; then [ $$r = fail ]; else [ $$r = pass ]; fi; done; \
+	echo "== planted: $$b, e2e (must FAIL for --q4-kernel q4il only)"; \
+	if $(PYTHON) $(RT_SEL_PY) e2e --rt $$d/asm-llm --v19 $(A64_VDIR)/asm-llm-v19 --kernels "q4:q4r1 q4:q4il" \
+		--run "$(A64_RUN)" --golden $(GOLDEN_E2E) --filter "$$kf" --timeout $(E2E_TIMEOUT) \
+		$(if $(E2E_JOBS),-j $(E2E_JOBS)) > $$d/e2e.log 2>&1; then echo "   e2e passed (wrong)"; exit 1; fi; \
+	grep '^PASS\|^FAIL' $$d/e2e.log | sed 's/^/   /'; \
+	test "$$(grep -c '^FAIL' $$d/e2e.log)" = 1; grep -q '^FAIL  --q4-kernel q4il' $$d/e2e.log; \
+	done; \
+	echo "test-q4-plant-a64: every planted Q4 bug is caught by the kernel test and the e2e test of its kernel only"
 
 # NUMA weight copy (q8sel.inc q8_numa_init, q8il.inc q8_register): forced on
 # under qemu (set_mempolicy fails there with ENOSYS; the copy is still made).
@@ -1138,6 +1270,11 @@ rss-model: $(GOLDEN_RSS)/models.json
 test-rss-a64: $(A64_RDIR)/asm-llm $(RSS_DEP)
 	$(PYTHON) $(A64_DIR)/tests/rss_test.py --bin $(A64_RDIR)/asm-llm \
 		--model $(GOLDEN_RSS)/synth-rss-v2.asmbin --run "$(A64_RUN)"
+
+# The same for a model with Q4_K layers and a Q4_0 embedding (q4il, NUMA copy).
+test-q4-rss-a64: $(A64_RDIR)/asm-llm $(RSS_DEP)
+	$(PYTHON) $(A64_DIR)/tests/rss_test.py --bin $(A64_RDIR)/asm-llm \
+		--model $(GOLDEN_RSS)/synth-rss-q4k.asmbin --q4 --run "$(A64_RUN)"
 
 # The plain kernels must read the NUMA copy: a planted bug in q8_copy_plain
 # (the second 32 bytes of every 64 copied from the first) must change the

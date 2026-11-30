@@ -4,8 +4,9 @@
   rss_test.py --bin build/a64/rt/asm-llm --model build/golden-rss/synth-rss-v2.asmbin
               [--run "qemu-aarch64 -cpu max"]
 
-When the engine copies the Q8 layer matrices (NUMA copy, --numa-interleave=1,
-or the interleaved repack of il16sdot / il8mmla) it drops the file-mapping
+When the engine copies the layer matrices (NUMA copy, --numa-interleave=1,
+or the interleaved repack of il16sdot / il8mmla, and of q4il for a model with
+Q4 layers: --q4) it drops the file-mapping
 pages lying wholly inside each copied matrix. The test starts the engine as
 a worker, waits for READY (model loaded, copies made), reads VmRSS and VmHWM
 from /proc/<pid>/status, and compares with --keep-mapped-weights (the test
@@ -32,8 +33,8 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import e2e  # noqa: E402
 
-HDR = "<4sIIIIIIIIIffIIIIQQQQQQ16s"
-FLAG_FP16 = 4
+HDR = "<4sIIIIIIIIIffIIIIQQQQQQI12s"
+FLAG_FP16, FLAG_Q4_LAYERS = 4, 8
 
 
 def align64(n):
@@ -45,21 +46,23 @@ def released_bytes(path, page):
     with open(path, "rb") as f:
         h = struct.unpack(HDR, f.read(struct.calcsize(HDR)))
     (_, ver, dim, hid, L, H, KV, hd, _, _, _, _, _, _, _, flags,
-     _, _, off_layers, stride, _, _, _) = h
-    fp16 = ver == 2 or (flags & FLAG_FP16)
-    rs = lambda K: K + (K >> 4 if fp16 else K >> 3)       # row stride
+     _, _, off_layers, stride, _, _, q4_mask, _) = h
+    fp16 = ver >= 2 or (flags & FLAG_FP16)
+    q4_mask = ((q4_mask & 0x7F) or 0x7F) if (ver == 3 and flags & FLAG_Q4_LAYERS) else 0
+    # row stride of projection i (q,k,v,o,gate,up,down): Q4 rows hold K/2 code bytes
+    rs = lambda K, i: (K >> 1 if q4_mask >> i & 1 else K) + (K >> 4 if fp16 else K >> 3)
     qd, kvd = H * hd, KV * hd
     total = 0
     for l in range(L):
         o = align64(off_layers + l * stride + 4 * (2 * dim + 2 * hd))
         ranges = []
-        ranges.append((o, (qd + 2 * kvd) * rs(dim)))       # fused q/k/v
-        o = align64(align64(align64(o + qd * rs(dim)) + kvd * rs(dim)) + kvd * rs(dim))
-        ranges.append((o, dim * rs(qd)))                   # o_proj
-        o = align64(o + dim * rs(qd))
-        ranges.append((o, 2 * hid * rs(dim)))              # gate/up
-        o = align64(align64(o + hid * rs(dim)) + hid * rs(dim))
-        ranges.append((o, dim * rs(hid)))                  # down_proj
+        ranges.append((o, (qd + 2 * kvd) * rs(dim, 0)))    # fused q/k/v
+        o = align64(align64(align64(o + qd * rs(dim, 0)) + kvd * rs(dim, 1)) + kvd * rs(dim, 2))
+        ranges.append((o, dim * rs(qd, 3)))                # o_proj
+        o = align64(o + dim * rs(qd, 3))
+        ranges.append((o, 2 * hid * rs(dim, 4)))           # gate/up
+        o = align64(align64(o + hid * rs(dim, 4)) + hid * rs(dim, 5))
+        ranges.append((o, dim * rs(hid, 6)))               # down_proj
         for start, size in ranges:
             a = -(-start // page) * page
             b = (start + size) // page * page
@@ -102,6 +105,8 @@ def main():
     ap.add_argument("--bin", required=True)
     ap.add_argument("--model", required=True)
     ap.add_argument("--run", default="")
+    ap.add_argument("--q4", action="store_true",
+                    help="the model has Q4 layers: test the Q4 kernels' copies (q4il, NUMA copy for q4r1)")
     a = ap.parse_args()
     run = shlex.split(a.run)
     page = 4096 if run else os.sysconf("SC_PAGE_SIZE")   # qemu-user: 4 KiB target pages
@@ -127,6 +132,13 @@ def main():
         copy_cases.append(["--kernel", "il8mmla", "--numa-interleave=0"])
     else:
         print("SKIP  il8mmla (CPU without i8mm)")
+    nocopy = ["--kernel", "r2pf512", "--numa-interleave=0"]
+    if a.q4:
+        # every layer matrix is Q4: its copies follow the Q4 kernel
+        copy_cases = [["--q4-kernel", "q4r1", "--numa-interleave=1"], ["--q4-kernel", "q4il", "--numa-interleave=0"],
+                      ["--q4-kernel", "q4il", "--numa-interleave=1"],
+                      ["--q4-kernel", "q4il", "--kernel", "r2pf512", "--numa-interleave=0"]]
+        nocopy = ["--kernel", "r2pf512", "--q4-kernel", "q4r1", "--numa-interleave=0"]
     for extra in copy_cases:
         rel = idle_rss(run, a.bin, a.model, extra)
         keep = idle_rss(run, a.bin, a.model, extra + ["--keep-mapped-weights"])
@@ -137,7 +149,6 @@ def main():
         check(f"{tag}: peak RSS {rel['VmHWM'] / 1e6:.1f} MB vs {keep['VmHWM'] / 1e6:.1f} MB kept "
               f"(drop {dh / 1e6:.1f} MB)", dh >= 0.5 * R)
         # the copy itself (anonymous) is still there: RSS well above the no-copy case
-    nocopy = ["--kernel", "r2pf512", "--numa-interleave=0"]
     rel = idle_rss(run, a.bin, a.model, nocopy)
     keep = idle_rss(run, a.bin, a.model, nocopy + ["--keep-mapped-weights"])
     d = keep["VmRSS"] - rel["VmRSS"]

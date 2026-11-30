@@ -121,7 +121,7 @@ def template_segments(text, think=False, model=None):
 class Worker:
     def __init__(self, cfg, model, ctx=None, threads=None):
         self.cfg = cfg
-        argv = cfg.run + [cfg.bin, "-m", model, "-t", str(threads or cfg.threads)]
+        argv = cfg.run + [cfg.bin, "-m", model, "-t", str(threads or cfg.threads)] + cfg.engine_args
         if ctx:
             argv += ["-c", str(ctx)]
         argv.append("--worker")
@@ -255,7 +255,7 @@ def ids_of(m):
 
 
 def cli(cfg, model, args, stdin=b""):
-    argv = cfg.run + [cfg.bin, "-m", model, "-t", str(cfg.threads), "--print-tokens"] + args
+    argv = cfg.run + [cfg.bin, "-m", model, "-t", str(cfg.threads), "--print-tokens"] + cfg.engine_args + args
     p = subprocess.run(argv, input=stdin, capture_output=True, cwd=cfg.models, timeout=cfg.timeout)
     if p.returncode != 0:
         raise AssertionError("CLI %r exited %d: %r" % (args, p.returncode, p.stderr[-300:]))
@@ -655,8 +655,42 @@ def g_fuzz(cfg):
           "%(exits)d process exits" % stats)
 
 
+Q4_MODELS = ("synth-q1-q4k.asmbin", "synth-q2-mix0.asmbin", "synth-q0-q40e.asmbin")
+
+
+def g_q4(cfg):
+    """Models with Q4 tensors (.asmbin v3): the worker gives the CLI's tokens."""
+    if not all(os.path.exists(os.path.join(cfg.models, m)) for m in Q4_MODELS):
+        print("  SKIP q4: no synth-q*.asmbin in %s" % cfg.models)
+        return
+    for model in Q4_MODELS:
+        w = Worker(cfg, model).start()
+        check(w.ready["vocab"] == VOCAB and w.ready["max_seq"] == 512, "q4 ready fields %s %r" % (model, w.ready))
+        # a Q4 file is version 3 with the Qwen3 header: the short READY frame, no template ids
+        check(w.ready["ids"] is None, "q4 READY frame of %s carries template ids" % model)
+        for i, text in enumerate(PROMPTS[:2]):
+            for temp, top_p, seed in ((0.0, 0.95, None), (0.8, 0.9, 500 + i)):
+                ref = cli(cfg, model, ["-p", text.decode(), "-n", "16"] + sampling_args(temp, top_p, seed))
+                kw = dict(max_tokens=16, temp=temp, top_p=top_p, seed=seed if seed is not None else 42)
+                tag = "%s %r t=%s" % (model, text[:12], temp)
+                r = w.request([seg_chat(text)], **kw)
+                check(r["kind"] == "done" and r.get("ids") == ref["gens"][0], "q4 chat ids %s" % tag)
+                check(r.get("text", b"") + b"\n" == ref["stdout"], "q4 chat bytes %s" % tag)
+                k = w.request([seg_tokens(ref["prompts"][0])], **kw)
+                check(k.get("ids") == ref["gens"][0], "q4 token segment == chat segment %s" % tag)
+        raw = cli(cfg, model, ["-p", "user assistant the and of", "-n", "12", "--raw"])
+        r = w.request([seg_text(b"user assistant the and of")], max_tokens=12)
+        check(r.get("ids") == raw["gens"][0], "q4 raw text segment == --raw (%s)" % model)
+        # two turns without RESET == the REPL
+        rep = cli(cfg, model, ["--chat", "-n", "10"], stdin=b"Hello!\nThanks.\n")
+        a = w.request([seg_chat(b"Hello!")], max_tokens=10)
+        b = w.request([seg_chat(b"Thanks.")], max_tokens=10, reset=False)
+        check([a.get("ids"), b.get("ids")] == rep["gens"][:2], "q4 continue == REPL turns (%s)" % model)
+        check(w.stop() == 0, "q4: clean exit (%s)" % model)
+
+
 GROUPS = [("ready", g_ready), ("single", g_single), ("session", g_session), ("continue", g_continue),
-          ("limits", g_limits), ("cancel", g_cancel), ("errors", g_errors), ("fuzz", g_fuzz)]
+          ("limits", g_limits), ("cancel", g_cancel), ("errors", g_errors), ("fuzz", g_fuzz), ("q4", g_q4)]
 
 
 def main():
@@ -673,6 +707,8 @@ def main():
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--arch", choices=["qwen3", "qwen35"], default="qwen3",
                     help="qwen35: the .asmbin v3 fixtures (gen_synth_model.py --arch qwen35)")
+    ap.add_argument("--engine-args", default="",
+                    help="extra arguments for every engine run, worker and CLI (e.g. '--q4-kernel q4il')")
     cfg = ap.parse_args()
     if cfg.arch == "qwen35":
         global S1, S2, S3, VOCAB, EOS
@@ -682,6 +718,7 @@ def main():
         VOCAB = 248320
         EOS = (MODEL_IDS[S1]["im_end"], MODEL_IDS[S1]["endoftext"])
     cfg.run = shlex.split(cfg.run)
+    cfg.engine_args = shlex.split(cfg.engine_args)
     cfg.bin = os.path.abspath(cfg.bin)
     cfg.models = os.path.abspath(cfg.models)
     want = set(filter(None, cfg.group.split(",")))

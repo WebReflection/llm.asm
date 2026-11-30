@@ -9,6 +9,9 @@ build/a64/asm-llm accept:
   * the exact .asmbin layout of scripts/export_weights.py (128-byte header,
     tokenizer blob, Q8_0 tied embeddings, fixed-stride 64-byte aligned layers,
     final norm), v1 (fp32 block scales) and v2 (fp16 block scales);
+  * v3 files with 4-bit weights (Q4_MODELS below): Q4_0 or Q4_K projections,
+    all of them or only some groups, Q8_0 or Q4_0 embedding, random codes and
+    scale data in the exporter's layout;
   * the real vocabulary size (151936) and the special-token ids hardcoded in
     the binaries (<|im_start|>=151644, <|im_end|>=151645, <think>=151667,
     </think>=151668, "user"=872, "assistant"=77091, "\\n"=198, "\\n\\n"=271);
@@ -46,6 +49,7 @@ import numpy as np
 
 MAGIC = b"ASML"
 FLAG_TIED_EMB, FLAG_QK_NORM, FLAG_FP16_SCALES = 1, 2, 4
+FLAG_Q4_LAYERS, FLAG_Q4_EMBED, FLAG_Q4K = 8, 16, 32
 HEADER_SIZE = 128
 TOK_HEADER_SIZE = 64
 HT_BITS = 19                      # binaries hardcode HT_SHIFT = 64 - 19
@@ -87,7 +91,28 @@ SHAPES = {
 EXTRA_SHAPES = {
     "rss": dict(dim=256, hidden=2048, layers=12, heads=4, kv_heads=2, head_dim=64, max_seq=256, eos_boost=1.0),
 }
-ALL_SHAPES = {**SHAPES, **EXTRA_SHAPES}
+# Shapes of the Q4 models (.asmbin v3). Q4_0 needs row lengths (dim, hidden,
+# n_heads * head_dim) that are multiples of 64, Q4_K multiples of 256.
+Q4_SHAPES = {
+    "q0": dict(dim=64, hidden=128, layers=1, heads=2, kv_heads=2, head_dim=32, max_seq=512, eos_boost=1.0),
+    "q1": dict(dim=256, hidden=512, layers=6, heads=4, kv_heads=2, head_dim=64, max_seq=512, eos_boost=1.0),
+    # dim and hidden are 64 mod 128: the Q4_0 kernels' 64-weight tail
+    "q2": dict(dim=192, hidden=320, layers=3, heads=4, kv_heads=2, head_dim=32, max_seq=512, eos_boost=1.0),
+}
+# name -> (shape, type of the Q4 projections (1 Q4_0, 2 Q4_K), mask of Q4
+# projections (bit i: q,k,v,o,gate,up,down), embedding Q4_0)
+Q4_MODELS = {
+    "q0-q40e": ("q0", 1, 0x7F, True),       # smallest; base of the bad_q4_* files
+    "q1-q4k": ("q1", 2, 0x7F, False),       # the exporter's default for --quant q4_k
+    "q1-q4ke": ("q1", 2, 0x7F, True),
+    "q1-mixk": ("q1", 2, 0x38, True),       # o and gate|up Q4_K, q|k|v and down Q8_0
+    "q2-q40": ("q2", 1, 0x7F, False),
+    "q2-mix0": ("q2", 1, 0x47, True),       # q|k|v and down Q4_0, o and gate|up Q8_0
+    # --shapes rss only: large Q4_K layers and a Q4_0 embedding (tests/rss_test.py)
+    "rss-q4k": ("rss", 2, 0x7F, True),
+}
+Q4_DEFAULT = [n for n in Q4_MODELS if not n.startswith("rss-")]
+ALL_SHAPES = {**SHAPES, **EXTRA_SHAPES, **Q4_SHAPES}
 
 CORPUS = """
 The quick brown fox jumps over the lazy dog. A user asks a question and the
@@ -318,6 +343,116 @@ def q8_matrix(rng, M, K, scale, fp16, boost_rows=None, boost=1.0):
     return np.concatenate([q.view(np.uint8), sb], axis=1).tobytes()
 
 
+def pack_q4_codes(c):
+    """[M, K] codes 0..15 -> [M, K/2] packed bytes: byte j of 64-weight group g
+    = weight 64g+j (low nibble) | weight 64g+32+j (high nibble)."""
+    M, K = c.shape
+    c = c.reshape(M, K // 64, 2, 32)
+    return (c[:, :, 0, :] | (c[:, :, 1, :] << 4)).astype(np.uint8).reshape(M, K // 2)
+
+
+def q4_0_matrix(rng, M, K, scale, boost_rows=None, boost=1.0):
+    """Random per-row Q4_0 matrix: [K/2 packed codes][K/32 fp16 scales];
+    w = (code - 8) * d, d of either sign (the exporter's search yields both)."""
+    assert K % 64 == 0
+    nb = K // 32
+    c = rng.integers(0, 16, size=(M, K), dtype=np.uint8)
+    s = (scale * rng.uniform(0.5, 1.5, size=(M, nb))).astype(np.float32)
+    s = np.where(rng.integers(0, 4, size=(M, nb)) == 0, -s, s)
+    if boost_rows:
+        for r in boost_rows:
+            s[r, :] *= np.float32(boost)
+    sb = s.astype("<f2").view(np.uint8).reshape(M, nb * 2)
+    return np.concatenate([pack_q4_codes(c), sb], axis=1).tobytes()
+
+
+def q4k_matrix(rng, M, K, scale):
+    """Random per-row Q4_K matrix (asm layout of export_weights.py):
+    [K/2 packed codes][K/256 x 16 B: fp16 d, fp16 dmin, 8 x (sc & 15 | (m & 15)
+    << 4), u32 high bits]; w = d*sc*q - dmin*m. m is kept near sc with
+    dmin = 7.5 d, so the weights stay roughly centred."""
+    assert K % 256 == 0
+    nsb = K // 256
+    c = rng.integers(0, 16, size=(M, K), dtype=np.uint8)
+    d = (scale / 32.0 * rng.uniform(0.5, 1.5, size=(M, nsb))).astype(np.float16)
+    dm = (d.astype(np.float32) * np.float32(7.5)).astype(np.float16)
+    sc = rng.integers(0, 64, size=(M, nsb, 8)).astype(np.uint32)
+    mn = np.clip(sc.astype(np.int64) + rng.integers(-6, 7, size=(M, nsb, 8)), 0, 63).astype(np.uint32)
+    hdr = np.zeros((M, nsb, 16), dtype=np.uint8)
+    hdr[:, :, 0:2] = d.astype("<f2").view(np.uint8).reshape(M, nsb, 2)
+    hdr[:, :, 2:4] = dm.astype("<f2").view(np.uint8).reshape(M, nsb, 2)
+    hdr[:, :, 4:12] = ((sc & 15) | ((mn & 15) << 4)).astype(np.uint8)
+    sh = np.arange(8, dtype=np.uint32) * 2
+    hi = np.sum((sc >> 4) << sh, axis=-1) + np.sum((mn >> 4) << (sh + 16), axis=-1)
+    hdr[:, :, 12:16] = hi.astype("<u4").view(np.uint8).reshape(M, nsb, 4)
+    return np.concatenate([pack_q4_codes(c), hdr.reshape(M, nsb * 16)], axis=1).tobytes()
+
+
+def write_q4_model(path, name, tok_blob, seed):
+    """One of Q4_MODELS: .asmbin v3, fp16 scales."""
+    shape, qtype, mask, q4_embed = Q4_MODELS[name]
+    sh = ALL_SHAPES[shape]
+    dim, hid, L = sh["dim"], sh["hidden"], sh["layers"]
+    H, KV, hd = sh["heads"], sh["kv_heads"], sh["head_dim"]
+    qd, kvd = H * hd, KV * hd
+    rng = np.random.default_rng([seed, 4, sum(map(ord, name))])
+    emb_scale = 4.0 / (np.sqrt(dim) * 73.0)
+    lay_scale = 1.5 / (np.sqrt(dim) * 73.0)
+    q4_gain = 73.0 / 4.6                 # int8 codes: std ~73; 4-bit codes: std ~4.6
+
+    out = bytearray(HEADER_SIZE)
+
+    def pad():
+        out.extend(b"\x00" * (align64(len(out)) - len(out)))
+        return len(out)
+
+    off_tok = pad()
+    out += tok_blob
+    off_emb = pad()
+    boost = dict(boost_rows=[TOK_ENDOFTEXT, TOK_IM_END], boost=sh["eos_boost"])
+    if q4_embed:
+        out += q4_0_matrix(rng, VOCAB_SIZE, dim, emb_scale * q4_gain, **boost)
+    else:
+        out += q8_matrix(rng, VOCAB_SIZE, dim, emb_scale, True, **boost)
+    off_layers = pad()
+    stride = None
+    for _ in range(L):
+        start = pad()
+        for n in (dim, hd, hd, dim):
+            out += rng.uniform(0.7, 1.3, size=n).astype("<f4").tobytes()
+        for i, (M, K) in enumerate(((qd, dim), (kvd, dim), (kvd, dim), (dim, qd), (hid, dim), (hid, dim),
+                                    (dim, hid))):
+            before = len(out)
+            pad()
+            assert i not in (1, 2, 5) or len(out) == before     # fused q|k|v and gate|up
+            sc = lay_scale * np.sqrt(dim / K)
+            if not mask >> i & 1:
+                out += q8_matrix(rng, M, K, sc, True)
+            elif qtype == 2:
+                out += q4k_matrix(rng, M, K, sc * q4_gain)
+            else:
+                out += q4_0_matrix(rng, M, K, sc * q4_gain)
+        this = pad() - start
+        assert stride is None or stride == this
+        stride = this
+    off_fn = pad()
+    out += rng.uniform(0.7, 1.3, size=dim).astype("<f4").tobytes()
+    fsize = pad()
+
+    flags = FLAG_TIED_EMB | FLAG_QK_NORM | FLAG_FP16_SCALES | FLAG_Q4_LAYERS
+    flags |= (FLAG_Q4_EMBED if q4_embed else 0) | (FLAG_Q4K if qtype == 2 else 0)
+    hdr = struct.pack("<4sIIIIIIIIIffIIIIQQQQQQI12s", MAGIC, 3, dim, hid, L, H, KV, hd,
+                      VOCAB_SIZE, sh["max_seq"], 1e-6, 1000000.0, TOK_IM_END, TOK_ENDOFTEXT,
+                      HT_MASK, flags, off_tok, off_emb, off_layers, stride, off_fn, fsize, mask, b"\x00" * 12)
+    assert len(hdr) == HEADER_SIZE
+    out[0:HEADER_SIZE] = hdr
+    with open(path, "wb") as f:
+        f.write(out)
+    return dict(file=os.path.basename(path), shape=shape, version=3, bytes=len(out),
+                q4_type=qtype, q4_mask=mask, q4_embed=int(q4_embed),
+                sha256=hashlib.sha256(out).hexdigest(), **{k: v for k, v in sh.items()})
+
+
 def write_model(path, shape, fp16, tok_blob, seed):
     sh = ALL_SHAPES[shape]
     dim, hid, L = sh["dim"], sh["hidden"], sh["layers"]
@@ -420,6 +555,45 @@ def write_shape_error_files(d):
             for off, fmt, val in edits:
                 struct.pack_into(fmt, b, off, val)
         with open(os.path.join(d, f"bad_{name}.asmbin"), "wb") as f:
+            f.write(b)
+
+
+# Malformed Q4 files (e2e cases err-q4-*): name -> (base file, header edits).
+# Flags at offset 60, mask at 112, version at 4, layer stride at 88.
+_Q4E = FLAG_TIED_EMB | FLAG_QK_NORM | FLAG_FP16_SCALES | FLAG_Q4_LAYERS | FLAG_Q4_EMBED
+_V2 = FLAG_TIED_EMB | FLAG_QK_NORM | FLAG_FP16_SCALES
+Q4_ERRORS = {
+    # header rejected like a bad version ("failed to load")
+    "nofp16": ("synth-q0-q40e.asmbin", [(60, "<I", _Q4E & ~FLAG_FP16_SCALES)]),
+    "mask_qkv": ("synth-q0-q40e.asmbin", [(112, "<I", 0x7E)]),       # q without k, v
+    "mask_gate_up": ("synth-q0-q40e.asmbin", [(112, "<I", 0x5F)]),   # gate without up
+    # model_check messages
+    "q4k_rows_64": ("synth-q0-q40e.asmbin", [(60, "<I", _Q4E | FLAG_Q4K)]),          # Q4_K, rows of 64 / 128
+    "q4_0_rows_32": ("synth-s3-v2.asmbin", [(4, "<I", 3), (60, "<I", _V2 | FLAG_Q4_LAYERS)]),
+    "q4_embed_dim_32": ("synth-s3-v2.asmbin", [(4, "<I", 3), (60, "<I", _V2 | FLAG_Q4_EMBED)]),
+    "stride_small": ("synth-q0-q40e.asmbin", "stride"),
+    "read_as_q8": ("synth-q0-q40e.asmbin", [(60, "<I", _V2)]),       # Q8 strides do not fit
+    "truncated": ("synth-q0-q40e.asmbin", None),
+    # uniform layer stride (the Q4 layout) with the tokenizer behind a 256-byte header
+    "layer_table": ("synth-q0-q40e.asmbin", [(64, "<Q", 4096)]),
+}
+
+
+def write_q4_error_files(d):
+    for name, (src, edits) in Q4_ERRORS.items():
+        src = os.path.join(d, src)
+        if not os.path.exists(src):
+            continue
+        with open(src, "rb") as f:
+            b = bytearray(f.read())
+        if edits is None:
+            b = b[:len(b) // 2]
+        elif edits == "stride":
+            struct.pack_into("<Q", b, 88, struct.unpack_from("<Q", b, 88)[0] - 64)
+        else:
+            for off, fmt, val in edits:
+                struct.pack_into(fmt, b, off, val)
+        with open(os.path.join(d, f"bad_q4_{name}.asmbin"), "wb") as f:
             f.write(b)
 
 
@@ -598,6 +772,8 @@ Q35_ERRORS = {
     "embed_outside": [(72, "<Q", "size-64")],
     "norm_outside": [(96, "<Q", "size-64")],
     "version_9": [(4, "<I", 9)],
+    # layer table (the Qwen3.5 layout) with a Q4 flag of the other version 3 layout
+    "q4_flags": [(60, "<I", FLAG_TIED_EMB | FLAG_QK_NORM | FLAG_FP16_SCALES | FLAG_Q4_LAYERS)],
 }
 
 
@@ -655,6 +831,9 @@ def main():
     ap.add_argument("--fp16-only", action="store_true", help="write only the v2 (fp16 scales) files")
     ap.add_argument("--arch", choices=["qwen3", "qwen35"], default="qwen3",
                     help="qwen35: the .asmbin v3 fixtures (shapes " + ",".join(Q35_SHAPES) + ")")
+    ap.add_argument("--q4", default=None,
+                    help="comma list of Q4 models (default: " + ",".join(Q4_DEFAULT) + " with the default "
+                         "shapes, rss-q4k with --shapes rss, none with other shapes)")
     args = ap.parse_args()
     if args.arch == "qwen35":
         return main_q35(args)
@@ -667,8 +846,16 @@ def main():
             p = os.path.join(args.out, f"synth-{shape}-v{2 if fp16 else 1}.asmbin")
             models.append(write_model(p, shape, fp16, tok_blob, args.seed))
             print(f"wrote {p} ({models[-1]['bytes']:,} B)", file=sys.stderr)
+    q4 = args.q4
+    if q4 is None:
+        q4 = ",".join(Q4_DEFAULT) if args.shapes == ",".join(SHAPES) else ("rss-q4k" if args.shapes == "rss" else "")
+    for name in [n for n in q4.split(",") if n]:
+        p = os.path.join(args.out, f"synth-{name}.asmbin")
+        models.append(write_q4_model(p, name, tok_blob, args.seed))
+        print(f"wrote {p} ({models[-1]['bytes']:,} B)", file=sys.stderr)
     write_bad_files(args.out)
     write_shape_error_files(args.out)
+    write_q4_error_files(args.out)
     s3v2 = os.path.join(args.out, "synth-s3-v2.asmbin")
     if os.path.exists(s3v2):
         # same model with max_seq 8448 (header offset 36): room for more than

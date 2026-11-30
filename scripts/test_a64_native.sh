@@ -12,6 +12,10 @@
 # suite: PASS, FAIL (log path) or SKIP (reason). Exit status 1 if any suite
 # failed. Logs: build/native-logs/<suite>.log.
 #
+# The Q4 (.asmbin v3) kernels are covered by kernels (exact, golden vectors),
+# e2e (exact, x86 recordings), fast (fast vs exact) and q4 (fast Q4 kernels
+# against each other and the bound, --q4-kernel end to end, NUMA copy, RSS).
+#
 # Not run natively: anything that needs qemu (-strace traces of
 # set_mempolicy, `-cpu neoverse-n1` to hide i8mm): those checks print SKIP
 # inside their suites. On a CPU without i8mm (Graviton2) the il8mmla kernel
@@ -20,7 +24,7 @@ set -u
 MAKE=${MAKE:-make}
 tarball=${1:?usage: test_a64_native.sh <golden tarball> [suite ...]}
 shift
-ALL="kernels cpus e2e fast rt numa tune repack-e2e tp-stress worker rss server bigfile export q35-e2e q35-fast q35-rt q35-ref q35-worker q35-server"
+ALL="kernels cpus e2e fast rt q4 numa tune repack-e2e tp-stress worker rss server bigfile export q35-e2e q35-fast q35-rt q35-ref q35-worker q35-server"
 suites=${*:-$ALL}
 
 if [ "$(uname -m)" != aarch64 ]; then
@@ -62,6 +66,10 @@ for s in $suites; do
 	e2e)        t=test-e2e-a64 ;;
 	fast)       t=test-fast-a64 ;;
 	rt)         t=test-rt-a64 ;;
+	q4)         t=test-q4-a64
+	            if [ ! -f "$dest/golden-e2e/models/synth-q1-q4k.asmbin" ] || [ ! -f "$dest/golden-rss/synth-rss-q4k.asmbin" ]; then
+	                echo "FAIL  q4 (the tarball has no Q4 models: make golden-pack again on x86)"; fails=$((fails + 1)); continue
+	            fi ;;
 	numa)       t=test-numa-a64 ;;
 	tune)       t=test-tune-a64 ;;
 	repack-e2e) t=test-repack-e2e-a64 ;;
