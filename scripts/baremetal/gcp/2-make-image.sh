@@ -1,5 +1,7 @@
 #!/bin/sh
-# 2-make-image.sh -- a helper instance builds the disk image and leaves it in
+# 2-make-image.sh -- (the helper installs packages: it needs an external
+# address, which some organisations forbid; 1-prebuilt.sh needs no helper.)
+# A helper instance builds the disk image and leaves it in
 # the bucket as image.tar.gz; an arm64 UEFI image with the gVNIC feature is
 # made from that; the helper is deleted. Run on the workstation after
 # 1-upload-source.sh. Each step is skipped if its result exists.
@@ -55,9 +57,7 @@ else
 	gcloud storage cp "$GS/helper.log" "$OUT/helper.log" || true
 	gcloud storage cp "$GS/expected.txt" "$OUT/expected.txt"
 	gcloud storage cp "$GS/machine.tgz" "$OUT/machine.tgz" || true    # the helper's ACPI tables, PCI and gve details
-	put image "$NAME"
-	gcloud compute images create "$NAME" --source-uri "$GS/image.tar.gz" --architecture ARM64 \
-		--guest-os-features UEFI_COMPATIBLE,GVNIC --storage-location "$REGION" --labels "$LABELS"
+	make_image "$GS/image.tar.gz"
 fi
 [ -f "$OUT/expected.txt" ] || gcloud storage cp "$GS/expected.txt" "$OUT/expected.txt"
 

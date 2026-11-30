@@ -3,8 +3,11 @@
 # Google Cloud.
 #
 # Order of use (docs/BAREMETAL.md, "Google Cloud scripts"):
-#   0-check.sh   1-upload-source.sh   2-make-image.sh   3-launch.sh TYPE
-#   4-console.sh   5-http-test.sh   7-stop.sh   6-cleanup.sh
+#   0-check.sh   1-prebuilt.sh DISK.img   3-launch.sh TYPE   4-console.sh
+#   5-http-test.sh   7-stop.sh   6-cleanup.sh
+# or, where instances may have external addresses, the image built in the
+# cloud: 1-upload-source.sh   2-make-image.sh   in place of 1-prebuilt.sh.
+# 8-facts.sh TYPE: what an Arm Linux instance shows of its hardware.
 set -eu
 
 # Account settings (CLOUDSDK_CONFIG, PROJECT) come from the environment or
@@ -25,6 +28,9 @@ set -eu
 : "${PROMPT:=Explain how a CPU cache works in 3 concise sentences.}"
 : "${MAX_TOKENS:=48}"
 : "${GVNIC:=}"                                  # gqi-qpl | gqi-rda | dqo-qpl | dqo-rda: gvnic= in LLM.CFG
+: "${EXTERNAL_IP:=}"                            # 1: give the test instance an external address (off: reached through IAP)
+: "${TUNNEL_PORT:=18080}"                       # local end of the IAP tunnel
+IAP_RANGE=35.235.240.0/20                       # where IAP TCP forwarding connects from
 REGION=${ZONE%-*}
 export CLOUDSDK_CONFIG CLOUDSDK_CORE_PROJECT="$PROJECT" CLOUDSDK_CORE_DISABLE_PROMPTS=1
 
@@ -66,5 +72,53 @@ exists() {
 # limit flags for an instance: Compute Engine deletes it after $MAX_RUN whatever this machine does
 limit_flags() {
 	[ -n "$MAX_RUN" ] && printf '%s\n' "--max-run-duration=$MAX_RUN" "--instance-termination-action=DELETE"
+	return 0
+}
+
+# make_image URI: the arm64 UEFI gVNIC image of the run from an image.tar.gz
+make_image() {
+	put image "$NAME"
+	exists image "$NAME" || gcloud compute images create "$NAME" --source-uri "$1" --architecture ARM64 \
+		--guest-os-features UEFI_COMPATIBLE,GVNIC --storage-location "$REGION" --labels "$LABELS"
+}
+# ensure_bucket: create the bucket if it does not exist, and remember that
+ensure_bucket() {
+	exists bucket "$BUCKET" && return 0
+	gcloud storage buckets create "gs://$BUCKET" --location "$REGION" --uniform-bucket-level-access \
+		--public-access-prevention
+	put bucket-created "$BUCKET"
+}
+# tunnel_open: set URL to where the instance's HTTP port is reached. With an
+# external address that is the address; without, an IAP tunnel to
+# localhost:$TUNNEL_PORT, opened here and closed by tunnel_close. Returns 1
+# (reason printed) if the tunnel does not open.
+tunnel_open() {
+	_ip=$(get ip)
+	if [ -n "$_ip" ]; then URL="http://$_ip:$HTTP_PORT"; return 0; fi
+	tunnel_close
+	gcloud compute start-iap-tunnel "$(get instance)" "$HTTP_PORT" --local-host-port "localhost:$TUNNEL_PORT" \
+		--zone "$ZONE" > "$OUT/tunnel.log" 2>&1 &
+	put tunnel-pid $!
+	URL="http://localhost:$TUNNEL_PORT"
+	_i=0
+	while [ "$_i" -lt 30 ]; do
+		if python3 -c "import socket; socket.create_connection(('localhost', $TUNNEL_PORT), 2).close()" 2>/dev/null; then
+			return 0
+		fi
+		kill -0 "$(get tunnel-pid)" 2>/dev/null || break
+		_i=$((_i + 1))
+		sleep 1
+	done
+	echo "no IAP tunnel to $(get instance):$HTTP_PORT; gcloud said:" >&2
+	sed 's/^/   /' "$OUT/tunnel.log" >&2
+	echo "   needs: the firewall rule of 3-launch.sh (from $IAP_RANGE), the IAP API (iap.googleapis.com)," >&2
+	echo "   and iap.tunnelInstances.accessViaIAP for this account (in roles/iap.tunnelResourceAccessor and Owner)" >&2
+	tunnel_close
+	return 1
+}
+tunnel_close() {
+	_pid=$(get tunnel-pid)
+	[ -n "$_pid" ] && kill "$_pid" 2>/dev/null
+	del tunnel-pid
 	return 0
 }

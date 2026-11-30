@@ -1,8 +1,9 @@
 #!/bin/sh
 # 6-cleanup.sh [--keep-image] [--keep-bucket] -- delete what the rig made:
-# the test instance and a leftover helper (and any other instance carrying
-# the rig's label), the firewall rule, the image, the run's objects, and the
-# bucket if 1-upload-source.sh created it. Safe to run twice.
+# the test instance, a leftover helper or facts instance (and any other
+# instance carrying the rig's label), an open IAP tunnel, the firewall rule,
+# the image, the run's objects, and the bucket if the rig created it. Safe
+# to run twice.
 #   --keep-image    keep image, bucket and run id for another 3-launch.sh
 #   --keep-bucket   keep the bucket (with the model in it) for the next run
 . "$(dirname "$0")/config.sh"
@@ -16,9 +17,11 @@ for a in "$@"; do
 	esac
 done
 
+tunnel_close
+
 # instances: the ones this run recorded, then anything else with the label
 LIST=$(gcloud compute instances list --filter='labels.rig=llm-asm-baremetal' --format='value(name,zone.basename())' 2>/dev/null || true)
-for k in instance helper; do
+for k in instance helper facts; do
 	N=$(get "$k")
 	[ -n "$N" ] && LIST="$LIST
 $N	$ZONE"
@@ -29,6 +32,7 @@ printf '%s\n' "$LIST" | sort -u | while read -r N Z; do
 done
 del instance
 del helper
+del facts
 T0=$(get instance-started)
 if [ -n "$T0" ]; then
 	echo "test instance existed about $(( ($(date -u +%s) - T0) / 60 + 1 )) minutes"
@@ -68,4 +72,5 @@ elif exists bucket "$BUCKET"; then
 fi
 del run
 del token
+del model-name
 echo "local results stay in $OUT/"

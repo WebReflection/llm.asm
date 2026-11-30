@@ -1,6 +1,8 @@
 #!/bin/sh
 # 1-upload-source.sh -- pack the checked-out tree and the boot configuration
-# for the helper instance, and put the model in the bucket. Run on the
+# for the helper instance of 2-make-image.sh, and put the model in the bucket.
+# (That path needs instances with external addresses; 1-prebuilt.sh does
+# not.) Run on the
 # workstation. A second run keeps the run id and replaces the source, until
 # 2-make-image.sh has made the image from it.
 #   MODEL=/path/to/model.asmbin   needed until the model is in the bucket
@@ -16,11 +18,7 @@ if [ -z "$RUN" ]; then
 fi
 [ -n "$(get token)" ] || put token "$(LC_ALL=C tr -dc 'a-z0-9' < /dev/urandom | head -c 24)"
 
-if ! exists bucket "$BUCKET"; then
-	gcloud storage buckets create "gs://$BUCKET" --location "$REGION" --uniform-bucket-level-access \
-		--public-access-prevention
-	put bucket-created "$BUCKET"
-fi
+ensure_bucket
 
 # the model: once per bucket
 MODEL_OBJECT=$(get model-object)

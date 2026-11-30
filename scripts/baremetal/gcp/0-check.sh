@@ -18,13 +18,10 @@ for api in compute.googleapis.com storage.googleapis.com; do
 done
 gcloud compute networks describe "$NETWORK" --format='value(name)' >/dev/null 2>&1 \
 	|| say "network $NETWORK does not exist" "gcloud compute networks create $NETWORK --subnet-mode=auto --project $PROJECT   (or NETWORK=<name>)"
-for t in "$HELPER_TYPE" "$TYPE"; do
-	gcloud compute machine-types describe "$t" --zone "$ZONE" --format='value(name,guestCpus,memoryMb)' 2>/dev/null \
-		|| say "machine type $t is not offered in $ZONE" "gcloud compute machine-types list --filter='name=$t' --format='value(zone)'   (then ZONE=<zone>)"
-done
-gcloud compute images describe-from-family "$HELPER_IMAGE_FAMILY" --project "$HELPER_IMAGE_PROJECT" \
-	--format='value(name,architecture)' 2>/dev/null \
-	|| say "image family $HELPER_IMAGE_FAMILY in $HELPER_IMAGE_PROJECT" "HELPER_IMAGE_FAMILY= / HELPER_IMAGE_PROJECT="
+gcloud compute machine-types describe "$TYPE" --zone "$ZONE" --format='value(name,guestCpus,memoryMb)' 2>/dev/null \
+	|| say "machine type $TYPE is not offered in $ZONE" "gcloud compute machine-types list --filter='name=$TYPE' --format='value(zone)'   (then ZONE=<zone>)"
+gcloud services list --enabled --filter="config.name=iap.googleapis.com" --format='value(config.name)' 2>/dev/null | grep -q . \
+	|| echo "note: API iap.googleapis.com is not enabled; if the IAP tunnel of 5-http-test.sh is refused: gcloud services enable iap.googleapis.com --project $PROJECT"
 echo "quota in $REGION:"
 gcloud compute regions describe "$REGION" --format=json 2>/dev/null | python3 -c '
 import json, sys
@@ -32,6 +29,6 @@ want = ("CPUS", "C4A_CPUS", "N4A_CPUS", "T2A_CPUS", "INSTANCES", "IN_USE_ADDRESS
 for q in json.load(sys.stdin).get("quotas", []):
     if q["metric"] in want:
         print("   %-18s limit %-8s in use %s" % (q["metric"], q["limit"], q["usage"]))' || true
-if exists bucket "$BUCKET"; then echo "bucket gs://$BUCKET exists"; else echo "bucket gs://$BUCKET will be created by 1-upload-source.sh"; fi
-[ "$bad" = 0 ] && echo "ready: project $PROJECT, zone $ZONE, helper $HELPER_TYPE, test type $TYPE"
+if exists bucket "$BUCKET"; then echo "bucket gs://$BUCKET exists"; else echo "bucket gs://$BUCKET will be created"; fi
+[ "$bad" = 0 ] && echo "ready: project $PROJECT, zone $ZONE, test type $TYPE"
 exit $bad
