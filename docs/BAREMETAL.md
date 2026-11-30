@@ -380,6 +380,40 @@ end: rough figures, not benchmarks.
 | `5-http-test.sh`: `/healthz`; `/v1/models` 401 without the token, 200 with it; chat completion equal to the Linux binary's answer byte for byte (25 prompt + 48 completion tokens); streamed completion ending in `[DONE]` | pass | pass |
 | One request, end to end | 25 prompt + 63 completion tokens in 0.86 s (2 requests) | 22 prompt + 256 completion tokens in 1.10 s (3 requests) |
 
+### Cold start, against Linux
+
+c7g.xlarge, same day, same weights, medians of 3 (`7-coldstart.sh`,
+`8-linux-baseline.sh`; commit b76edbb). Times are from the API call to the
+answer, taken from a workstation over the internet. Linux is Amazon Linux
+2023 with the engine, the Go server and the model in the AMI, started by
+systemd. Both sides run 3 engine threads.
+
+| | bare metal | Linux |
+|---|---|---|
+| launch to `/healthz` | 14.8 s | 25.6 s |
+| launch to the first completion | 15.5 s | 50.0 s |
+| stop, start to `/healthz` | 8.7 s | 10.1 s |
+| stop, start to the first completion | 9.4 s | 15.2 s |
+| 25 prompt + 63 completion tokens, end to end | 0.89 s (98.4 tokens/s) | 0.91 s (97.0 tokens/s) |
+| memory in use | payload 613 MiB + 1066 MiB (engine 1054 MiB) | 971 MiB (`MemTotal - MemAvailable`; engine resident 790 MiB, page cache 733 MiB) |
+
+Linux launches ranged from 33.7 to 55.4 s to the first completion. The
+image listens 9.7 s after its entry on a launch and 4.1 s after a stop and
+start; all but about 0.24 s of that is the firmware reading the model. The
+image holds the model file and the engine's copy of the weights; Linux
+releases the file pages as the copy is made.
+
+### Stop request
+
+c7g.xlarge, commit 7657ebe, 3 stops (`7-coldstart.sh`): `stop-instances`
+without `--force` reached `stopped` in 15.1, 10.2 and 8.7 s, and the
+instance did not power off by itself between them. The console output of
+the stopped instances came back empty, so the image's `power:` lines were
+not seen. The DSDT of the c7g.large helper has a PL061 at 0x09030000 with
+two event pins: 3 notifies the power button, 4 the sleep button. The scan
+takes the first pin whose method notifies, which is pin 3 there. A reboot
+request (`reboot-instances`) has not been tried.
+
 A first boot of an earlier commit (61477ab) on c7g.xlarge reached the engine
 and the console prompt without a network: the device refused the TX queue.
 The driver sent placement policy 2 in CREATE_SQ where a queue in device
@@ -428,21 +462,20 @@ measures speed.
   one file.
 - Real weights on the image: Qwen3-0.6B Q8_0 only. Q4 and Qwen3.5 run under
   QEMU on synthetic models.
-- Cold-start and Linux-baseline measurements (`7-coldstart.sh`,
-  `8-linux-baseline.sh`) have not been run on AWS.
+- Cold-start and Linux-baseline measurements: one instance type
+  (c7g.xlarge), one day.
 - Other clouds: no gVNIC (Google) and no VMBus / netvsc (Azure) driver.
 - More than 64 cores are not used (`MAX_CPUS`, and the engine's 64-thread
   pool).
 - Page tables are one identity map, read/write/execute for RAM: no W^X, no
   guard pages. Memory the engine gives back is reused only in stack order.
-- The stop request has not run on EC2. FreeBSD's `_AEI` support (2024)
-  describes the stop and reboot requests of Graviton instances as an event
-  pin of a PL061; the image's PL061 path has run on QEMU `virt-4.1` only,
-  and the address, pin and AML layout of a Graviton DSDT have not been seen
-  here. A reboot request arriving the same way powers the machine off. The
-  choice among several event pins is untested (QEMU has one). A stop request
-  raised before the image starts polling is seen only if the source still
-  holds it.
+- The stop request on EC2: three stops on c7g.xlarge, without the console
+  lines to confirm the source. With several event pins the scan takes the
+  first whose method notifies and does not check that it is the power
+  button. A reboot request has not been tried; if it arrives on the power
+  button's pin the machine powers off, and on another pin it is not seen.
+  A stop request raised before the image starts polling is seen only if the
+  source still holds it.
 - Differences from `server/`: no `/metrics`, no queue-full answer; the error
   `param` for a bad content part names the message, not the part; invalid
   UTF-8 inside a JSON string is passed through.

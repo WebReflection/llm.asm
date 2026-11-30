@@ -190,8 +190,8 @@ Bare-metal image (the full list is in [BAREMETAL.md](BAREMETAL.md#not-tested-and
 - Graviton generations other than Graviton3, `.metal` types, other clouds' network cards.
 - Sustained load; more than 8 connections; packet loss.
 - Real Q4 and Qwen3.5 weights on the image (synthetic models under QEMU only).
-- Cold-start and Linux-baseline measurements: scripted, not run.
-- The stop request (ACPI power button, clean power-off on `stop-instances`) on EC2: under QEMU only, on both sources the image knows (`make test-baremetal-power-a64`).
+- Cold-start and Linux-baseline measurements on more than one instance type (c7g.xlarge only).
+- A reboot request on EC2, and the stop request on anything but c7g.xlarge (3 stops there, without the console lines that name the source).
 
 Threads, quotas and NUMA:
 
