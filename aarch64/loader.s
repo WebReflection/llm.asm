@@ -7,7 +7,7 @@
 // layout its kernel reads. The file is never in memory as a whole:
 //
 //   header, layer table     read first; same checks, order and messages as
-//                           model_init (model_check, model_check_v3)
+//                           the x86 engine (model_check, model_check_v3)
 //   matmul matrices         the fused projections, o_proj, gate|up, down_proj
 //                           of every layer and the tied embedding. A matrix
 //                           whose kernel reads the file layout is read
@@ -17,20 +17,25 @@
 //                           time, and are written in the kernel's layout;
 //                           the matrix is entered in the kernel's table under
 //                           its own address.
-//   everything else         norm vectors, tokenizer, tables: the byte ranges
-//                           between the matrices ("gaps"), read as they are
-//                           into one block. An offset from the header is a
-//                           pointer only after ld_xlate found its whole
-//                           length inside one gap.
+//   everything else         norm vectors, tokenizer tables, the small
+//                           tensors of a Qwen3.5 layer ("items"): each is a
+//                           byte range of known length, read as it is into
+//                           one block. Nothing else of the file is read.
 //
 // Every offset and length taken from the file is checked against the file
 // size before it is used; matrices may not overlap.
 //
 // Nothing here makes a system call, so the bare-metal image can run it
 // before it leaves the firmware (engine_load, baremetal/engine/asmllm.s).
-// The Linux side (pread, mmap) is ld_linux_load at the end of the file.
+// The Linux side (pread, mmap) is ld_linux_load at the end of the file,
+// called by model_init.
 //
-//   model_load(x0 ops, x1 file size) -> 0, or the codes of model_init:
+// A platform with demand paging may pass a fourth function, map(offset,
+// length) -> address or 0: an item of LD_MAP_MIN bytes or more (the
+// tokenizer's merge table) is then mapped from the file instead of read, so
+// only the pages the engine touches become resident. Same bytes either way.
+//
+//   model_load(x0 ops, x1 file size, x2 map or 0) -> 0, or the codes of model_init:
 //       -2 the header cannot be read, -3 bad magic / version,
 //       -5 with g_model_err = one "error: ...\n" line
 //   On success g_ctx holds the dimensions and every pointer except the arena
@@ -44,7 +49,6 @@
         .global model_load
         .global ld_linux_load
         .global g_ld
-        .global g_ld_stream
 
 .macro  ADDR reg, sym
         adrp    \reg, \sym
@@ -64,14 +68,16 @@
         .equ    ME_THP,     72
         .equ    ME_SIZE,    80
         .equ    LD_MAX_MATS, 4 * MODEL_MAX_LAYERS + 1
-        // gap list entry (ld_gaps)
-        .equ    GP_OFF,     0
-        .equ    GP_LEN,     8
-        .equ    GP_PTR,     16
-        .equ    GP_SIZE,    24
+        // item list entry (ld_items)
+        .equ    IT_OFF,     0                   // file offset
+        .equ    IT_LEN,     8
+        .equ    IT_POS,     16                  // offset in the small block
+        .equ    IT_SLOT,    24                  // where the engine keeps its pointer
+        .equ    IT_SIZE,    32
+        .equ    LD_MAX_ITEMS, 8 * MODEL_MAX_LAYERS + 8
 
 // ----------------------------------------------------------------------------
-// int64 model_load(x0 ops, x1 file size)
+// int64 model_load(x0 ops, x1 file size, x2 map function or 0)
 // x19 = g_ctx, x21 = g_ld, x22 = file size, x23 = header copy, x24 = layer
 // table (v3), x20 = 0 (the context length is model_init's business).
 // ----------------------------------------------------------------------------
@@ -93,11 +99,12 @@ model_load:
         str     x11, [x21, #LD_FREE]
         str     x22, [x21, #LD_SIZE]
         add     x9, x21, #LD_STATE
-        add     x10, x21, #LD_END
+        add     x10, x21, #LD_MAP
 1:
         str     xzr, [x9], #8
         cmp     x9, x10
         b.lo    1b
+        str     x2, [x21, #LD_MAP]
         add     x23, x21, #LD_HDR
         mov     x20, #0
         mov     x24, #0
@@ -114,8 +121,8 @@ model_load:
         cbnz    x0, .Lml_err_io
 
 
-        // ---- header: the checks and fields of model_init (transformer.s), with
-        // x23 = the header copy instead of the mapping, x24 = the layer table.
+        // ---- header (x23 = its copy, x24 = the layer table of a v3 file).
+        // Checks, order and messages as shared/transformer.asm.
         // Verify header magic and version: v1 fp32 scales, v2 fp16 scales.
         // Version 3 is two layouts, told apart by the layer stride:
         //   stride == 0: Qwen3.5, layers through the descriptor table
@@ -388,7 +395,7 @@ model_load:
         str     x10, [x9, #6*8]                 // q_norm
         str     x10, [x9, #7*8]                 // k_norm
 2:
-        // ---- the matrices: what q8_prepare_model walks ----
+        // ---- the matrices: what the transformer passes to tp_matmul_q8_0 ----
         ldr     x25, [x19, #CTX_LAYER_TAB]
         ldr     x26, [x19, #CTX_N_LAYERS]
         ldr     x27, [x19, #CTX_DIM]
@@ -429,15 +436,11 @@ model_load:
         bl      ld_add_mat
         bl      ld_sort_mats
 
-        // ---- every matrix inside the file, none overlapping another; the
-        // byte ranges between them are the gaps. x12 = end of the previous
-        // matrix, x14 = bytes of the small block, x15 = of the weights block.
+        // ---- every matrix inside the file, none overlapping another.
+        // x12 = end of the previous matrix, x15 = bytes of the weights block.
         ADDR    x9, ld_mats
         ldr     x10, [x21, #LD_NMAT]
-        ADDR    x11, ld_gaps
         mov     x12, #0
-        mov     x13, #0                         // gaps
-        mov     x14, #0
         mov     x15, #0
         mov     x5, #0                          // huge pages wanted
 4:
@@ -450,17 +453,6 @@ model_load:
         sub     x0, x22, x16
         cmp     x17, x0
         b.hi    .Lml_err_range
-        subs    x0, x16, x12
-        b.eq    5f
-        sub     x1, x12, x14                    // keep the file's alignment mod 64
-        and     x1, x1, #63
-        add     x14, x14, x1
-        stp     x12, x0, [x11, #GP_OFF]
-        str     x14, [x11, #GP_PTR]
-        add     x14, x14, x0
-        add     x11, x11, #GP_SIZE
-        add     x13, x13, #1
-5:
         add     x12, x16, x17
         str     x15, [x9, #ME_DST]
         ldr     x0, [x9, #ME_DBYTES]
@@ -473,109 +465,68 @@ model_load:
         sub     x10, x10, #1
         b       4b
 6:
-        subs    x0, x22, x12                    // behind the last matrix
-        b.eq    7f
-        sub     x1, x12, x14
-        and     x1, x1, #63
-        add     x14, x14, x1
-        stp     x12, x0, [x11, #GP_OFF]
-        str     x14, [x11, #GP_PTR]
-        add     x14, x14, x0
-        add     x13, x13, #1
-7:
-        str     x13, [x21, #LD_NGAP]
         mov     x25, x15                        // weights bytes
         mov     x26, x5
-        mov     x27, x14                        // small bytes
 
-        // ---- memory: the small block, the weights block ----
+        // ---- everything else the engine reads: the items. Tokenizer
+        // section: header, byte table, merges, offsets, token bytes ----
+        ldr     x27, [x23, #HDR_OFF_TOKENIZER]
         mov     x0, x27
-        mov     x1, #0
-        bl      ld_alloc
-        cbz     x0, .Lml_err_mem
-        stp     x0, x27, [x21, #LD_SMALL]
-        mov     x0, x25
-        mov     x1, x26
-        bl      ld_alloc
-        cbz     x0, .Lml_err_mem
-        stp     x0, x25, [x21, #LD_WBLK]
-
-        // ---- read the gaps ----
-        ADDR    x25, ld_gaps
-        ldr     x26, [x21, #LD_NGAP]
-        ldr     x27, [x21, #LD_SMALL]
-8:
-        cbz     x26, 9f
-        ldp     x0, x1, [x25, #GP_OFF]
-        ldr     x2, [x25, #GP_PTR]
-        add     x2, x2, x27
-        str     x2, [x25, #GP_PTR]
-        bl      ld_read
-        cbnz    x0, .Lml_err_read
-        add     x25, x25, #GP_SIZE
-        sub     x26, x26, #1
-        b       8b
-9:
-        // ---- tokenizer section: header, byte table, offsets, bytes, merges ----
-        ldr     x25, [x23, #HDR_OFF_TOKENIZER]
-        mov     x0, x25
         mov     x1, #TOK_HEADER_BYTES
-        bl      ld_xlate
-        cbz     x0, .Lml_err_range
-        mov     x26, x0                         // section header
-        ldr     x0, [x26, #TOKH_OFF_B2T]
-        adds    x0, x0, x25
+        add     x2, x21, #LD_TOKH
+        bl      ld_read
+        cbnz    x0, .Lml_err_range
+        ldr     x0, [x21, #LD_TOKH + TOKH_OFF_B2T]
+        adds    x0, x0, x27
         b.cs    .Lml_err_range
         mov     x1, #1024                       // u32 byte_to_tok[256]
-        bl      ld_xlate
-        cbz     x0, .Lml_err_range
-        str     x0, [x19, #CTX_B2T_PTR]
-        ldr     x0, [x26, #TOKH_OFF_HT]
-        adds    x0, x0, x25
+        add     x2, x19, #CTX_B2T_PTR
+        bl      ld_add_item
+        cbnz    x0, .Lml_err_range
+        ldr     x0, [x21, #LD_TOKH + TOKH_OFF_HT]
+        adds    x0, x0, x27
         b.cs    .Lml_err_range
         ldr     x1, [x19, #CTX_HT_MASK]
         add     x1, x1, #1
         lsl     x1, x1, #4                      // 16-byte merge entries
-        bl      ld_xlate
-        cbz     x0, .Lml_err_range
-        str     x0, [x19, #CTX_HT_PTR]
-        ldr     x0, [x26, #TOKH_OFF_OFFSETS]
-        adds    x0, x0, x25
+        add     x2, x19, #CTX_HT_PTR
+        bl      ld_add_item
+        cbnz    x0, .Lml_err_range
+        ldr     x28, [x21, #LD_TOKH + TOKH_OFF_OFFSETS]
+        adds    x28, x28, x27
         b.cs    .Lml_err_range
+        mov     x0, x28
         ldr     x1, [x19, #CTX_VOCAB_SIZE]
         add     x1, x1, #1
         lsl     x1, x1, #2                      // u32 offsets[vocab + 1]
-        bl      ld_xlate
-        cbz     x0, .Lml_err_range
-        str     x0, [x19, #CTX_TOK_OFFS_PTR]
-        ldr     x9, [x19, #CTX_VOCAB_SIZE]      // offsets ascend; the last is the length
-        mov     w10, #0
-10:
-        ldr     w1, [x0], #4
-        cmp     w1, w10
-        b.lo    .Lml_err_tok
-        mov     w10, w1
-        subs    x9, x9, #1
-        b.pl    10b
-        ldr     x0, [x26, #TOKH_OFF_BYTES]
-        adds    x0, x0, x25
+        add     x2, x19, #CTX_TOK_OFFS_PTR
+        bl      ld_add_item
+        cbnz    x0, .Lml_err_range
+        ldr     x0, [x19, #CTX_VOCAB_SIZE]      // the last offset: length of the token bytes
+        add     x0, x28, x0, lsl #2
+        mov     x1, #4
+        add     x2, x21, #LD_TOKLEN
+        bl      ld_read
+        cbnz    x0, .Lml_err_range
+        ldr     x0, [x21, #LD_TOKH + TOKH_OFF_BYTES]
+        adds    x0, x0, x27
         b.cs    .Lml_err_range
-        mov     w1, w10
-        bl      ld_xlate
-        cbz     x0, .Lml_err_range
-        str     x0, [x19, #CTX_TOK_BYTES_PTR]
+        ldr     w1, [x21, #LD_TOKLEN]
+        add     x2, x19, #CTX_TOK_BYTES_PTR
+        bl      ld_add_item
+        cbnz    x0, .Lml_err_range
 
         // ---- final norm, and the small tensors of every layer ----
         ldr     x0, [x23, #HDR_OFF_FINAL_NORM]
         ldr     x1, [x19, #CTX_DIM]
         lsl     x1, x1, #2
-        bl      ld_xlate
-        cbz     x0, .Lml_err_range
-        str     x0, [x19, #CTX_FINAL_NORM_PTR]
-        ldr     x25, [x19, #CTX_LAYER_TAB]
-        ldr     x26, [x19, #CTX_N_LAYERS]
+        add     x2, x19, #CTX_FINAL_NORM_PTR
+        bl      ld_add_item
+        cbnz    x0, .Lml_err_range
+        ldr     x24, [x19, #CTX_LAYER_TAB]
+        ldr     x20, [x19, #CTX_N_LAYERS]
 11:
-        ldr     x9, [x25, #LT_TYPE]
+        ldr     x9, [x24, #LT_TYPE]
         mov     x10, #96
         mul     x9, x9, x10
         ADDR    x27, g_slot_len
@@ -587,19 +538,70 @@ model_load:
         b.lo    13f
         ldr     x1, [x27, x28, lsl #3]
         cbz     x1, 13f
-        add     x9, x25, x28, lsl #3
-        ldr     x0, [x9, #LT_SLOT]
-        bl      ld_xlate
-        cbz     x0, .Lml_err_range
-        add     x9, x25, x28, lsl #3
-        str     x0, [x9, #LT_SLOT]
+        add     x2, x24, x28, lsl #3
+        add     x2, x2, #LT_SLOT
+        ldr     x0, [x2]
+        bl      ld_add_item
+        cbnz    x0, .Lml_err_range
 13:
         add     x28, x28, #1
         cmp     x28, #N_DESC_SLOTS
         b.lo    12b
-        add     x25, x25, #LT_STRIDE
-        subs    x26, x26, #1
+        add     x24, x24, #LT_STRIDE
+        subs    x20, x20, #1
         b.ne    11b
+
+        // ---- memory: the small block, the weights block ----
+        ldr     x27, [x21, #LD_SMALL_BYTES]     // (the items' bytes so far)
+        mov     x0, x27
+        mov     x1, #0
+        bl      ld_alloc
+        cbz     x0, .Lml_err_mem
+        str     x0, [x21, #LD_SMALL]
+        mov     x0, x25
+        mov     x1, x26
+        bl      ld_alloc
+        cbz     x0, .Lml_err_mem
+        stp     x0, x25, [x21, #LD_WBLK]
+
+        // ---- read the items; each pointer goes where the engine keeps it ----
+        ADDR    x25, ld_items
+        ldr     x26, [x21, #LD_NITEM]
+        ldr     x27, [x21, #LD_SMALL]
+8:
+        cbz     x26, 9f
+        ldp     x0, x1, [x25, #IT_OFF]
+        ldr     x9, [x21, #LD_MAP]
+        cbz     x9, 81f
+        cmp     x1, #LD_MAP_MIN
+        b.lo    81f
+        blr     x9                              // a large item: mapped, if the platform can
+        cbz     x0, 81f
+        ldr     x9, [x25, #IT_SLOT]
+        str     x0, [x9]
+        b       82f
+81:
+        ldp     x0, x1, [x25, #IT_OFF]
+        ldp     x2, x9, [x25, #IT_POS]
+        add     x2, x2, x27
+        str     x2, [x9]
+        bl      ld_read
+        cbnz    x0, .Lml_err_read
+82:
+        add     x25, x25, #IT_SIZE
+        sub     x26, x26, #1
+        b       8b
+9:
+        ldr     x0, [x19, #CTX_TOK_OFFS_PTR]    // token offsets ascend, up to the length
+        ldr     x9, [x19, #CTX_VOCAB_SIZE]
+        mov     w10, #0
+10:
+        ldr     w1, [x0], #4
+        cmp     w1, w10
+        b.lo    .Lml_err_tok
+        mov     w10, w1
+        subs    x9, x9, #1
+        b.pl    10b
 
         // ---- the matrices, in file order ----
         ADDR    x25, ld_mats
@@ -688,7 +690,7 @@ model_load:
         mov     x9, #1
         str     x9, [x21, #LD_STATE]
         mov     x0, #0
-        b       .Lml_ret
+        b       .Lml_done
 
 .Lml_err_io:
         mov     x0, #-2
@@ -716,6 +718,10 @@ model_load:
         bl      ld_release
         mov     x0, #-5
 .Lml_ret:
+.Lml_done:
+        stp     xzr, xzr, [x21, #LD_READ]       // the caller's functions end with the load
+        str     xzr, [x21, #LD_FREE]
+        str     xzr, [x21, #LD_MAP]
         ldp     x19, x20, [sp, #16]
         ldp     x21, x22, [sp, #32]
         ldp     x23, x24, [sp, #48]
@@ -829,35 +835,41 @@ ld_sort_mats:
         .size ld_sort_mats, . - ld_sort_mats
 
 // ----------------------------------------------------------------------------
-// ld_xlate(x0 file offset, x1 length) -> x0 = address of those bytes, or 0
-// unless all of them lie in one gap. Leaf; clobbers x9-x13.
+// ld_add_item(x0 file offset, x1 length, x2 address of the engine's pointer)
+// -> 0, or nonzero if the bytes are not all inside the file: a place in the
+// small block (at the file's alignment modulo 64) for a range the engine
+// reads as it is. Leaf; clobbers x9-x13.
 // ----------------------------------------------------------------------------
-        .type ld_xlate, %function
-ld_xlate:
+        .type ld_add_item, %function
+ld_add_item:
         ADDR    x9, g_ld
-        ldr     x10, [x9, #LD_NGAP]
-        ADDR    x9, ld_gaps
-1:
-        cbz     x10, 8f
-        ldp     x11, x12, [x9, #GP_OFF]
-        subs    x13, x0, x11
-        b.lo    2f
-        cmp     x13, x12
-        b.hi    2f
-        sub     x12, x12, x13                   // bytes from the offset to the gap's end
-        cmp     x1, x12
-        b.hi    2f
-        ldr     x0, [x9, #GP_PTR]
-        add     x0, x0, x13
-        ret
-2:
-        add     x9, x9, #GP_SIZE
-        sub     x10, x10, #1
-        b       1b
-8:
+        ldr     x10, [x9, #LD_SIZE]
+        cmp     x0, x10
+        b.hi    8f
+        sub     x10, x10, x0
+        cmp     x1, x10
+        b.hi    8f
+        ldr     x10, [x9, #LD_NITEM]
+        cmp     x10, #LD_MAX_ITEMS
+        b.hs    8f
+        add     x11, x10, #1
+        str     x11, [x9, #LD_NITEM]
+        ADDR    x11, ld_items
+        add     x11, x11, x10, lsl #5           // IT_SIZE
+        ldr     x12, [x9, #LD_SMALL_BYTES]
+        sub     x13, x0, x12
+        and     x13, x13, #63
+        add     x12, x12, x13                   // position
+        stp     x0, x1, [x11, #IT_OFF]
+        stp     x12, x2, [x11, #IT_POS]
+        add     x12, x12, x1
+        str     x12, [x9, #LD_SMALL_BYTES]
         mov     x0, #0
         ret
-        .size ld_xlate, . - ld_xlate
+8:
+        mov     x0, #-1
+        ret
+        .size ld_add_item, . - ld_add_item
 
 // ----------------------------------------------------------------------------
 // ld_read(x0 offset, x1 length, x2 dst) -> 0, or nonzero: outside the file,
@@ -992,6 +1004,7 @@ ld_linux_load:
         bl      q8_load_policy
         ADDR    x0, ld_linux_ops
         mov     x1, x19
+        ADDR    x2, ld_linux_map
         bl      model_load
         mov     x19, x0
         mov     x0, #0
@@ -1057,6 +1070,27 @@ ld_linux_alloc:
 ld_linux_free:
         b       sys_munmap
 
+// map(x0 offset, x1 length) -> address of those file bytes, or 0. The mapping
+// starts on a 64 KiB boundary of the file (a multiple of every page size).
+ld_linux_map:
+        and     x9, x0, #0xFFFF                 // bytes before the offset
+        sub     x5, x0, x9                      // file offset of the mapping
+        add     x1, x1, x9                      // length
+        mov     x0, #0
+        mov     x2, #PROT_READ
+        mov     x3, #MAP_PRIVATE
+        ADDR    x4, ld_linux_fd
+        ldr     x4, [x4]
+        mov     x8, #SYS_mmap
+        svc     #0
+        cmn     x0, #4096
+        b.hi    1f                              // -errno
+        add     x0, x0, x9
+        ret
+1:
+        mov     x0, #0
+        ret
+
         .section .rodata
 ld_e_overlap:   .asciz "error: tensors in the model file overlap\n"
 ld_e_tok:       .asciz "error: tokenizer offsets in the model file do not ascend\n"
@@ -1070,8 +1104,6 @@ ld_linux_ops:
         .balign 64
 g_ld:
         .skip   LD_END
-g_ld_stream:                                    // --stream-load
-        .skip   8
 ld_linux_fd:
         .skip   8
         .balign 64
@@ -1081,5 +1113,5 @@ ld_desc:                                        // layer table of a v3 file
         .skip   MODEL_MAX_LAYERS * DESC_STRIDE
 ld_mats:
         .skip   LD_MAX_MATS * ME_SIZE
-ld_gaps:
-        .skip   (LD_MAX_MATS + 1) * GP_SIZE
+ld_items:
+        .skip   LD_MAX_ITEMS * IT_SIZE

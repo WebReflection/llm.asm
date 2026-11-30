@@ -3,7 +3,7 @@
 // Byte-level BPE encoder, raw token-byte writer and Qwen3 chat template.
 //
 // Uses the pre-built Fibonacci-hashed open-addressing merge table directly
-// from the mmap'd .asmbin file (zero heap allocations, zero libc).
+// from the loaded model (zero heap allocations, zero libc).
 //
 //   tok_encode_bpe        (x0 text, x1 len, x2 uint32 *out, x3 max_toks) -> x0 n
 //   tok_build_chat_prompt (x0 prompt, x1 out, x2 max_toks, x3 raw, x4 think) -> x0 n

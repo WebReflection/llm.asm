@@ -19,14 +19,10 @@
 //     ", q4=<name>" when the model holds Q4 tensors; other
 //     builds reject --kernel and print no kernel name. --midr <hex> replaces
 //     the MIDR_EL1 value read from sysfs (test hook for the selection table).
-//     --numa-interleave=0|1 turns the interleaved weight copy off / on
-//     (default: on when more than one NUMA node is online and -t >= 3,
-//     Q8_NUMA_MIN_THREADS in q8sel.inc; --numa-online
+//     --numa-interleave=0|1 turns the interleaved placement of the weights
+//     off / on (default: on when more than one NUMA node is online and
+//     -t >= 3, Q8_NUMA_MIN_THREADS in q8sel.inc; --numa-online
 //     <list> replaces the sysfs node list, a test hook).
-//     --keep-mapped-weights (test hook, every build): keep the file pages of
-//     weight matrices that were copied (q8_prepare_model releases them).
-//     --stream-load (test hook, every build): read the model through the
-//     streaming loader (loader.s) instead of mapping the file.
 //     None of these options is in the usage text (the usage cases compare it).
 // ============================================================================
 
@@ -327,19 +323,9 @@ _start:
         STQ     x0, opt_cg_root
         b       .Larg_next
 .Lchk_proc_cg:
-        FLAG    flg_proc_cg, .Lchk_keep
+        FLAG    flg_proc_cg, .Lchk_help
         NEXTARG
         STQ     x0, opt_proc_cg
-        b       .Larg_next
-.Lchk_keep:
-        FLAG    flg_keep, .Lchk_stream
-        mov     x0, #1
-        bl      q8_set_keep_source
-        b       .Larg_next
-.Lchk_stream:
-        FLAG    flg_stream, .Lchk_help
-        mov     x10, #1
-        STQ     x10, g_ld_stream
         b       .Larg_next
 .Lchk_help:
         mov     x0, x22
@@ -376,7 +362,7 @@ _start:
 
         // Q8 kernel: forced (--kernel) or chosen from MIDR_EL1 and the thread
         // count (fast default build; a no-op stub in the others). Before
-        // model_init: q8_prepare_model copies weights only for some kernels.
+        // model_init: the loader lays the weights out for the selected kernels.
         mov     x24, #-1
         LDQ     x0, opt_kernel
         cbz     x0, 1f
@@ -426,7 +412,7 @@ _start:
         cbnz    x0, .Lerr_numa_build
         LDQ     x0, opt_model
 
-        // Load & mmap model
+        // Load the model
         LDQ     x1, opt_ctx_len
         bl      model_init
         tbnz    x0, #63, .Lerr_model
@@ -1741,8 +1727,6 @@ flg_numa_online: .asciz "--numa-online"
 flg_cpus:       .asciz "--cpus"
 flg_cg_root:    .asciz "--cgroup-root"
 flg_proc_cg:    .asciz "--proc-cgroup"
-flg_keep:       .asciz "--keep-mapped-weights"
-flg_stream:     .asciz "--stream-load"
 flg_h:          .asciz "-h"
 flg_help:       .asciz "--help"
 

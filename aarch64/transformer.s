@@ -13,9 +13,10 @@
 //     write strength, state update, gated RMSNorm -> out-proj + residual
 //   - both: RMSNorm -> fused gate/up -> SwiGLU -> down + residual
 //   - final RMSNorm -> tied LM head logits
-// model_init turns the file's layer layout (uniform stride in v1 / v2, the
-// descriptor table in v3) into one table of pointers (CTX_LAYER_TAB), which
-// transformer_forward and q8_prepare_model walk.
+// The model is read by loader.s (model_load), which turns the file's layer
+// layout (uniform stride in v1 / v2, the descriptor table in v3) into one
+// table of pointers (CTX_LAYER_TAB) that transformer_forward walks.
+// model_init opens the file for it and allocates the arena.
 //
 // Exports (AAPCS64, same names as x86):
 //   g_ctx                (CTX_SIZE bytes, .bss, layout in constants.inc)
@@ -78,7 +79,7 @@
 // Returns 0 on success, negative error code on failure (same codes as x86).
 // Frame: x29/x30, x19..x28 saved at [sp, 0..96), struct stat at [sp, 96).
 // x19 = g_ctx, x20 = max_seq_override, x21 = fd, x22 = file size,
-// x23 = mmap base, x24 = running arena offset.
+// x24 = running arena offset. -2 / -3 / -5 are the loader's (model_load).
 // ----------------------------------------------------------------------------
         .equ    MI_STAT, 96
         .equ    MI_FRAME, 96 + STAT_SIZE
@@ -103,7 +104,7 @@ model_init:
         mov     x20, x1                         // max_seq_override
 
         // A model loaded before this program started (bare metal: the load
-        // step of the engine interface, loader.s): only the arena is left.
+        // step of the engine interface): only the arena is left.
         ADDR    x9, g_ld
         ldr     x10, [x9, #LD_STATE]
         cbz     x10, 1f
@@ -128,11 +129,9 @@ model_init:
         tbnz    x0, #63, .Lmi_err_close
         ldr     x22, [sp, #MI_STAT + STAT_ST_SIZE]
 
-        // --stream-load: read the file through the streaming loader instead
-        // of mapping it
-        ADDR    x9, g_ld_stream
-        ldr     x9, [x9]
-        cbz     x9, 2f
+        // Read it through the streaming loader (loader.s): header checks,
+        // dimensions and pointers into g_ctx, every tensor in its kernel's
+        // layout. Nothing stays mapped.
         mov     x0, x21
         mov     x1, x22
         bl      ld_linux_load
@@ -142,288 +141,11 @@ model_init:
         mov     x0, x23
         cbnz    x0, .Lmi_ret
 .Lmi_loaded:
-        mov     x28, #1                         // no mapping; the layer table is the loader's
         ldr     x9, [x19, #CTX_MAX_SEQ]         // the header's value
         cbz     x20, .Lmi_arena
         cmp     x20, x9
         b.hi    .Lmi_arena
         str     x20, [x19, #CTX_MAX_SEQ]
-        b       .Lmi_arena
-2:
-
-        // mmap entire .asmbin read-only
-        mov     x0, x22
-        mov     x1, x21
-        bl      sys_mmap_file
-        mov     x23, x0                         // mmap_base
-
-        // Close fd (mmap keeps mapping alive)
-        mov     x0, x21
-        bl      sys_close
-
-        tbnz    x23, #63, .Lmi_err_mmap
-
-        // Verify header magic and version: v1 fp32 scales, v2 fp16 scales.
-        // Version 3 is two layouts, told apart by the layer stride:
-        //   stride == 0: Qwen3.5, layers through the descriptor table
-        //   stride != 0: Qwen3 with Q4 tensors (v2 header + HDR_FLAG_Q4_*,
-        //                same rules as shared/transformer.asm)
-        // x25 = layout (1, 2, 3; a Q4 file counts as 2), w26 = Q4C_* groups,
-        // w27 = Q4 embedding, w28 = Q4 type.
-        ldr     w9, [x23, #HDR_MAGIC]
-        movz    w10, #(ASMBIN_MAGIC & 0xFFFF)
-        movk    w10, #(ASMBIN_MAGIC >> 16), lsl #16
-        cmp     w9, w10
-        b.ne    .Lmi_err_bad_hdr
-        mov     w26, #0
-        mov     w27, #0
-        mov     w28, #0
-        ldr     w25, [x23, #HDR_VERSION]
-        cmp     w25, #ASMBIN_VERSION
-        b.lo    .Lmi_err_bad_hdr
-        cmp     w25, #ASMBIN_VERSION_V3
-        b.hi    .Lmi_err_bad_hdr
-        b.ne    1f
-        ldr     w10, [x23, #HDR_FLAGS]
-        ldr     x9, [x23, #HDR_LAYER_STRIDE]
-        cbnz    x9, 4f
-        // Qwen3.5 layout: no Q4 tensors
-        adr     x0, me_v3_q35q4
-        mov     w11, #(HDR_FLAG_Q4_LAYERS | HDR_FLAG_Q4_EMBED | HDR_FLAG_Q4K)
-        tst     w10, w11
-        b.ne    .Lmi_err_shape
-        b       1f
-4:
-        // Q4 layout: the 128-byte header, so no layer table behind it
-        adr     x0, me_v3_q4tab
-        ldr     x9, [x23, #HDR_OFF_TOKENIZER]
-        cmp     x9, #ASMBIN_V3_HEADER
-        b.hs    .Lmi_err_shape
-        mov     w25, #ASMBIN_VERSION_V2         // from here on a v2 file with Q4 info
-        tst     w10, #HDR_FLAG_FP16_SCALES
-        b.eq    .Lmi_err_bad_hdr                // Q4 always uses fp16 block scales
-        tst     w10, #HDR_FLAG_Q4_EMBED
-        cset    w27, ne
-        tst     w10, #HDR_FLAG_Q4K
-        mov     w28, #1                         // 1 = Q4_0, 2 = Q4_K
-        cinc    w28, w28, ne
-        tst     w10, #HDR_FLAG_Q4_LAYERS
-        b.eq    1f
-        ldr     w11, [x23, #HDR_Q4_MASK]        // bit i: q,k,v,o,gate,up,down
-        ands    w11, w11, #0x7F
-        mov     w12, #0x7F
-        csel    w11, w12, w11, eq               // 0 = all seven
-        ands    w12, w11, #0x07                 // q|k|v are one fused matmul: all or none
-        b.eq    5f
-        cmp     w12, #0x07
-        b.ne    .Lmi_err_bad_hdr
-        orr     w26, w26, #Q4C_QKV
-5:
-        tbz     w11, #3, 6f
-        orr     w26, w26, #Q4C_O
-6:
-        ands    w12, w11, #0x30                 // gate|up fused as well
-        b.eq    7f
-        cmp     w12, #0x30
-        b.ne    .Lmi_err_bad_hdr
-        orr     w26, w26, #Q4C_GU
-7:
-        tbz     w11, #6, 1f
-        orr     w26, w26, #Q4C_DOWN
-1:
-        str     w26, [x19, #CTX_Q4_LAYERS]
-        str     w27, [x19, #CTX_Q4_EMBED]
-        str     w28, [x19, #CTX_Q4_TYPE]
-        // Shape / layout checks (same order and messages as shared/transformer.asm)
-        orr     w2, w26, w27, lsl #4
-        orr     w2, w2, w28, lsl #8             // Q4 info: groups | embed << 4 | type << 8
-        mov     x0, x23
-        mov     x1, x22
-        cmp     w25, #ASMBIN_VERSION_V3
-        b.eq    1f
-        bl      model_check
-        b       2f
-1:
-        mov     x2, #0                          // header, and the layer table inside the file
-        bl      model_check_v3
-        cbnz    x0, .Lmi_err_shape
-        mov     x0, x23
-        mov     x1, x22
-        ldr     x2, [x23, #HDR_OFF_LAYER_TABLE]
-        add     x2, x2, x23
-        bl      model_check_v3
-2:
-        cbnz    x0, .Lmi_err_shape
-        str     x25, [x19, #CTX_VERSION]
-        ldr     w10, [x23, #HDR_FLAGS]
-        tst     w10, #HDR_FLAG_FP16_SCALES
-        cset    w0, ne
-        cmp     w25, #ASMBIN_VERSION_V2         // v2 always has fp16 scales
-        b.ne    2f
-        mov     w0, #1
-2:
-        str     w0, [x19, #CTX_FP16_SCALES]
-        add     w10, w0, #3                     // 3 for fp32 (K>>3), 4 for fp16 (K>>4)
-        str     w10, [x19, #CTX_SCALE_SHIFT]
-        bl      matmul_set_fp16
-        mov     x0, #0
-        bl      matmul_set_wq4                  // until transformer_forward selects per tensor
-
-        str     x23, [x19, #CTX_MMAP_BASE]
-        str     x22, [x19, #CTX_MMAP_SIZE]
-
-        // Load scalar dimensions from header (u32 -> u64)
-        ldr     w9, [x23, #HDR_DIM]
-        str     x9, [x19, #CTX_DIM]
-        ldr     w9, [x23, #HDR_HIDDEN_DIM]
-        str     x9, [x19, #CTX_HIDDEN_DIM]
-        ldr     w9, [x23, #HDR_N_LAYERS]
-        str     x9, [x19, #CTX_N_LAYERS]
-        ldr     w9, [x23, #HDR_N_HEADS]
-        str     x9, [x19, #CTX_N_HEADS]
-        ldr     w10, [x23, #HDR_N_KV_HEADS]
-        str     x10, [x19, #CTX_N_KV_HEADS]
-        ldr     w11, [x23, #HDR_HEAD_DIM]
-        str     x11, [x19, #CTX_HEAD_DIM]
-
-        // q_dim = n_heads * head_dim; kv_dim = n_kv_heads * head_dim
-        mul     x12, x9, x11
-        str     x12, [x19, #CTX_Q_DIM]
-        mul     x12, x10, x11
-        str     x12, [x19, #CTX_KV_DIM]
-
-        ldr     w9, [x23, #HDR_VOCAB_SIZE]
-        str     x9, [x19, #CTX_VOCAB_SIZE]
-        ldr     w9, [x23, #HDR_MAX_SEQ_LEN]
-        cbz     x20, 3f
-        cmp     x20, x9
-        b.hi    3f
-        mov     x9, x20
-3:
-        str     x9, [x19, #CTX_MAX_SEQ]
-
-        ldr     x9, [x23, #HDR_LAYER_STRIDE]
-        str     x9, [x19, #CTX_LAYER_STRIDE]
-        ldr     w9, [x23, #HDR_HT_MASK]
-        str     x9, [x19, #CTX_HT_MASK]
-        ldr     w9, [x23, #HDR_EOS_1]
-        str     x9, [x19, #CTX_EOS_1]
-        ldr     w9, [x23, #HDR_EOS_2]
-        str     x9, [x19, #CTX_EOS_2]
-        ldr     w9, [x23, #HDR_RMS_EPS]
-        str     w9, [x19, #CTX_RMS_EPS]
-        ldr     w9, [x23, #HDR_ROPE_THETA]
-        str     w9, [x19, #CTX_ROPE_THETA]
-
-        // What v3 adds. v1 / v2 (the header ends at 128): Qwen3 values, i.e.
-        // rotary dims = head_dim, no output gate, no DeltaNet layers, every
-        // token id may be picked, the Qwen3 template ids.
-        ldr     x9, [x19, #CTX_HEAD_DIM]
-        str     x9, [x19, #CTX_ROT_DIM]
-        str     xzr, [x19, #CTX_FLAGS2]
-        str     xzr, [x19, #CTX_GATE_DIM]
-        str     xzr, [x19, #CTX_LIN_HEADS]
-        str     xzr, [x19, #CTX_LIN_DIM]
-        str     xzr, [x19, #CTX_VAL_DIM]
-        str     xzr, [x19, #CTX_CONV_DIM]
-        str     xzr, [x19, #CTX_N_LIN]
-        str     xzr, [x19, #CTX_TPL_THINK_NL]
-        ldr     x9, [x19, #CTX_N_LAYERS]
-        str     x9, [x19, #CTX_N_FULL]
-        ldr     x9, [x19, #CTX_VOCAB_SIZE]
-        str     x9, [x19, #CTX_SAMPLE_N]
-        add     x12, x23, #HDR_TOK_IM_START     // v3: header ids (0 -> Qwen3 id)
-        cmp     w25, #ASMBIN_VERSION_V3
-        b.eq    4f
-        adr     x12, mi_tok_zero                // v1 / v2: every id is the Qwen3 one
-4:
-        adr     x13, mc_tok_default + 4         // from im_start on
-        add     x14, x19, #CTX_TOK_IM_START
-        mov     x15, #8                         // im_start .. nl2, same order in all three
-5:
-        ldr     w9, [x12], #4
-        ldr     w10, [x13], #4
-        cmp     w9, #0
-        csel    w9, w10, w9, eq
-        str     x9, [x14], #8
-        subs    x15, x15, #1
-        b.ne    5b
-        cmp     w25, #ASMBIN_VERSION_V3
-        b.ne    .Lmi_v3_done
-
-        ldr     w9, [x23, #HDR_ROT_DIM]
-        cbz     w9, 6f
-        str     x9, [x19, #CTX_ROT_DIM]
-6:
-        ldr     w9, [x23, #HDR_FLAGS2]
-        str     x9, [x19, #CTX_FLAGS2]
-        tbz     w9, #0, 7f                      // HDR_FLAG2_ATTN_OUT_GATE
-        ldr     x10, [x19, #CTX_Q_DIM]
-        str     x10, [x19, #CTX_GATE_DIM]
-7:
-        ldr     w9, [x23, #HDR_ARGMAX_LIMIT]
-        cbz     w9, 8f
-        str     x9, [x19, #CTX_SAMPLE_N]
-8:
-        ldr     w9, [x23, #HDR_TOK_IM_START]
-        cmp     w9, #0
-        cset    x9, ne
-        str     x9, [x19, #CTX_TPL_THINK_NL]
-        // layer types (model_check_v3 allowed only 0 and 1)
-        ldr     x9, [x23, #HDR_OFF_LAYER_TABLE]
-        add     x9, x9, x23
-        ldr     x10, [x19, #CTX_N_LAYERS]
-        mov     x11, #0                         // DeltaNet layers
-9:
-        ldr     w12, [x9], #DESC_STRIDE
-        add     x11, x11, x12
-        subs    x10, x10, #1
-        b.ne    9b
-        str     x11, [x19, #CTX_N_LIN]
-        ldr     x10, [x19, #CTX_N_LAYERS]
-        sub     x10, x10, x11
-        str     x10, [x19, #CTX_N_FULL]
-        cbz     x11, .Lmi_v3_done
-        ldr     w9, [x23, #HDR_N_LIN_V_HEADS]
-        str     x9, [x19, #CTX_LIN_HEADS]
-        ldr     w10, [x23, #HDR_LIN_V_DIM]
-        str     x10, [x19, #CTX_LIN_DIM]
-        mul     x9, x9, x10
-        str     x9, [x19, #CTX_VAL_DIM]         // Hv * Dv
-        ldr     w10, [x23, #HDR_N_LIN_K_HEADS]
-        ldr     w11, [x23, #HDR_LIN_K_DIM]
-        mul     x10, x10, x11
-        add     x9, x9, x10, lsl #1
-        str     x9, [x19, #CTX_CONV_DIM]        // 2*Hk*Dk + Hv*Dv
-.Lmi_v3_done:
-
-        // Resolve pointers into mmap'd .asmbin
-        ldr     x9, [x23, #HDR_OFF_TOKENIZER]
-        add     x9, x9, x23                     // tok_base
-        ldr     x10, [x9, #TOKH_OFF_B2T]
-        add     x10, x10, x9
-        str     x10, [x19, #CTX_B2T_PTR]
-        ldr     x10, [x9, #TOKH_OFF_OFFSETS]
-        add     x10, x10, x9
-        str     x10, [x19, #CTX_TOK_OFFS_PTR]
-        ldr     x10, [x9, #TOKH_OFF_BYTES]
-        add     x10, x10, x9
-        str     x10, [x19, #CTX_TOK_BYTES_PTR]
-        ldr     x10, [x9, #TOKH_OFF_HT]
-        add     x10, x10, x9
-        str     x10, [x19, #CTX_HT_PTR]
-
-        ldr     x9, [x23, #HDR_OFF_EMBED]
-        add     x9, x9, x23
-        str     x9, [x19, #CTX_EMB_PTR]
-        ldr     x9, [x23, #HDR_OFF_LAYERS]
-        add     x9, x9, x23
-        str     x9, [x19, #CTX_LAYERS_PTR]
-        ldr     x9, [x23, #HDR_OFF_FINAL_NORM]
-        add     x9, x9, x23
-        str     x9, [x19, #CTX_FINAL_NORM_PTR]
-
-        mov     x28, #0                         // mapped file
 .Lmi_arena:
         // Arena layout: exact 64-byte aligned relative offsets, relocated below
         mov     x24, #0
@@ -529,11 +251,6 @@ model_init:
         ldr     x9, [x19, #CTX_CONV_DIM]
         lsl     x9, x9, #2
         ALLOC_BUF CTX_BUF_ONES, x9
-        cbnz    x28, 1f                         // loader.s keeps its own table
-        ldr     x9, [x19, #CTX_N_LAYERS]
-        lsl     x9, x9, #7                      // LT_STRIDE
-        ALLOC_BUF CTX_LAYER_TAB, x9
-1:
         ALIGN64 x24
         str     x24, [x19, #CTX_ARENA_SIZE]
 
@@ -554,7 +271,6 @@ model_init:
         b.ne    4b
         add     x9, x19, #CTX_BUF_DN_STATE
         mov     w10, #CTX_N_RELOC2
-        sub     w10, w10, w28                   // CTX_LAYER_TAB is the last of them
 5:
         ldr     x11, [x9]
         add     x11, x11, x0
@@ -578,45 +294,11 @@ model_init:
         ldr     s0, [x19, #CTX_ROPE_THETA]
         bl      init_rope_freqs
 
-        cbnz    x28, 8f                         // loaded: table and kernel layouts exist
-        mov     x0, x19
-        mov     x2, x23
-        ldr     x1, [x23, #HDR_OFF_LAYER_TABLE] // (v3 only; unused otherwise)
-        add     x1, x1, x23
-        bl      model_layer_table
-
-        // fast tunable repack build: interleaved copies of the matmul weights
-        // (a no-op stub in every other build; see matmul.s / q8il.inc)
-        mov     x0, x19
-        bl      q8_prepare_model
-8:
         mov     x0, #0                          // success
         b       .Lmi_ret
 
 .Lmi_err_arena:
         mov     x0, #-4
-        cbnz    x28, .Lmi_ret
-        mov     x0, x23
-        mov     x1, x22
-        bl      sys_munmap
-        mov     x0, #-4
-        b       .Lmi_ret
-.Lmi_err_shape:
-        adrp    x9, g_model_err
-        str     x0, [x9, :lo12:g_model_err]
-        mov     x0, x23
-        mov     x1, x22
-        bl      sys_munmap
-        mov     x0, #-5
-        b       .Lmi_ret
-.Lmi_err_bad_hdr:
-        mov     x0, x23
-        mov     x1, x22
-        bl      sys_munmap
-        mov     x0, #-3
-        b       .Lmi_ret
-.Lmi_err_mmap:
-        mov     x0, #-2
         b       .Lmi_ret
 .Lmi_err_close:
         mov     x0, x21
@@ -1230,7 +912,8 @@ mi_tok_zero:
         .word   0, 0, 0, 0, 0, 0, 0, 0
 
 // ----------------------------------------------------------------------------
-// void model_free(void)            Unmaps arena and .asmbin file.
+// void model_free(void)            Unmaps the arena. The loaded model stays
+// (the process is about to exit).
 // ----------------------------------------------------------------------------
         .type model_free, %function
 model_free:
@@ -1243,11 +926,6 @@ model_free:
         ldr     x1, [x19, #CTX_ARENA_SIZE]
         bl      sys_munmap
 1:
-        ldr     x0, [x19, #CTX_MMAP_BASE]
-        cbz     x0, 2f
-        ldr     x1, [x19, #CTX_MMAP_SIZE]
-        bl      sys_munmap
-2:
         ldr     x19, [sp, #16]
         ldp     x29, x30, [sp], #32
         ret

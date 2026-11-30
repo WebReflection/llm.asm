@@ -28,12 +28,8 @@
         .equ    Q8_TAB_MAX, 1024
         .equ    Q8_MADV_HUGEPAGE, 14            // include/uapi/asm-generic/mman-common.h
         .equ    Q8_SYS_MADVISE, 233             // include/uapi/asm-generic/unistd.h
-        .equ    Q8_MADV_DONTNEED, 4
-        .equ    Q8_EINVAL, 22
 
-        .global q8_prepare_model
         .global q8_register
-        .global q8_set_keep_source
 
 // U (v26) = per-row int totals of one block: x in v0/v1, the block's 128
 // weight bytes in v2-v7, v24, v25 (16-byte pieces 0..7).
@@ -727,189 +723,6 @@ q8_copy_plain:
         .size q8_copy_plain, . - q8_copy_plain
         .endif
 
-// ----------------------------------------------------------------------------
-// q8_release_src(x0 W, x1 M, x2 K, x3 wtype): after W was copied, drop the file-mapping
-// pages that lie wholly inside W's M rows (madvise MADV_DONTNEED on the
-// page-aligned interior), so the original and the copy are not both
-// resident. Pages shared with anything else (norm weights next to the
-// matrix, a neighbouring matrix) are kept. The mapping is private and never
-// written: a later read would fault the same file bytes back in. The page
-// size is not known here: 4 KiB alignment first, then 16 and 64 KiB while
-// madvise says EINVAL. Nothing happens after q8_set_keep_source(1).
-// Clobbers x0-x5, x8-x12.
-// ----------------------------------------------------------------------------
-        .type q8_release_src, %function
-q8_release_src:
-        adrp    x9, q8_keep_src
-        ldr     x9, [x9, :lo12:q8_keep_src]
-        cbnz    x9, 9f
-        mov     x5, x0                          // start
-        mov     x11, x1
-        mov     x12, x30
-        mov     x0, x2
-        mov     x1, x3
-        bl      q8_row_stride
-        mov     x30, x12
-        mul     x10, x0, x11
-        add     x4, x5, x10                     // end of the matrix
-        mov     x3, #4096                       // page size guess
-1:
-        sub     x9, x3, #1
-        add     x0, x5, x9
-        bic     x0, x0, x9                      // first whole page
-        bic     x1, x4, x9                      // end of the last whole page
-        subs    x1, x1, x0
-        b.ls    9f
-        mov     x2, #Q8_MADV_DONTNEED
-        mov     x8, #Q8_SYS_MADVISE
-        svc     #0
-        cmn     x0, #Q8_EINVAL
-        b.ne    9f
-        cmp     x3, #65536
-        b.hs    9f
-        lsl     x3, x3, #2
-        b       1b
-9:
-        ret
-        .size q8_release_src, . - q8_release_src
-
-// void q8_set_keep_source(x0 keep): keep != 0 -> q8_prepare_model leaves the
-// copied matrices' file pages alone (test hook --keep-mapped-weights). Leaf.
-        .type q8_set_keep_source, %function
-q8_set_keep_source:
-        adrp    x9, q8_keep_src
-        str     x0, [x9, :lo12:q8_keep_src]
-        ret
-        .size q8_set_keep_source, . - q8_set_keep_source
-
-// ----------------------------------------------------------------------------
-// void q8_prepare_model(x0 ctx): q8_register every matrix the transformer
-// passes to tp_matmul_q8_0 (the layer table of model_init): per layer the
-// fused projection (attention: Q/K/V and the output gate rows; DeltaNet:
-// qkv and z), the output projection, fused gate/up, down_proj; then the tied
-// embedding (LM head; dequant_row_q8_0 keeps reading the file mapping).
-// Every layer matrix that got a copy has its file pages released right away
-// (q8_release_src), so peak RSS is about one copy of the weights; the
-// embedding's are kept (token lookups read them).
-// ----------------------------------------------------------------------------
-// x3 = weight type of projection group bit (a Q4C_* bit; 0 = the tied
-// embedding). x19 = ctx, w28 = CTX_Q4_LAYERS.
-.macro  QTYPE3 bit
-        .if     \bit
-        ldr     w3, [x19, #CTX_Q4_TYPE]
-        tst     w28, #\bit
-        csel    w3, w3, wzr, ne
-        .else
-        ldr     w3, [x19, #CTX_Q4_EMBED]
-        .endif
-.endm
-
-// q8_register the matrix if a copy is wanted for its weight type (the NUMA
-// copy, or a kernel with a repack function); x0 = the copy or 0.
-.macro  QREG wreg, mreg, kreg, bit
-        QTYPE3  \bit
-        mov     x0, #0
-        .if     Q8_RTSEL
-        adrp    x9, q8_numa_on
-        ldr     x9, [x9, :lo12:q8_numa_on]
-        cbnz    x9, .Lqg\@
-        adrp    x9, q8_rp_fn
-        add     x9, x9, :lo12:q8_rp_fn
-        ldr     x9, [x9, x3, lsl #3]
-        cbz     x9, .Lqs\@
-        .else
-        cbnz    x3, .Lqs\@                      // tunable repack build: Q8_0 only
-        .endif
-.Lqg\@:
-        mov     x0, \wreg
-        mov     x1, \mreg
-        mov     x2, \kreg
-        bl      q8_register
-.Lqs\@:
-.endm
-
-// QREG, then release W's file pages if the copy was made
-.macro  QREGR wreg, mreg, kreg, bit
-        QREG    \wreg, \mreg, \kreg, \bit
-        cbz     x0, .Lqr\@
-        QTYPE3  \bit
-        mov     x0, \wreg
-        mov     x1, \mreg
-        mov     x2, \kreg
-        bl      q8_release_src
-.Lqr\@:
-.endm
-
-        .type q8_prepare_model, %function
-q8_prepare_model:
-        stp     x29, x30, [sp, #-96]!
-        mov     x29, sp
-        stp     x19, x20, [sp, #16]
-        stp     x21, x22, [sp, #32]
-        stp     x23, x24, [sp, #48]
-        stp     x25, x26, [sp, #64]
-        stp     x27, x28, [sp, #80]
-        mov     x19, x0
-        .if     Q8_RTSEL
-        adrp    x9, q8_numa_on                  // NUMA: copies under an interleave
-        ldr     x0, [x9, :lo12:q8_numa_on]      // policy, for every kernel
-        cbz     x0, 4f
-        bl      q8_mempolicy
-        b       5f
-4:
-        adrp    x9, q8_rp_fn                    // otherwise copies only for the
-        add     x9, x9, :lo12:q8_rp_fn          // interleaved kernels
-        ldp     x10, x11, [x9]
-        ldr     x9, [x9, #16]
-        orr     x10, x10, x11
-        orr     x10, x10, x9
-        cbz     x10, 3f
-5:
-        .endif
-        mov     x20, #0                         // layer
-        ldr     x21, [x19, #CTX_DIM]
-        ldr     x22, [x19, #CTX_LAYER_TAB]      // entry (transformer.s model_layer_table)
-        ldr     x24, [x19, #CTX_HIDDEN_DIM]
-        ldr     w28, [x19, #CTX_Q4_LAYERS]
-1:
-        ldr     x9, [x19, #CTX_N_LAYERS]
-        cmp     x20, x9
-        b.hs    2f
-        ldr     x23, [x22, #LT_SLOT + 2*8]      // W_proj: [q | k | v | gate] or [qkv | z]
-        ldr     x26, [x22, #LT_PROJ_M]
-        QREGR   x23, x26, x21, Q4C_QKV
-        ldr     x23, [x22, #LT_SLOT + 3*8]      // W_out [dim, q_dim or DeltaNet value width]
-        ldr     x26, [x22, #LT_OUT_K]
-        QREGR   x23, x21, x26, Q4C_O
-        ldr     x23, [x22, #LT_SLOT + 4*8]      // gate_proj rows, then up_proj rows
-        lsl     x26, x24, #1
-        QREGR   x23, x26, x21, Q4C_GU
-        ldr     x23, [x22, #LT_SLOT + 5*8]      // down_proj [dim, hidden]
-        QREGR   x23, x21, x24, Q4C_DOWN
-        add     x22, x22, #LT_STRIDE
-        add     x20, x20, #1
-        b       1b
-2:
-        ldr     x23, [x19, #CTX_EMB_PTR]
-        ldr     x26, [x19, #CTX_VOCAB_SIZE]
-        QREG    x23, x26, x21, 0
-        .if     Q8_RTSEL
-        mov     x0, #0                          // back to the default policy
-        adrp    x9, q8_numa_on
-        ldr     x9, [x9, :lo12:q8_numa_on]
-        cbz     x9, 3f
-        bl      q8_mempolicy
-        .endif
-3:
-        ldp     x27, x28, [sp, #80]
-        ldp     x25, x26, [sp, #64]
-        ldp     x23, x24, [sp, #48]
-        ldp     x21, x22, [sp, #32]
-        ldp     x19, x20, [sp, #16]
-        ldp     x29, x30, [sp], #96
-        ret
-        .size q8_prepare_model, . - q8_prepare_model
-
         .if     Q8_REPACK_TEST || Q8_RTSEL
 // ----------------------------------------------------------------------------
 // q8i_scratch (test builds, and kernel-test drivers of the Q8_RTSEL build after
@@ -996,8 +809,6 @@ q8i_scratch:
         .bss
         .balign 16
 q8_tab_n:
-        .skip   8
-q8_keep_src:
         .skip   8
 q8_tab:
         .skip   (Q8_TAB_MAX * 16)

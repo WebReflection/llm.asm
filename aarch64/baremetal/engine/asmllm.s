@@ -202,6 +202,7 @@ engine_load:
         cbnz    x0, .Lel_whole
         add     x0, x19, #ENV_READ              // read, alloc, free: the loader's three
         ldr     x1, [x19, #ENV_FILE_SIZE]
+        mov     x2, #0                          // nothing can be mapped here
         bl      model_load
         cbz     x0, 8f
         ADRL    x9, s_load_err

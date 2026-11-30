@@ -157,6 +157,7 @@
 .equ LD_OPS_ALLOC,          8           // void *alloc(x0 bytes, x1 LD_ALLOC_* flags): memory or 0
 .equ LD_OPS_FREE,           16          // void free(x0 block, x1 bytes)
 .equ LD_ALLOC_HUGE,         1           // weights of an interleaved kernel: huge pages welcome
+.equ LD_MAP_MIN,            0x100000    // items from this size on are mapped where the platform can
 .equ LD_SCRATCH_BYTES,      0x800000    // rows on their way into a kernel layout
 // g_ld (loader state)
 .equ LD_READ,               0           // the three functions above
@@ -172,10 +173,13 @@
 .equ LD_WBLK,               80          // block of the matrices, in their kernel layouts
 .equ LD_WBLK_BYTES,         88
 .equ LD_NMAT,               96
-.equ LD_NGAP,               104
+.equ LD_NITEM,              104
 .equ LD_FILE_BYTES,         112         // bytes read from the file
+.equ LD_TOKLEN,             120         // length of the token bytes (last token offset)
 .equ LD_HDR,                128         // copy of the file header (ASMBIN_V3_HEADER bytes)
-.equ LD_END,                384
+.equ LD_TOKH,               384         // copy of the tokenizer section header
+.equ LD_MAP,                448         // optional: void *map(x0 offset, x1 length), or 0
+.equ LD_END,                456
 
 // --- Limits ---
 .equ MAX_THREADS,           64
@@ -244,7 +248,7 @@
 .equ CTX_BUF_MISC,          400         // 1 KiB scratch: +0 a[H], +128 b[H]
 .equ CTX_BUF_ONES,          408         // conv_dim x 1.0f (silu(x) = silu_mul(x, ones))
 .equ CTX_LAYER_TAB,         416         // n_layers x LT_STRIDE bytes, see LT_* below
-.equ CTX_N_RELOC2,          5
+.equ CTX_N_RELOC2,          4           // (CTX_LAYER_TAB is the loader's, not in the arena)
 .equ CTX_N_FULL,            424         // full-attention layers (KV cache layers)
 .equ CTX_N_LIN,             432         // DeltaNet layers
 .equ CTX_ROT_DIM,           440         // rotary dims per head

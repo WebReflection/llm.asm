@@ -18,16 +18,16 @@
 //
 // Startup (main.s, before model_init): q8_rt_init picks the kernel from the
 // MIDR_EL1 table below and the thread count, or takes the one forced with
-// --kernel. q8_prepare_model (q8il.inc) then makes the interleaved copies, only
-// for kernels 3 and 4. After that the state below is read-only; worker threads
-// are created later, which orders these writes before their first read.
+// --kernel. The loader (loader.s, through q8_layout) then writes the matrices
+// of kernels 3 and 4 in their interleaved layout as it reads them. After
+// that the state below is read-only; worker threads are created later, which
+// orders these writes before their first read.
 //
 // NUMA (q8_numa_init, before model_init): with more than one NUMA node online
-// and at least Q8_NUMA_MIN_THREADS threads (or --numa-interleave=1)
-// q8_prepare_model copies every matmul weight matrix
-// into anonymous memory allocated under set_mempolicy(MPOL_INTERLEAVE, online
-// nodes) and registers the copies in q8_tab, so the plain kernels read the
-// copies; the interleaved kernels' copies are made under the same policy.
+// and at least Q8_NUMA_MIN_THREADS threads (or --numa-interleave=1) the
+// loader allocates and first writes the model under
+// set_mempolicy(MPOL_INTERLEAVE, online nodes) (q8_load_policy), for every
+// kernel.
 // ============================================================================
 
         .equ    Q8K_R1LEGACY, 0
@@ -303,7 +303,7 @@ q4_kernel_lookup:
 // ----------------------------------------------------------------------------
 // int64 q4_kernel_set(x0 id): make Q4 kernel id the selected one for Q4_0 and
 // Q4_K matrices. Returns 0, or -1 for an id out of range. Leaf. Must run
-// before q8_prepare_model and tp_init.
+// before the model is loaded and before tp_init.
 // ----------------------------------------------------------------------------
         .type q4_kernel_set, %function
 q4_kernel_set:
@@ -360,7 +360,7 @@ q4_kernel_test:
 // ----------------------------------------------------------------------------
 // int64 q8_kernel_set(x0 id): make kernel id the selected one. Returns 0, or
 // -1 (nothing changed) if id is out of range or is il8mmla and q8_hwcap2 has
-// no HWCAP2_I8MM. Leaf. Must run before q8_prepare_model and tp_init.
+// no HWCAP2_I8MM. Leaf. Must run before the model is loaded and tp_init.
 // ----------------------------------------------------------------------------
         .type q8_kernel_set, %function
 q8_kernel_set:
@@ -645,7 +645,7 @@ q8_parse_nodes:
 // threads >= Q8_NUMA_MIN_THREADS), 0 = off, 1 = on. The node list is
 // /sys/devices/system/node/online (unreadable: no node, so auto is off) unless
 // x1 gives one (test hook --numa-online). Returns 0. Must run before
-// model_init (q8_prepare_model makes the copies).
+// model_init (the loader applies the policy).
 // ----------------------------------------------------------------------------
         .type q8_numa_init, %function
 q8_numa_init:
