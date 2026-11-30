@@ -197,7 +197,7 @@ The first boot on c7g.xlarge, of an earlier commit, stopped at the network card:
 | Stock `Qwen3-0.6B-Q8_0.gguf`, exact build and fast build with `il16sdot` | same stdout and logits as the `.asmbin` made from it by `scripts/gguf_to_asmbin.py`; tokenizer tables byte-identical with the project's export of the model; the weights differ from that export's ([MODELS.md](MODELS.md#gguf)) |
 | `--pretok` with the Qwen3 vocabulary, 47 chunks | the reference tokenizer's ids |
 
-On hardware: the bare-metal load step at commit a6fd4fb, c7g.xlarge ([BAREMETAL.md](BAREMETAL.md#load-step)). Not on hardware: the Linux binary with the loader (start-up time, resident size, NUMA placement on Graviton5), any GGUF file, `--pretok`, the native suites (`test-a64-native`; the golden tarball must be made again, its RSS and NUMA cases have changed).
+On hardware: the bare-metal load step at commit a6fd4fb, c7g.xlarge ([BAREMETAL.md](BAREMETAL.md#load-step)). Not on hardware: the Linux binary with the loader (start-up time, resident size, NUMA placement on Graviton5), any GGUF file, `--pretok`, the native suites (`test-a64-native`; an existing golden tarball still fits, the RSS and NUMA tests changed but not their models).
 
 ## Not tested
 

@@ -128,6 +128,7 @@ Suites it runs:
 | `test-kernels-a64`, `test-cpus-a64`, `test-e2e-a64`, `test-fast-a64`, `test-rt-a64`, `test-numa-a64`, `test-tune-a64`, `test-repack-e2e-a64`, `test-tp-stress-a64-all`, `test-worker-a64`, `test-rss-a64`, `test-bigfile` | always |
 | `test-q4-a64` (suite name `q4`) | fails with a tarball that has no Q4 models |
 | `test-server` | if Go is installed |
+| `test-gguf-a64`, `test-pretok-a64` (suite names `gguf`, `pretok`) | if numpy is installed; the files are generated on the host, nothing of the tarball is used. `pretok` prints SKIP without the Python package `tokenizers` |
 | `test-export` | in a git checkout only |
 | `test-q35-e2e-a64`, `test-q35-fast-a64`, `test-q35-rt-a64`, `test-q35-worker-a64`, `test-q35-server` (suite names `q35-e2e` ... `q35-server`) | skipped with a tarball made before they existed |
 | `test-q35-ref` | if numpy is installed |

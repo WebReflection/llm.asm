@@ -14,8 +14,10 @@
 #
 # The Q4 (.asmbin v3) kernels are covered by kernels (exact, golden vectors),
 # e2e (exact, x86 recordings), fast (fast vs exact) and q4 (fast Q4 kernels
-# against each other and the bound, --q4-kernel end to end, NUMA copy, RSS).
+# against each other and the bound, --q4-kernel end to end, NUMA placement, RSS).
 # v3-cross: files that mix the two version 3 layouts are one error line.
+# gguf: the GGUF loader against scripts/gguf_to_asmbin.py; pretok: --pretok
+# against the Python package `tokenizers` (the test prints SKIP without it).
 #
 # Not run natively: anything that needs qemu (-strace traces of
 # set_mempolicy, `-cpu neoverse-n1` to hide i8mm): those checks print SKIP
@@ -25,7 +27,7 @@ set -u
 MAKE=${MAKE:-make}
 tarball=${1:?usage: test_a64_native.sh <golden tarball> [suite ...]}
 shift
-ALL="kernels cpus e2e fast rt q4 numa tune repack-e2e tp-stress worker rss server bigfile export q35-e2e q35-fast q35-rt q35-ref q35-worker q35-server v3-cross"
+ALL="kernels cpus e2e fast rt q4 numa tune repack-e2e tp-stress worker rss server bigfile export q35-e2e q35-fast q35-rt q35-ref q35-worker q35-server v3-cross gguf pretok"
 suites=${*:-$ALL}
 
 if [ "$(uname -m)" != aarch64 ]; then
@@ -78,6 +80,11 @@ for s in $suites; do
 	worker)     t=test-worker-a64 ;;
 	rss)        t=test-rss-a64 ;;
 	bigfile)    t=test-bigfile ;;
+	gguf|pretok) # GGUF files are generated here (python3 + numpy); nothing of the tarball is used
+	            if ! python3 -c 'import numpy' >/dev/null 2>&1; then
+	                echo "SKIP  $s (no numpy)"; continue
+	            fi
+	            t=test-$s-a64 ;;
 	export)     t=test-export
 	            if ! git -C "$root" rev-parse --git-dir >/dev/null 2>&1; then
 	                echo "SKIP  export (not a git checkout: the reference exporter comes from git)"; continue

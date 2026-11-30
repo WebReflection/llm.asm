@@ -72,9 +72,10 @@ def main():
             ref = os.path.join(tmp, "ref.asmbin")
             gguf_to_asmbin.convert(gguf_to_asmbin.GGUF(gguf), ref)
             for name, binary in bins:
-                has_kernels = subprocess.run(runner + [binary, "-m", ref, "-n", "1", "--kernel", "r1legacy"],
-                                             capture_output=True).returncode == 0
-                for k in (kernels if has_kernels else [[]]):
+                # kernels this binary and CPU run (a build without selection: none; no i8mm: not il8mmla)
+                usable = [k for k in kernels if not k or subprocess.run(
+                    runner + [binary, "-m", ref, "-n", "1"] + k, capture_output=True).returncode == 0]
+                for k in usable or [[]]:
                     for prompt in prompts:
                         for t in threads:
                             g = run(runner, binary, gguf, prompt, n, t, k, tmp, "g")
