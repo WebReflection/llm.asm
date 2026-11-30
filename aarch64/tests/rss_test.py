@@ -1,30 +1,32 @@
 #!/usr/bin/env python3
-"""Release of the copied weights' file pages (q8il.inc q8_release_src).
+"""One copy of the weights, whatever the kernel (loader.s).
 
   rss_test.py --bin build/a64/rt/asm-llm --model build/golden-rss/synth-rss-v2.asmbin
               [--run "qemu-aarch64 -cpu max"]
 
-When the engine copies the layer matrices (NUMA copy, --numa-interleave=1,
-or the interleaved repack of il16sdot / il8mmla, and of q4il for a model with
-Q4 layers: --q4) it drops the file-mapping
-pages lying wholly inside each copied matrix. The test starts the engine as
-a worker, waits for READY (model loaded, copies made), reads VmRSS and VmHWM
-from /proc/<pid>/status, and compares with --keep-mapped-weights (the test
-hook that skips the release):
-  - with a copy, current and peak RSS drop by about R, the page-aligned
-    interior of every layer matrix computed from the file layout (the tied
-    embedding is copied too but must stay: token lookups read it);
-  - without a copy nothing changes;
-  - stdout and stderr (timing masked) of a single-shot run are the same with
-    and without the release.
+The loader writes every matrix straight into the layout of its kernel, so
+the interleaved kernels (il16sdot / il8mmla, q4il for a model with Q4 layers:
+--q4) and the NUMA placement (--numa-interleave=1) need no second copy of
+anything, the embedding included. The test starts the engine as a worker,
+waits for READY (model loaded), reads VmRSS and VmHWM from
+/proc/<pid>/status and requires, for every kernel and with the NUMA
+placement on and off:
+  - idle RSS within 5% of the file size (+ 2 MiB) of the plain kernel's
+    (the interleaved Q4_K layout is 2.8% larger than the file's matrices);
+  - peak RSS at most the idle RSS plus the loader's 8 MiB scratch buffer
+    (+ 2 MiB): nothing was resident twice on the way;
+  - idle RSS of the plain kernel not above the file size plus 64 MiB (arena,
+    and under qemu-user the emulator itself);
+  - stdout and stderr (timing and kernel name masked) of a single-shot run
+    equal to the plain kernel's.
 The model (gen_synth_model.py --shapes rss) has large layers next to its
-embedding, so R is about a third of the file. Under qemu-user the counts are
-those of the qemu process; MADV_DONTNEED is passed to the host.
+embedding. Under qemu-user the counts are those of the qemu process.
 python3 stdlib only.
 """
 
 import argparse
 import os
+import re
 import shlex
 import struct
 import subprocess
@@ -33,41 +35,6 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import e2e  # noqa: E402
 
-HDR = "<4sIIIIIIIIIffIIIIQQQQQQI12s"
-FLAG_FP16, FLAG_Q4_LAYERS = 4, 8
-
-
-def align64(n):
-    return (n + 63) & ~63
-
-
-def released_bytes(path, page):
-    """Bytes q8_release_src drops for every layer matrix of the model."""
-    with open(path, "rb") as f:
-        h = struct.unpack(HDR, f.read(struct.calcsize(HDR)))
-    (_, ver, dim, hid, L, H, KV, hd, _, _, _, _, _, _, _, flags,
-     _, _, off_layers, stride, _, _, q4_mask, _) = h
-    fp16 = ver >= 2 or (flags & FLAG_FP16)
-    q4_mask = ((q4_mask & 0x7F) or 0x7F) if (ver == 3 and flags & FLAG_Q4_LAYERS) else 0
-    # row stride of projection i (q,k,v,o,gate,up,down): Q4 rows hold K/2 code bytes
-    rs = lambda K, i: (K >> 1 if q4_mask >> i & 1 else K) + (K >> 4 if fp16 else K >> 3)
-    qd, kvd = H * hd, KV * hd
-    total = 0
-    for l in range(L):
-        o = align64(off_layers + l * stride + 4 * (2 * dim + 2 * hd))
-        ranges = []
-        ranges.append((o, (qd + 2 * kvd) * rs(dim, 0)))    # fused q/k/v
-        o = align64(align64(align64(o + qd * rs(dim, 0)) + kvd * rs(dim, 1)) + kvd * rs(dim, 2))
-        ranges.append((o, dim * rs(qd, 3)))                # o_proj
-        o = align64(o + dim * rs(qd, 3))
-        ranges.append((o, 2 * hid * rs(dim, 4)))           # gate/up
-        o = align64(align64(o + hid * rs(dim, 4)) + hid * rs(dim, 5))
-        ranges.append((o, dim * rs(hid, 6)))               # down_proj
-        for start, size in ranges:
-            a = -(-start // page) * page
-            b = (start + size) // page * page
-            total += max(0, b - a)
-    return total
 
 
 def status_kb(pid):
@@ -109,10 +76,8 @@ def main():
                     help="the model has Q4 layers: test the Q4 kernels' copies (q4il, NUMA copy for q4r1)")
     a = ap.parse_args()
     run = shlex.split(a.run)
-    page = 4096 if run else os.sysconf("SC_PAGE_SIZE")   # qemu-user: 4 KiB target pages
-    R = released_bytes(a.model, page)
     fsize = os.path.getsize(a.model)
-    print(f"INFO  model {fsize / 1e6:.1f} MB, layer pages to release {R / 1e6:.1f} MB (page {page})")
+    print(f"INFO  model {fsize / 1e6:.1f} MB")
     fails = []
 
     def check(desc, ok):
@@ -139,29 +104,25 @@ def main():
                       ["--q4-kernel", "q4il", "--numa-interleave=1"],
                       ["--q4-kernel", "q4il", "--kernel", "r2pf512", "--numa-interleave=0"]]
         nocopy = ["--kernel", "r2pf512", "--q4-kernel", "q4r1", "--numa-interleave=0"]
+    scratch = 8 << 20
+    plain = idle_rss(run, a.bin, a.model, nocopy)
+    check(f"{' '.join(nocopy)}: idle RSS {plain['VmRSS'] / 1e6:.1f} MB, peak {plain['VmHWM'] / 1e6:.1f} MB "
+          f"(file {fsize / 1e6:.1f} MB)",
+          plain["VmRSS"] <= fsize + (64 << 20) and plain["VmHWM"] - plain["VmRSS"] <= scratch + (2 << 20))
     for extra in copy_cases:
-        rel = idle_rss(run, a.bin, a.model, extra)
-        keep = idle_rss(run, a.bin, a.model, extra + ["--keep-mapped-weights"])
-        d, dh = keep["VmRSS"] - rel["VmRSS"], keep["VmHWM"] - rel["VmHWM"]
+        r = idle_rss(run, a.bin, a.model, extra)
         tag = " ".join(extra)
-        check(f"{tag}: idle RSS {rel['VmRSS'] / 1e6:.1f} MB vs {keep['VmRSS'] / 1e6:.1f} MB kept "
-              f"(drop {d / 1e6:.1f} MB, expected {R / 1e6:.1f})", 0.9 * R <= d <= 1.1 * R + (1 << 20))
-        check(f"{tag}: peak RSS {rel['VmHWM'] / 1e6:.1f} MB vs {keep['VmHWM'] / 1e6:.1f} MB kept "
-              f"(drop {dh / 1e6:.1f} MB)", dh >= 0.5 * R)
-        # the copy itself (anonymous) is still there: RSS well above the no-copy case
-    rel = idle_rss(run, a.bin, a.model, nocopy)
-    keep = idle_rss(run, a.bin, a.model, nocopy + ["--keep-mapped-weights"])
-    d = keep["VmRSS"] - rel["VmRSS"]
-    check(f"no copy: --keep-mapped-weights changes nothing (RSS diff {d / 1e6:+.1f} MB)", abs(d) < (2 << 20))
-    copy = idle_rss(run, a.bin, a.model, copy_cases[0])
-    check(f"copy still resident: {copy['VmRSS'] / 1e6:.1f} MB vs no copy {rel['VmRSS'] / 1e6:.1f} MB",
-          copy["VmRSS"] - rel["VmRSS"] > 0.3 * fsize)
+        check(f"{tag}: idle RSS {r['VmRSS'] / 1e6:.1f} MB against {plain['VmRSS'] / 1e6:.1f} MB",
+              abs(r["VmRSS"] - plain["VmRSS"]) <= 0.05 * fsize + (2 << 20))
+        check(f"{tag}: peak RSS {r['VmHWM'] / 1e6:.1f} MB", r["VmHWM"] - r["VmRSS"] <= scratch + (2 << 20))
 
-    for extra in copy_cases + [nocopy]:
-        r1 = single(run, a.bin, a.model, extra)
-        r2 = single(run, a.bin, a.model, extra + ["--keep-mapped-weights"])
-        check(f"{' '.join(extra)}: same output with and without the release (rc {r1[0]})",
-              r1[0] == 0 and r1 == r2)
+    def masked(r):
+        return r[0], r[1], re.sub(rb", (kernel|q4)=[a-z0-9]+", b"", r[2][0]), r[2][1]
+
+    ref = masked(single(run, a.bin, a.model, nocopy))
+    for extra in copy_cases:
+        r = masked(single(run, a.bin, a.model, extra))
+        check(f"{' '.join(extra)}: same output as the plain kernel (rc {r[0]})", r[0] == 0 and r == ref)
     print(f"rss_test: {len(fails)} failure(s)")
     return 1 if fails else 0
 

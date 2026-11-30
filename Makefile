@@ -1139,7 +1139,7 @@ test-rt-plant-a64: $(A64_BUILD)/kt_a64.o $(A64_COMMON_OBJS) $(A64_KT) $(A64_VDIR
 #   test-q4-e2e-a64      the Q4 e2e cases with --q4-kernel <each>, without
 #                        and with the NUMA copy, identical to the V19 engine;
 #                        the worker's Q4 group with --q4-kernel q4il
-#   test-q4-rss-a64      file pages of copied Q4 matrices are released
+#   test-q4-rss-a64      one copy of the Q4 matrices, whatever the kernel
 #   test-q4-plant-a64    planted bugs in the exact Q4_K kernel, the q4il
 #                        kernel and the Q4_K repack are each caught
 Q4_PY         := $(A64_DIR)/tests/fast_q4_kernels.py
@@ -1244,7 +1244,7 @@ test-q4-plant-a64: $(A64_BUILD)/kt_a64.o $(A64_COMMON_OBJS) $(A64_KT) $(A64_TEST
 # rt_sel.py numa: copy made or not per option / node list, set_mempolicy calls,
 # rejection by other builds; then the e2e matrix with --numa-interleave=1 for
 # every kernel against V19.
-.PHONY: test-numa-a64 test-numa-plant-a64
+.PHONY: test-numa-a64
 test-numa-a64: $(A64_RDIR)/asm-llm $(A64_VDIR)/asm-llm-v19 $(A64_EXACT_TARGET) $(GOLDEN_E2E_DEP)
 	$(PYTHON) $(RT_SEL_PY) numa --rt $(A64_RDIR)/asm-llm --exact $(A64_EXACT_TARGET) \
 		--model $(GOLDEN_E2E)/models/synth-s1-v2.asmbin --run "$(A64_RUN)"
@@ -1265,7 +1265,7 @@ test-bigfile: $(A64_EXACT_TARGET) $(A64_RDIR)/asm-llm $(if $(filter x86_64,$(HOS
 		$(foreach k,$(RT_KERNELS),--bin "a64-rt=$(A64_RDIR)/asm-llm|$(A64_RUN)|--kernel $(k)") \
 		--bin "a64-rt=$(A64_RDIR)/asm-llm|$(A64_RUN)|--numa-interleave=1"
 
-# Copied weights release their file pages (q8il.inc q8_release_src):
+# One copy of the weights whatever the kernel (loader.s):
 # tests/rss_test.py on a model with large layers (gen_synth_model.py --shapes
 # rss, python3 + numpy; made on x86 and shipped in the golden-pack tarball).
 GOLDEN_RSS ?= $(BUILD)/golden-rss
@@ -1280,31 +1280,10 @@ test-rss-a64: $(A64_RDIR)/asm-llm $(RSS_DEP)
 	$(PYTHON) $(A64_DIR)/tests/rss_test.py --bin $(A64_RDIR)/asm-llm \
 		--model $(GOLDEN_RSS)/synth-rss-v2.asmbin --run "$(A64_RUN)"
 
-# The same for a model with Q4_K layers and a Q4_0 embedding (q4il, NUMA copy).
+# The same for a model with Q4_K layers and a Q4_0 embedding (q4il).
 test-q4-rss-a64: $(A64_RDIR)/asm-llm $(RSS_DEP)
 	$(PYTHON) $(A64_DIR)/tests/rss_test.py --bin $(A64_RDIR)/asm-llm \
 		--model $(GOLDEN_RSS)/synth-rss-q4k.asmbin --q4 --run "$(A64_RUN)"
-
-# The plain kernels must read the NUMA copy: a planted bug in q8_copy_plain
-# (the second 32 bytes of every 64 copied from the first) must change the
-# output with --numa-interleave=1 and only then.
-NUMA_PLANT_OLD := ldp     q2, q3, \[x0, \#32\]
-NUMA_PLANT_NEW := ldp     q2, q3, [x0]
-test-numa-plant-a64: $(A64_COMMON_OBJS) $(A64_VDIR)/asm-llm-v19 $(GOLDEN_E2E_DEP)
-	@set -e; d=$(A64_BUILD)/numaplant; rm -rf $$d; mkdir -p $$d; \
-	cp $(A64_DIR)/matmul.s $(A64_DIR)/q8sel.inc $$d/; \
-	test "$$(grep -c '$(NUMA_PLANT_OLD)' $(A64_DIR)/q8il.inc)" = 1; \
-	sed 's/$(NUMA_PLANT_OLD)/$(NUMA_PLANT_NEW)/' $(A64_DIR)/q8il.inc > $$d/q8il.inc; \
-	$(A64_AS) $(A64_MARCH) -I$$d -I$(A64_DIR) --defsym A64_EXACT=0 --defsym Q8_RTSEL=1 $$d/matmul.s -o $$d/matmul.o; \
-	$(A64_LD) $(A64_P1_LDFLAGS) $(subst @MM@,$$d/matmul.o,$(A64_P1_TMPL)) -o $$d/asm-llm; \
-	for n in 0 1; do \
-		if $(PYTHON) $(RT_SEL_PY) e2e --rt $$d/asm-llm --v19 $(A64_VDIR)/asm-llm-v19 --rt-args="--numa-interleave=$$n" \
-			--kernels "r1legacy r1none r2pf512" --run "$(A64_RUN)" --golden $(GOLDEN_E2E) \
-			--filter '$(if $(E2E),$(E2E),^tdet-s[12]-greedy)' --timeout $(E2E_TIMEOUT) > $$d/e2e-$$n.log 2>&1; \
-		then r=pass; else r=fail; fi; sed 's/^/   /' $$d/e2e-$$n.log | grep 'PASS\|FAIL'; \
-		if [ $$n = 0 ]; then [ $$r = pass ]; else [ $$r = fail ]; \
-			test "$$(grep -c '^FAIL  --numa-interleave=1 --kernel' $$d/e2e-$$n.log)" = 3; fi; done; \
-	echo "test-numa-plant-a64: a broken NUMA copy changes the output of every plain kernel, only when the copy is on"
 
 # Each mutant of matmul.s must make the fast tests fail.
 test-fast-bugs-a64: $(A64_KT) $(A64_EXACT_TARGET) $(A64_BUILD)/kt_a64.o $(A64_COMMON_OBJS) $(GOLDEN_DEP) $(GOLDEN_E2E_DEP)
