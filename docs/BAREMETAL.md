@@ -435,21 +435,56 @@ systemd. Both sides run 3 engine threads.
 | 25 prompt + 63 completion tokens, end to end | 0.89 s (98.4 tokens/s) | 0.91 s (97.0 tokens/s) |
 | memory in use | payload 613 MiB + 1066 MiB (engine 1054 MiB) | 971 MiB (`MemTotal - MemAvailable`; engine resident 790 MiB, page cache 733 MiB) |
 
-Linux launches ranged from 33.7 to 55.4 s to the first completion. The
+c7g.16xlarge (64 vCPU, 32 engine threads on both sides), commit 9200b4d,
+same scripts, medians of 3:
+
+| | bare metal | Linux |
+|---|---|---|
+| launch to `/healthz` | 15.4 s | 22.3 s |
+| launch to the first completion | 15.7 s | 32.7 s |
+| stop, start to `/healthz` | 9.0 s | 9.7 s |
+| stop, start to the first completion | 9.3 s | 14.4 s |
+| 25 prompt + 63 completion tokens, end to end | 0.34 s (257.2 tokens/s) | 0.34 s (254.9 tokens/s) |
+| `stop-instances` to `stopped` | 7.3 s | 17.2 s |
+| memory in use | payload 613 MiB + 1068 MiB (engine 1056 MiB) | 2145 MiB (`MemTotal - MemAvailable`; engine resident 790 MiB, page cache 733 MiB) |
+
+On c7g.xlarge, Linux launches ranged from 33.7 to 55.4 s to the first completion. The
 image listens 9.7 s after its entry on a launch and 4.1 s after a stop and
 start; all but about 0.24 s of that is the firmware reading the model. The
 image holds the model file and the engine's copy of the weights; Linux
 releases the file pages as the copy is made.
 
-### Stop request
+### Stop and reboot requests
 
-c7g.xlarge, commit 7657ebe, 3 stops (`7-coldstart.sh`): `stop-instances`
-without `--force` reached `stopped` in 15.1, 10.2 and 8.7 s, and the
-instance did not power off by itself between them. The console output of
-the stopped instances came back empty, so the image's `power:` lines were
-not seen. The DSDT of the c7g.large helper has a PL061 at 0x09030000 with
-two event pins: 3 notifies the power button, 4 the sleep button. A reboot
-request (`reboot-instances`) has not been tried.
+c7g.xlarge, commit 9200b4d (`7-coldstart.sh`), two images (Q8_0 and Q4_K
+weights), 3 stops and 3 reboots each:
+
+| | result |
+|---|---|
+| source the image finds | PL061 at 0x09030000, power button pin 3, sleep button pin 4 |
+| `stop-instances` without `--force` | 6 of 6 reached `stopped`, in 7.0 to 13.7 s (median 8.1 s); the image reported `power button -> poweroff` each time |
+| `reboot-instances` | 6 of 6 rebooted: the request arrives on the power button, the image powers off 1.6 to 1.9 s later and EC2 starts it again; `/healthz` answers 6.2 to 11.5 s after the request |
+| power off without a request | none seen |
+
+The image's answer on `/v1/internal/power/event` is the record of each
+request. The EC2 console returned the image's `power:` lines for one of the
+twelve requests and nothing for the rest. An earlier round (commit 7657ebe,
+first pin that notifies) stopped 3 of 3 in 8.7 to 15.1 s.
+
+### Q4_K weights
+
+c7g.xlarge, commit 9200b4d, real Qwen3-0.6B weights exported as Q4_K
+(423 MB file), same day and same scripts as the Q8_0 image beside it,
+medians of 3:
+
+| | Q8_0 (643 MB) | Q4_K (423 MB) |
+|---|---|---|
+| `5-http-test.sh`, completion equal to the Linux binary's answer | pass | pass |
+| launch to the first completion | 10.9 s | 7.9 s |
+| stop, start to the first completion | 9.7 s | 7.5 s |
+| image listening after its entry (stop, start) | 4.1 s | 2.5 s |
+| 25 prompt + 63 completion tokens, end to end | 0.92 s (95.9 tokens/s) | 0.74 s (106.6 tokens/s) |
+| memory in use | payload 613 MiB + 1066 MiB | payload 403 MiB + 862 MiB |
 
 A first boot of an earlier commit (61477ab) on c7g.xlarge reached the engine
 and the console prompt without a network: the device refused the TX queue.
@@ -502,21 +537,19 @@ measures speed.
   met. DHCP renewal has not been observed (it comes at half the lease).
 - A model file must be under 4 GiB (FAT32): Qwen3-4B Q8_0 does not fit as
   one file.
-- Real weights on the image: Qwen3-0.6B Q8_0 only. Q4 and Qwen3.5 run under
-  QEMU on synthetic models.
-- Cold-start and Linux-baseline measurements: one instance type
-  (c7g.xlarge), one day.
+- Real weights on the image: Qwen3-0.6B, Q8_0 and Q4_K. Q4_0 and Qwen3.5
+  run under QEMU on synthetic models.
+- Cold-start and Linux-baseline measurements: two instance types
+  (c7g.xlarge, c7g.16xlarge), one day, 3 runs each.
 - Other clouds: no gVNIC (Google) and no VMBus / netvsc (Azure) driver.
 - More than 64 cores are not used (`MAX_CPUS`, and the engine's 64-thread
   pool).
 - Page tables are one identity map, read/write/execute for RAM: no W^X, no
   guard pages. Memory the engine gives back is reused only in stack order.
-- The stop request on EC2: three stops on c7g.xlarge, without the console
-  lines or the event answer to confirm the source. A reboot request has not
-  been tried: on the power button's pin the machine powers off and it is
-  EC2 that has to start it again; on the sleep button's pin it powers off
-  too unless `sleep_button=reboot`. A stop request raised before the image
-  starts polling is seen only if the source still holds it.
+- Stop and reboot requests on EC2: c7g.xlarge and c7g.16xlarge only. The sleep button's pin
+  has not been seen to fire there; it powers the machine off unless
+  `sleep_button=reboot`. A stop request raised before the image starts
+  polling is seen only if the source still holds it.
 - Differences from `server/`: no `/metrics`, no queue-full answer; the error
   `param` for a bad content part names the message, not the part; invalid
   UTF-8 inside a JSON string is passed through.

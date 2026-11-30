@@ -189,9 +189,8 @@ Bare-metal image (the full list is in [BAREMETAL.md](BAREMETAL.md#not-tested-and
 
 - Graviton generations other than Graviton3, `.metal` types, other clouds' network cards.
 - Sustained load; more than 8 connections; packet loss.
-- Real Q4 and Qwen3.5 weights on the image (synthetic models under QEMU only).
-- Cold-start and Linux-baseline measurements on more than one instance type (c7g.xlarge only).
-- A reboot request on EC2, and the stop request on anything but c7g.xlarge (3 stops there, without the console lines that name the source). The scan finds the power button on pin 3 and the sleep button on pin 4 in the DSDT of a c7g.large (`make test-power-scan-a64`).
+- Real Q4_0 and Qwen3.5 weights on the image (synthetic models under QEMU only; Q8_0 and Q4_K ran on c7g.xlarge).
+- Stop and reboot requests on anything but c7g.xlarge and c7g.16xlarge (9 stops and 9 reboots), and the sleep button's pin on EC2.
 
 Threads, quotas and NUMA:
 
