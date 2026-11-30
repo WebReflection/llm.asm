@@ -101,7 +101,7 @@ NAMES = {1: "GQI-RDA", 2: "GQI-QPL", 3: "DQO-RDA", 4: "DQO-QPL"}      # CONFIGUR
 OPTION = {1: 2, 2: 3, 3: 4, 4: 7}                                      # format -> option id
 PREFERENCE = [2, 1, 4, 3]
 (F_NOITS, F_NOMSIX, F_REFUSE_GQI, F_HOSTRESET, F_STALE, F_FORCE, F_NODEV, F_BADOPTS, F_REFUSE_ALL, F_BADDB,
- F_EXTRAOPTS, F_BIGMSIX, F_RETRY) = (1 << i for i in range(13))
+ F_EXTRAOPTS, F_BIGMSIX, F_RETRY, F_STALE2) = (1 << i for i in range(14))
 # name: options offered, TX ring, RX ring, flags -- the table `modes` of gvnic_mock.s
 MODES = {
     "gqi-qpl": (0x08, 1024, 1024, 0), "none": (0x00, 256, 512, 0), "gqi-rda": (0x04, 1024, 1024, F_EXTRAOPTS),
@@ -109,7 +109,7 @@ MODES = {
     "small-gqi": (0x08, 64, 64, 0), "small-dqo": (0x10, 32, 64, 0), "fallback": (0x18, 512, 512, F_REFUSE_GQI),
     "forced": (0x9C, 512, 512, F_FORCE), "retry": (0x9C, 512, 512, F_RETRY), "retry-one": (0x08, 256, 256, F_RETRY),
     "reset-gqi": (0x08, 256, 256, F_HOSTRESET),
-    "reset-dqo": (0x10, 512, 256, F_HOSTRESET), "stale": (0x08, 256, 256, F_STALE),
+    "reset-dqo": (0x10, 512, 256, F_HOSTRESET), "stale": (0x08, 256, 256, F_STALE), "stale2": (0x10, 512, 512, F_STALE2),
     "noits": (0x10, 512, 512, F_NOITS), "nomsix": (0x10, 512, 512, F_NOMSIX), "bigmsix": (0x10, 512, 512, F_BIGMSIX), "badopts": (0x08, 256, 256, F_BADOPTS),
     "nodev": (0x08, 256, 256, F_NODEV), "refused": (0x9C, 256, 256, F_REFUSE_ALL), "badring": (0x08, 1000, 256, 0),
     "baddb": (0x08, 256, 256, F_BADDB),
@@ -259,12 +259,14 @@ def check(mode, blob, err):
                 want_cmds.append(cmds)
         if flags & F_HOSTRESET:
             want_cmds.append(want_cmds[-1][-(5 if final in (2, 4) else 3):])
+        if flags & F_STALE2:                    # the first describe is never executed: reset, once more
+            want_cmds.insert(0, ["unanswered"])
     need([c for _, c in sessions] == [len(w) for w in want_cmds],
          "commands per hand-over %s, expected %s" % ([c for _, c in sessions], [len(w) for w in want_cmds]))
     for k, (reset, _) in enumerate(sessions[1:], 1):
         host = bool(flags & F_HOSTRESET) and k == len(sessions) - 1
         need(reset != host, "hand-over %d: reset written %s" % (k, reset))
-    flat = [c for w in want_cmds for c in w]
+    flat = [c for w in want_cmds for c in w if c != "unanswered"]
 
     # ---- everything else, in the order it happened ----
     q = None                                    # queues being set up or running
@@ -492,6 +494,8 @@ def check(mode, blob, err):
         need([v for k, v in results if k == 30] == [0] * (len(tried) - 1) + [1], "gvnic_retry results: %s"
              % [v for k, v in results if k == 30])
         need("no other queue format is offered" in text, "console after the last gvnic_retry")
+    if flags & F_STALE2:
+        need("admin command timed out" in text, "the stale admin queue went unnoticed")
     if flags & F_BADOPTS:
         need("option list runs past the descriptor" in text, "the overrunning option list went unnoticed")
     return n + 8

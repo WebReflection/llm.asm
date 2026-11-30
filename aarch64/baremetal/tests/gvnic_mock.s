@@ -74,6 +74,7 @@
         .equ    F_EXTRAOPTS,    1024            // options the driver does not know
         .equ    F_BIGMSIX,      2048            // an MSI-X table larger than its BAR
         .equ    F_RETRY,        4096            // the stack reports no answer: every other format in turn
+        .equ    F_STALE2,       8192            // commands already executed, the page register 0 all the same
         .equ    QPL_ENTRY,      16 + 64 * 8     // id, pages, copy of the list
         .equ    POSTED_MAX,     256
 
@@ -324,7 +325,7 @@ gv_wr32:
         rev     w22, w21                        // commands issued
 2:      LDG     w9, m_evt
         cmp     w9, w22
-        b.eq    .Lw_ret
+        b.hs    .Lw_ret                         // (a stale count above the doorbell: nothing runs)
         bl      mock_admin
         b       2b
 .Ldoorbell:
@@ -1247,7 +1248,11 @@ _start: ldr     x19, [sp]                       // argc
         STG     w9, m_pfn
         mov     x9, #7
         STG     x9, m_evt
-3:      tst     x27, #F_NOMSIX
+3:      tst     x27, #F_STALE2
+        b.eq    31f
+        mov     x9, #7
+        STG     x9, m_evt
+31:     tst     x27, #F_NOMSIX
         b.eq    4f
         ADRL    x9, m_pcicfg
         strh    wzr, [x9, #6]
@@ -1461,6 +1466,7 @@ modes:  MODE    "gqi-qpl",   0x08, 1024, 1024, 0
         MODE    "reset-gqi", 0x08, 256, 256, F_HOSTRESET
         MODE    "reset-dqo", 0x10, 512, 256, F_HOSTRESET
         MODE    "stale",     0x08, 256, 256, F_STALE
+        MODE    "stale2",    0x10, 512, 512, F_STALE2
         MODE    "noits",     0x10, 512, 512, F_NOITS
         MODE    "nomsix",    0x10, 512, 512, F_NOMSIX
         MODE    "bigmsix",   0x10, 512, 512, F_BIGMSIX
