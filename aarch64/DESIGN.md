@@ -10,7 +10,9 @@ two share the CLI, the worker protocol, the server and the container images.
 
 - 100% A64 assembly for the engine. No C, no libc, no dynamic section.
 - Same `.asmbin` model format (v1 fp32 scales and v2 fp16 scales), same CLI
-  flags and `--chat` REPL behaviour as the x86 binary.
+  flags and `--chat` REPL behaviour as the x86 binary. The same ARM binary
+  also reads v3 (Qwen3.5), see "Qwen3.5 (`.asmbin` v3)"; its x86 reference
+  is the separate `build/asm-llm-qwen35`.
 - Only the `FAST_Q8=1` path is ported. The legacy `FAST_Q8=0` path is dropped.
 - **Exact build bit-exact with the x86 build** (`A64_EXACT=1`): every kernel
   produces byte-identical output to the x86 kernel on the same input, and the
@@ -228,6 +230,10 @@ never x18). Callers (`transformer_forward`, `main.s`) rely on nothing else.
   x3 n_heads)`: covers heads [0, n_heads) with
   `gqa_attn_range(x0, x1, x2, x3 h0, x4 h1)`, same partition formula with
   M = n_heads. x86 signals an attention job to workers with `tp_K = 0`.
+  A job whose packed argument `x2` is 0 is the Gated DeltaNet head job of a
+  v3 model: `gqa_attn_range` passes `(h0, h1)` on to `deltanet_heads_range`
+  (parameters in `g_dn_job`; see "Qwen3.5 (`.asmbin` v3)"). The pool does not
+  know the difference.
 - Shared state the workers touch (ordering needed on ARM, see the table above):
   - written by the main thread before dispatch, read by workers:
     `q8_xq`, `q8_xs` (matmul.s, file-local; written by `quantize_x_q8_0`),
@@ -1237,6 +1243,321 @@ random-weight Qwen3-4B checkpoint (8 GB BF16) for an end-to-end export and
 run outside the test suites. `scripts/verify_real_model.sh` is the
 procedure for real weights.
 
+## Qwen3.5 (`.asmbin` v3)
+
+Qwen3.5-2B is a hybrid model: 24 layers in the pattern 6 x (3 Gated DeltaNet +
+1 full attention), dim 2048, hidden 6144, vocabulary 248,320. Its file format
+is `.asmbin` v3 (`scripts/ASMBIN_V3.md`): the v1 / v2 header fields, then a
+v3 extension up to byte 256, and a table with one descriptor per layer (type
+and up to 16 file offsets) instead of a uniform layer stride. The format, the
+exporter and the x86 kernel are the work of an upstream pull request (author
+tcsenpai); their commits are in this branch unchanged apart from merges. The
+x86 code is under `%ifdef QWEN35` in `shared/*.asm`.
+
+Files: `aarch64/transformer.s` (loader, layer table, `deltanet_layer`,
+`deltanet_heads_range`, `rope_heads`, `model_check_v3`), `aarch64/math.s`
+(`sigmoid_mul_avx2`, `scale_f32_avx2`, `conv4_step_avx2`,
+`deltanet_head_avx2`), `aarch64/q8il.inc` (`q8_prepare_model`),
+`aarch64/tokenizer.s`, `aarch64/main.s`; x86: `shared/transformer.asm`
+(`model_check` for v3), `01-qwen3-inference/main.asm`.
+
+### Decisions
+
+- **Reference = upstream's x86 code as a Linux binary.** Upstream builds the
+  `QWEN35` kernel only for the bare-metal OS. `make inference
+  MODEL_ARCH=qwen35` (or `make inference-qwen35`) assembles the same shared
+  sources with `-DQWEN35=1` plus `01-qwen3-inference/main.asm` into
+  `build/asm-llm-qwen35` (objects in `build/q35/`). What had to be added to
+  the Linux side, all under `%ifdef QWEN35`: sampling and argmax over the
+  header's `argmax_limit` instead of the vocabulary (`pick_next_token`), the
+  header's `<|im_end|>` / newline ids when a chat turn is closed in the KV
+  sequence, the v3 load checks, and the longer READY frame. The forward pass
+  is upstream's. That binary reads v3 only, as upstream's kernel does. The
+  default x86 binary (`build/asm-llm`), `test_math`, the trainer and the
+  default bare-metal kernel assemble to the same bytes as before (checked
+  with sha256 against a build of the commit before this work).
+- **One ARM binary for v1, v2 and v3.** `model_init` turns either layout
+  into one table (`CTX_LAYER_TAB`, 128 bytes per layer: type, 12 tensor
+  pointers in descriptor-slot order, rows of the fused projection, columns of
+  the output projection). For v1 / v2 the table is the pointer walk that
+  `transformer_forward` used to repeat per token; `transformer_forward` and
+  `q8_prepare_model` (copy registration for the interleaved and NUMA copies)
+  only read the table. A v1 / v2 file is a model whose layers are all type 0,
+  rotary dims = head_dim, no output gate, sampling limit = vocabulary, the
+  Qwen3 token ids. The Qwen3 output is unchanged (every Qwen3 suite passes
+  on the new code, see "Verified").
+- **Arithmetic = upstream's x86 code, operation for operation**, so exact
+  mode is byte-identical with `build/asm-llm-qwen35`. Where upstream's code
+  and the Hugging Face definition could differ, upstream's code wins; the
+  numpy reference (below) is the check on the math.
+- **DeltaNet heads on the pool.** The x86 Linux build runs the per-head work
+  on the calling thread (the bare-metal kernel has a `tp_deltanet` job).
+  Here it is a pool job without a change to `threads.s`: `deltanet_layer`
+  calls `tp_gqa_attn(0, 0, 0, n_heads)`, and `gqa_attn_range` hands a job
+  whose packed argument is 0 (never valid for attention: gqa_ratio >= 1) to
+  `deltanet_heads_range(h0, h1)`. Heads only read shared inputs written
+  before the dispatch and write their own slices, so the bytes do not depend
+  on the thread count (thread-determinism groups in the matrix).
+- **v3 load checks on Linux only.** `model_check` for v3 (x86) /
+  `model_check_v3` (A64) run in the Linux engines; the bare-metal kernel is
+  left as upstream wrote it (its own type / shape checks, error -5).
+- **READY frame.** For a v3 model the worker's READY payload is 76 bytes: the
+  36 bytes as before, then ten u32: ids of `<|im_start|>`, `<|im_end|>`,
+  `<think>`, `</think>`, "user", "assistant", "\n", "\n\n", the sampling
+  limit, and 1 if thinking appends `<think>\n`. For v1 / v2 it stays 36
+  bytes. The Go front end builds its template from these ids
+  (`server/template.go`); a v3 frame has no id for "system", so that role
+  name is sent as text.
+- **Exporter.** Upstream's v3 writer is merged into the exporter of this
+  branch (`Checkpoint`: shards, row-block streaming, refusals with exit
+  status 2); its v3 output is byte-identical to upstream's exporter on a
+  fabricated checkpoint (`make test-export`). It refuses what the engines
+  refuse (below).
+- **Fixture change.** `bad_version.asmbin` now carries version 9: version 3
+  is a real format for the ARM binary.
+
+### What makes a file v3 for the loaders
+
+Magic `ASML` and `version == 3` (u32 at offset 4) select the v3 path; nothing
+else is used as a discriminator. The checks then read `off_layer_table` (u64
+at 128), require `n_layers * 136` bytes there inside the file, a type of 0 or
+1 in every descriptor, and non-zero in-file offsets for the slots that type
+needs. `layer_stride` (u64 at 88, 0 in every v3 file the exporter writes) and
+`off_tokenizer >= 256` are not checked. A file that carries version 3 with
+the 128-byte v2 header would be rejected by these checks (its bytes at 128
+are tokenizer data), but with a message about the layer table, not about the
+version.
+
+### Layer math as implemented
+
+Per token, residual stream `x` (dim floats). Norm vectors hold `1 + w`
+(baked by the exporter; flag2 bit 1), so `rmsnorm` is the Qwen3 one:
+`x * rsqrt(mean(x^2) + eps) * stored`.
+
+Every layer: `n = rmsnorm(x, in_norm)`; `x += mixer(n)`; `n =
+rmsnorm(x, post_norm)`; `[g | u] = W_gateup n` (one matmul); `x += W_down
+(silu(g) * u)`. After the last layer `logits = E rmsnorm(x, final_norm)`
+(tied embedding, all vocabulary rows; only ids below `argmax_limit` are
+picked).
+
+Full attention (type 0), `mixer(n)`:
+
+1. `[q | k | v | gate] = W_proj n`, one matmul of `q_dim + 2 kv_dim +
+   q_dim` rows (without the gate flag: no gate rows).
+2. per head `q = rmsnorm(q, q_norm)`, `k = rmsnorm(k, k_norm)`.
+3. split-half RoPE on the first `rot_dim` dims of each head (pairs `(i, i +
+   rot_dim/2)`, `inv_freq_i = theta^(-2i / rot_dim)` in f64, sin / cos of
+   `pos * inv_freq` as for Qwen3); the other dims are not rotated.
+4. K and V rows stored in the KV cache of this full-attention layer (the
+   cache is indexed by the layer's ordinal among full-attention layers).
+5. per head: scores = `k_cache . q / sqrt(head_dim)`, softmax, `o = probs .
+   v_cache` (GQA: head h uses KV head `h / (n_heads / n_kv_heads)`).
+6. `o *= sigmoid(gate)` (flag2 bit 0), then `W_out o`.
+
+Gated DeltaNet (type 1), `H` heads of dim 128, `C = 3 * H * 128`:
+
+1. `[qkv | z] = W_proj n`, one matmul of `C + H*128` rows; `a_h = W_a[h] .
+   n`, `b_h = W_b[h] . n` (fp32 weights, `dot_f32_avx2`).
+2. causal depthwise conv over the `C` channels with the last 3 pre-conv
+   vectors of this layer: `y = ((h0*w0 + h1*w1) + h2*w2) + cur*w3`, each
+   product and sum rounded on its own; history <- `[h1, h2, cur]`; then
+   `y = silu(y)` (computed as `silu_mul(y, ones)`, as x86).
+3. per head h, `q, k, v` = its 128-float slices of `y`:
+   `q *= 1 / sqrt(sum(q^2) + 1e-6)`, `q *= (float)(1 / sqrt(128.0))`,
+   `k *= 1 / sqrt(sum(k^2) + 1e-6)` (f32; the sum is `dot_f32_avx2`);
+   in f64: `sp = a_h + dt_bias_h`; `softplus = sp > 20 ? sp : log(1 +
+   exp(sp))`; `g = softplus * negExpA_h`; `dec = (float)exp(g)`;
+   `beta = (float)(1 / (1 + exp(-b_h)))` (`exp_f64`, `log_f64`).
+4. state `S` (128 keys x 128 values per head): `kv = S^T k`; `delta = (v -
+   dec * kv) * beta`; `S <- dec * S + k (x) delta`; `o = S^T q`. In
+   `deltanet_head_avx2` every value column is independent and runs over the
+   key index in the x86 order with the x86 fusion (`fmla` for
+   `vfmadd231ps`, separate `fmul` for `vmulps`); x86 holds 64 columns in 8
+   ymm accumulators per half, A64 in 16 q registers.
+5. `o_h = rmsnorm(o_h, gnorm_w)` (plain `w`, eps = the model's), then
+   `z = silu(z) * o` and `W_out z`.
+
+Chat template: `<|im_start|>user\n TEXT <|im_end|>\n<|im_start|>assistant\n`,
+then `<think>\n\n</think>\n\n` without `--think`. With `--think` a v3 model
+gets `<think>\n` appended (Qwen3: nothing), as upstream's kernel does. All ids
+come from the header. The golden prompt of `scripts/qwen35/golden_2b.json`
+has this form for thinking off.
+
+### State layout
+
+Arena additions (all sizes from the header):
+
+| Buffer | Size | Notes |
+|---|---|---|
+| projection region (`CTX_BUF_Q`) | `max(q + 2 kv + gate, C + H*128) * 4` | `CTX_BUF_K` / `CTX_BUF_V` point into it |
+| `CTX_BUF_ATT_OUT` | `max(q_dim, H*128) * 4` | attention output / DeltaNet `o` |
+| KV cache | `n_full * max_seq * kv_dim * 4`, twice | full-attention layers only |
+| `CTX_BUF_DN_STATE` | `n_lin * H * 65536` | `S`, 64 KiB per head and layer |
+| `CTX_BUF_DN_CONV` | `n_lin * 3 * C * 4` | conv history, right after the state |
+| `CTX_BUF_MISC` | 1024 | `a` at +0, `b` at +128 (at most 32 heads) |
+| `CTX_BUF_ONES` | `C * 4` | 1.0f |
+| `CTX_LAYER_TAB` | `n_layers * 128` | the layer table |
+
+The DeltaNet state and conv history are cleared whenever a forward pass runs
+at position 0 (first token, `/clear`, a context-full reset, a worker request
+with RESET, a discarded prefill). The engines only ever continue from the
+current position or restart at 0 (`g_chat_pos` is never set back to an
+earlier non-zero value), which a recurrent state needs.
+
+Qwen3.5-2B, computed from these formulas (not measured): state 18 layers x
+16 heads x 64 KiB = 18.9 MB; conv history 1.3 MB; KV cache 24.6 KB per
+position (6 layers x 512 floats x 2), 100.7 MB at the header's 4096
+positions; logits and probabilities 2 MB. The file is 2,015,746,176 bytes
+(`ASMBIN_V3.md`); the fast build's interleaved or NUMA copy keeps the
+embedding resident twice (540 MB more), as for Qwen3.
+
+### Limits
+
+Checked at load by both Linux engines (one `error:` line, exit status 2,
+same order and text; `gen_synth_model.py` `Q35_ERRORS` has one broken file
+per check): file not shorter than its header says; tied embeddings and the
+QK-norm flag; merge table of 2^19 slots; no zero dimension; at most 255
+layers; `dim`, `hidden_dim`, `head_dim` multiples of 32; `n_heads` a multiple
+of `n_kv_heads`; `dim`, `hidden_dim`, `n_heads * head_dim` at most 16,384;
+rotary dims a multiple of 16 and at most `head_dim`; EOS ids, template ids
+and the sampling limit inside the vocabulary; the layer table inside the
+file; layer types 0 or 1 only; with DeltaNet layers: equal key and value
+head counts, 1 to 32 heads, head dim 128, conv kernel 4; every tensor a
+layer's type needs present in its descriptor and inside the file; embedding,
+final norm and tokenizer inside the file. The exporter also refuses more than
+64 layers (the header's layer-type mask is one u64).
+
+Not limits of the format but of the kernels: the DeltaNet head dim (128) and
+conv kernel (4) are fixed in `deltanet_head_avx2` / `conv4_step_avx2` on
+both architectures, and the `a` / `b` scratch holds 32 heads.
+
+Qwen3.5-4B: not examined (no config or weights here). Nothing is sized for
+2B: dims, layer count and pattern, head counts, rotary dims, vocabulary and
+token ids come from the header, and the synthetic shapes use other values
+for each. It would load if it stays inside the limits above; if its
+DeltaNet head dim is not 128, its key and value head counts differ, or a
+row is longer than 16,384, the kernels on both architectures need work
+first. A v3 file over 4 GiB was not tested (`test-bigfile` covers v2).
+
+Tokenizer: byte-level BPE without the regex pre-tokenizer, as upstream and
+as for Qwen3. Not fixed here: text where the pre-tokenizer matters (code,
+indentation, digit runs) can tokenize differently from Hugging Face. The
+golden prompt of `golden_2b.json` must come out identical (checked by
+`verify_qwen35_real.sh` on real weights only).
+
+### Verified, and how
+
+All on the x86-64 development host (2 cores, AVX2), A64 under `qemu-aarch64
+-cpu max`, with synthetic models (`gen_synth_model.py --arch qwen35`:
+random weights, fp16 and fp32 block scales):
+
+| Shape | dim / hidden | layers | attention heads / KV / head_dim / rotary | DeltaNet heads | vocabulary |
+|---|---|---|---|---|---|
+| q1 | 64 / 96 | LLLF | 4 / 2 / 32 / 16, gate | 2 | 248,320 with the Qwen3.5-2B ids |
+| q2 | 96 / 160 | LLLFLLLF | 3 / 1 / 64 / 32, gate | 3 | 8,192, other ids |
+| q3 | 32 / 64 | FL | 2 / 2 / 32 / 32, no gate | 1 | 8,192 |
+| q4 | 512 / 1536 | 6 x LLLF | 8 / 2 / 64 / 16, gate | 4 | 8,192 |
+
+q4 has the 2B structure at a quarter of its width. In every model the
+embedding rows from the sampling limit on have their scales multiplied by
+50, so an argmax over the whole vocabulary would pick them. q2 has a
+`dt_bias` above 20 (the other softplus branch) and boosted EOS rows.
+
+1. **x86 vs ARM exact** (`make test-q35-e2e-a64`): `e2e.py record --matrix
+   qwen35` records `build/asm-llm-qwen35` over 164 invocations (greedy,
+   sampling, `--think`, `--raw`, `--tokens` including ids from the sampling
+   limit on, logit dumps, long prompts, chat sessions with `/clear` and a
+   context-full reset, thread counts 1 to 64, the 27 broken files); the
+   exact ARM build reproduces stdout, stderr, exit code and dump files byte
+   for byte.
+2. **Fast mode** (`make test-q35-fast-a64`, `test-q35-rt-a64`): the fast
+   build against the recordings under the rules of `fast_e2e.py` (the
+   sampling limit applies to its argmax and margin checks); then each of the
+   five kernels and the default choice, without and with
+   `--numa-interleave=1`, against the V19 engine on all 164 cases: same
+   bytes (12 passes).
+3. **Numpy reference** (`make test-q35-ref`, `aarch64/tests/q35_ref.py`):
+   `scripts/qwen35/ref_asmbin.py` implements the model in numpy from the
+   `.asmbin` file (same formulas as upstream's `ref_numpy.py`, which reads
+   the safetensors file; inputs of every Q8_0 product quantized as the
+   engines do). For the x86 engine, ARM exact and ARM fast, on 7 models and 5
+   prompts each: every model has prompts whose logits agree with the
+   reference to 1e-5 of the logit range (observed 6e-8 to 1e-7), including
+   the 24-layer q4; the others are within 6e-2 with cosine above 0.99. The
+   two levels come from the int8 rounding of activations: a 1e-7 difference
+   now and then moves a value across a rounding boundary and the one-step
+   change spreads (the reference shows the same against itself when
+   perturbed by 1e-7).
+4. **Worker and server** (`make test-q35-worker-a64`,
+   `test-q35-worker-x86`, `test-q35-server`, `test-q35-server-x86`): the
+   worker protocol suite on v3 models (READY ids, CHAT segment == CLI `-p`
+   with and without thinking, the front end's template == CHAT, continue ==
+   REPL, limits, cancel, errors, fuzz); the Go front end's integration test
+   on a v3 model.
+5. **Exporter** (`make test-export`): a fabricated Qwen3.5 checkpoint
+   (`make_synth_hf.py --shape q35a|q35b`: `text_config`, tensors under
+   `model.language_model.`, a vision tensor to ignore, special tokens in
+   `tokenizer_config.json`) exports to the same bytes as upstream's exporter,
+   single file == shards, header fields as expected, untied LM head and a
+   DeltaNet head dim of 64 refused; the x86 Qwen3.5 engine and ARM exact
+   print the same bytes on the exported files.
+6. **Qwen3 unchanged**: the Qwen3 suites pass on the new ARM code (results
+   and times in the README), and the default x86 binaries are byte-identical
+   to those of the commit before.
+7. **Kernel golden vectors** (`make test-kernels-a64`): `sigmoid_mul_avx2`,
+   `scale_f32_avx2`, `conv4_step_avx2` and `deltanet_head_avx2` run in the
+   x86 driver (its `math.asm` is assembled with `-DQWEN35=1`) and in the
+   A64 driver on 1,020 cases with zeros, negative zeros, denormals and
+   mixed magnitudes; same bytes, and the A64 driver's callee-saved register
+   check passes. A planted change (dec * kv fused into the subtraction)
+   makes 52 of the 120 head cases differ.
+8. `make check-a64-clang`: the sources assemble with clang.
+
+On the development host `scripts/verify_qwen35_real.sh` ran on synthetic
+models, with a golden file written by the numpy reference (`ref_asmbin.py
+--golden-out`).
+
+### Real weights on hardware (2026-11-29, commit fcaed45)
+
+Qwen3.5-2B exported from the Hugging Face files: 2,015,746,176 bytes, sha256
+`9cc4697b605aa5dcea5bb2a9cf1be22eee13eccfc12f87c00d897589e8b44e94`.
+`verify_qwen35_real.sh` passes its six checks in exact and in fast mode on an
+Apple M5 (Linux VM) and on Graviton2, 3, 4 and 5 (`.16xlarge`): prompt token
+ids, generated ids and the 16 step-by-step ids of `golden_2b.json` (Hugging
+Face float32), the golden top-1, equal output across thread counts. The
+FINGERPRINT (`8682a95a...4c32b6`) is the same on all five machines; on the M5
+exact and fast give the same stdout hashes on the five prompts. On each
+Graviton every kernel at 1 and 32 threads, NUMA copy on and off, gives the
+plain kernel's bytes (16-20 combinations per chip). Peak RSS with a short
+prompt on Graviton2: 2.0 GB (`r1legacy`), 2.6 GB with a copying kernel.
+Decode speed against llama.cpp is in the README ("Verification"); the kernel
+table was not retuned for this model.
+
+### Not verified
+
+- On real weights: the x86 Qwen3.5 Linux binary (so x86 vs ARM byte
+  identity at full size rests on the synthetic models; the ARM machines agree
+  with each other and with the Hugging Face golden ids), the tensor check of
+  `verify_export_qwen35.py`, the server on a v3 model, sampling with
+  `--temp`.
+- The test suites natively on ARM hardware (`make test-a64-native` with the
+  q35 suites): under qemu only.
+- NaN / Inf inputs to the four new math kernels, and overflow inside
+  `conv4_step_avx2` and `deltanet_head_avx2`: their golden vectors are
+  finite and leave out the 1e30-class values, because inf - inf gives a
+  default NaN whose sign differs between x86 and A64 (see "Exactness
+  notes"); no NaN mapping was added to these kernels.
+- Upstream's `ref_numpy.py`, `verify_export_qwen35.py` (they need torch /
+  safetensors or the real files and 2B sizes) and `verify_qwen35.py` (KVM,
+  bare-metal kernel, real weights) were not run. The bare-metal Qwen3.5
+  kernel builds (`make os-qwen35`) but was not booted.
+- The Go front end's multi-message rendering for Qwen3.5 (system messages,
+  earlier assistant turns) follows the Qwen3 layout with the v3 ids; only a
+  single user message, with and without thinking, is compared with the CLI.
+  It was not compared with the Hugging Face chat template.
+- v3 files over 4 GiB, the weight-page release test (`test-rss-a64`) and
+  the pool stress driver with DeltaNet jobs: not run for v3.
+
 ## Not tested, or open
 
 - Kernel choice above 32 threads with the shipped table: the automatic
@@ -1309,6 +1630,12 @@ after `-c`), max prompt tokens (8192), max generated tokens (8192), EOS id 1,
 EOS id 2, threads (the pool size as printed in `threads=`; since the merge
 of upstream 47808f6 both engines store `tp_init`'s result in `opt_threads`,
 before it this was the raw `-t` value), threads in the pool.
+For an `.asmbin` v3 model 40 more bytes follow (76 in all): u32 ids of
+`<|im_start|>`, `<|im_end|>`, `<think>`, `</think>`, "user", "assistant",
+"\n", "\n\n", then the sampling limit (ids the engine may generate) and 1
+if THINK appends `<think>\n` to a CHAT segment's template. A front end
+that builds its own template needs them; token ids in requests are still
+accepted up to the vocabulary size.
 
 **GENERATE** payload: 32 fixed bytes, then `n_segments` segments.
 

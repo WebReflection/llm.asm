@@ -62,6 +62,14 @@ For a single user message this gives exactly the tokens of
 whole conversation and starts from an empty KV cache; there is no prefix
 reuse between requests.
 
+With an `.asmbin` v3 model (Qwen3.5) the same layout is built from the token
+ids the engine reports when it starts (its READY frame), the role name
+"system" is sent as text, and with thinking enabled the prompt ends in
+`<think>\n`. A single user message gives the tokens of `asm-llm -p TEXT`,
+with and without thinking (`make test-q35-server`, on a synthetic model).
+The rendering of system messages and earlier assistant turns for Qwen3.5 was
+not compared with the Hugging Face chat template.
+
 ## Concurrency, timeouts, cancellation
 
 The engine runs one request at a time. Further requests wait in a FIFO queue
