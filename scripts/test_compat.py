@@ -18,7 +18,8 @@ a Q8_0 and a Q4_0 embedding and with projection groups kept Q8_0 (v4):
   2. upstream's file in this tree's engines (x86, and the ARM64 exact build
      with --a64) and this tree's file in upstream's engine: the same stdout
      (text, prompt and generated token ids) as upstream's engine on
-     upstream's file, exit status 0, at 1 and 3 threads;
+     upstream's file, exit status 0, at 1 and 3 threads. This tree's
+     engines run with --no-pretok, which is upstream's tokenization;
   3. the Q4 file this tree wrote before version 4 (--q4-version 3: version 3,
      projection mask at header offset 112) loads in this tree's engines with
      the output of the version 4 file; upstream's engine refuses it;
@@ -55,9 +56,10 @@ def main():
     if r.returncode or not os.path.exists(up_bin):
         sys.exit("upstream's engine did not build:\n" + (r.stdout + r.stderr).decode()[-2000:])
     up_export = os.path.join(up, "scripts", "export_weights.py")
-    ours = [("x86", [os.path.abspath(a.x86)])]
+    # (--no-pretok: upstream's tokenization; this tree's engines pre-tokenize by default)
+    ours = [("x86", [os.path.abspath(a.x86), "--no-pretok"])]
     if a.a64:
-        ours.append(("a64", shlex.split(a.run) + [os.path.abspath(a.a64)]))
+        ours.append(("a64", shlex.split(a.run) + [os.path.abspath(a.a64), "--no-pretok"]))
 
     ck = os.path.join(w, "k256")
     te.make(ck, "--shape", "k256")
