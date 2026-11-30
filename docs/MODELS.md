@@ -27,7 +27,8 @@ A Qwen3 model can be exported with 4-bit layer matrices, and optionally a 4-bit 
 - The norm vectors stay FP32. Activations are quantized to int8 per 32 values as for Q8_0.
 - Q4_K is the same model of the weights as llama.cpp's Q4_K, not its byte layout.
 - The embedding / LM head is Q8_0 by default, Q4_0 with `--embed-quant q4_0` (also in a Q4_K file).
-- Qwen3-0.6B, 1.7B and 4B fit both formats. A Qwen3-1.7B export with Q4 layers is 1,133,805,760 bytes.
+- Qwen3-0.6B, 1.7B and 4B fit both formats. Files with Q4 layers and a Q8_0 embedding: 423,268,544 B (0.6B), 1,133,805,760 B (1.7B), 2,467,764,416 B (4B), the same for Q4_0 and Q4_K.
+- Q4_K is the 4-bit format to use: on Qwen3-1.7B its perplexity is close to Q8_0, and Q4_0 is far from it ([Quality](#quality)). Q4_0 is at most 7% faster at its best thread count on the Gravitons.
 - Q4 is for Qwen3 only: the exporter refuses the Q4 options for a Qwen3.5 checkpoint.
 
 | Option | Meaning |
@@ -51,7 +52,20 @@ Bytes read per token (layers + LM head), computed from the shapes:
 | Qwen3-0.6B | 633 MB | 413 MB | 335 MB |
 | Qwen3-1.7B | 1828 MB | 1123 MB | 968 MB |
 
-Quality: `scripts/eval_quant.py` (python3 + numpy) runs text files through an engine with `--dump-all-logits` and compares perplexity, KL divergence and top-1 agreement with a NumPy FP32 forward pass of the original checkpoint. No quality numbers have been produced with it here.
+### Quality
+
+`scripts/eval_quant.py` (python3 + numpy) runs text files through an engine with `--dump-all-logits` and compares perplexity, KL divergence and top-1 agreement with a NumPy FP32 forward pass of the original checkpoint.
+
+Qwen3-1.7B, the three texts in `scripts/eval_texts/` (code, expository prose, a passage of Austen; 707 tokens, 704 next-token predictions), measured on Graviton3 on 2026-11-30:
+
+| Weights | Perplexity | KL divergence from the reference | Top-1 agreement with the reference |
+|---|---:|---:|---:|
+| FP32 reference (BF16 checkpoint) | 10.442 | 0 | 100% |
+| Q8_0 | 10.485 | 0.0099 | 96.73% |
+| Q4_K (`--imatrix scripts/imatrix/qwen3-1.7b.npz`) | 10.855 | 0.2332 | 85.80% |
+| Q4_0 | 14.998 | 0.4816 | 81.53% |
+
+Perplexity per text (reference / Q8_0 / Q4_K / Q4_0): code 2.614 / 2.636 / 2.994 / 2.740; expository 23.079 / 23.213 / 23.750 / 25.234; Austen 14.161 / 14.159 / 13.874 / 31.822. The sample is small: one model size, three texts. Qwen3-0.6B and 4B were not evaluated, and neither were llama.cpp's GGUF files.
 
 ```bash
 python3 scripts/eval_quant.py --bf16-dir models/qwen3-1.7b-bf16 --bin build/a64/asm-llm \
@@ -186,7 +200,7 @@ The weights are mapped from the file and every page is read for each token, so t
 | Measured on Graviton, short prompt | 0.63 GB (631 MB) | 1.8 GB | 4.2 GB |
 | Measured on Graviton, short prompt, kernel that copies the weights | 0.85 GB (849 MB) | 2.2 GB | 4.7 GB |
 
-Q4 files: resident memory follows the file size as for Q8_0. The `q4il` kernel works on a copy of the Q4 matrices made at load time; the file pages of the copied layer matrices are released, so the layers are resident once (Q4_K: the copy is 2.8% larger than the file's matrices), and a copied embedding is resident twice. Peak RSS on an Apple M5 with the real Qwen3-1.7B, 64 tokens: 2508.6 MB as Q8_0, 1836.6 MB as Q4_0, 1857.6 MB as Q4_K.
+Q4 files: resident memory follows the file size as for Q8_0. The `q4il` kernel works on a copy of the Q4 matrices made at load time; the file pages of the copied layer matrices are released, so the layers are resident once (Q4_K: the copy is 2.8% larger than the file's matrices), and a copied embedding is resident twice. Peak RSS of an 8-token run on the Gravitons: Qwen3-1.7B 2127 MB as Q8_0, 1455 MB as Q4_0, 1476 MB as Q4_K; all sizes in [BENCHMARKS.md](BENCHMARKS.md#graviton-qwen3-with-q4-weights).
 
 Qwen3.5-2B, peak RSS with a short prompt on Graviton2: 2.0 GB with `r1legacy`, 2.6 GB with a kernel that copies the weights.
 

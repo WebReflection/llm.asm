@@ -1,6 +1,6 @@
 # llm.asm for ARM64 and x86-64
 
-**Qwen3 inference in pure assembly, for AWS Graviton, Apple silicon and x86-64.** No libc, no runtime dependencies, one static binary of about 45 KB on ARM64. On Graviton2 to Graviton5 it decodes as fast as llama.cpp or faster at every thread count measured, on Qwen3-0.6B, 1.7B and 4B and on Qwen3.5-2B.
+**Qwen3 inference in pure assembly, for AWS Graviton, Apple silicon and x86-64.** No libc, no runtime dependencies, one static binary of about 45 KB on ARM64. On Graviton2 to Graviton5 it decodes faster than llama.cpp when each runs at its best thread count: Qwen3-0.6B, 1.7B and 4B with 8-bit and 4-bit weights, Qwen3.5-2B with 8-bit weights.
 
 This is the ARM64 home of llm.asm: a pure A64-assembly port of the Qwen3 inference engine from [alesha-pro/llm.asm](https://github.com/alesha-pro/llm.asm), together with the original x86-64 engine, an OpenAI-compatible HTTP server for both, and container images for both architectures under one tag.
 
@@ -33,16 +33,20 @@ On x86-64, `make inference` builds the original engine (`nasm` and `ld`). Qwen3-
 
 ## Performance
 
-Lead over llama.cpp in decode tok/s, each engine at its best thread count:
+Lead over llama.cpp in decode tok/s with 8-bit weights (Q8_0), each engine at its best thread count:
 
 | | Qwen3-0.6B | Qwen3-1.7B | Qwen3-4B | Qwen3.5-2B |
 |---|---:|---:|---:|---:|
 | Graviton2 | 11% | 6% | 4% | 9% |
 | Graviton3 | 15% | 10% | 6% | 20% |
 | Graviton4 | 22% | 11% | 6% | 21% |
-| Graviton5 | 60% | 77% | 78% | 72% |
+| Graviton5 | 22% | - | - | - |
 
-Method: Q8_0 weights, median of 3 rounds with the two engines interleaved, `.16xlarge` instances (64 vCPU), both engines built on the machine the same day; one day, one instance per type. At one thread the two engines are level. Most of the Graviton5 lead is memory placement across its two NUMA nodes. Q4_0 weights decode Qwen3-1.7B at 1.14x to 1.43x the Q8_0 speed on an Apple M5 (1 to 12 threads). Full tables for every thread count, the Apple M5 and x86 numbers, the method and the caveats: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+Method: median of 3 interleaved rounds on `.16xlarge` instances; one day, one instance per type. At one thread the two engines are level.
+
+Graviton5 has two NUMA nodes. Its 22% is against llama.cpp under `numactl --interleave=all` (345.5 against 284 tok/s); the other cells have no such llama.cpp run and are left out.
+
+4-bit weights on Graviton2 to Graviton4, best thread counts: Q4_0 is 2% to 22% ahead of llama.cpp Q4_0 (the better of its builds with and without KleidiAI), Q4_K 9% to 29% ahead of Q4_K_M. At one thread Q4_0 is between 8% behind and 10% ahead. Full tables for every thread count, the Apple M5 and x86 numbers, the method and the caveats: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## Models
 
@@ -51,7 +55,7 @@ Method: Q8_0 weights, median of 3 rounds with the two engines interleaved, `.16x
 | Qwen3-0.6B | `.asmbin` v2 (default), v1 | verified on hardware (Graviton2-5, Apple M5, EPYC) |
 | Qwen3-1.7B | `.asmbin` v2 (default), v1 | verified on hardware with the real weights (Graviton2-5, Apple M5, EPYC) |
 | Qwen3-4B | `.asmbin` v2 (default), v1 | verified on hardware with the real weights (Graviton2-5, Apple M5, EPYC) |
-| Qwen3, 4-bit weights | `.asmbin` v3 with Q4_0 or Q4_K layer matrices (`--quant q4_0`, `--quant q4_k`) | test suites on synthetic models; real Qwen3-1.7B run on an Apple M5 only |
+| Qwen3, 4-bit weights | `.asmbin` v3 with Q4_K or Q4_0 layer matrices (`--quant q4_k`, `--quant q4_0`) | real weights run on Graviton2-5 and an Apple M5; not on x86 hardware |
 | Qwen3.5-2B | `.asmbin` v3 | real weights run on Graviton2-5, an Apple M5 and an EPYC; test suites on synthetic models only |
 | Qwen3-8B and larger | - | not supported: untied LM head |
 | Qwen3.5-4B | - | not examined |
@@ -80,7 +84,7 @@ The ARM engine needs ARMv8.2-A with dotprod and LSE atomics (Graviton2 or newer,
 
 ## Verified and not verified
 
-Exact mode on Graviton2 to Graviton5 and an Apple M5 gives the same output as the x86 engine on an EPYC 9R14 for the real Qwen3-0.6B, 1.7B and 4B weights, and all fast kernels give the same bytes as each other on each Graviton. The native test suites pass on Graviton2 to Graviton5. The real Qwen3.5-2B weights reproduce the golden token ids of the Hugging Face reference on the same machines. Not tested, among others: the ECS deployment, real pre-AVX2 x86 hardware, cgroup v1 hosts, machines with more than two NUMA nodes, and benchmark repeatability across days. The dated records and the full not-tested list: [docs/VERIFICATION.md](docs/VERIFICATION.md).
+Exact mode on Graviton2 to Graviton5 and an Apple M5 gives the same output as the x86 engine on an EPYC 9R14 for the real Qwen3-0.6B, 1.7B and 4B weights, and all fast kernels give the same bytes as each other on each Graviton. The native test suites pass on Graviton2 to Graviton5, with the Q4 and Qwen3.5 suites. The real Qwen3.5-2B weights reproduce the golden token ids of the Hugging Face reference on the same machines. Not tested, among others: the ECS deployment, real pre-AVX2 x86 hardware, cgroup v1 hosts, machines with more than two NUMA nodes, and benchmark repeatability across days. The dated records and the full not-tested list: [docs/VERIFICATION.md](docs/VERIFICATION.md).
 
 ## Upstream and license
 

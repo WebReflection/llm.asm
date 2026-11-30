@@ -71,6 +71,12 @@ These use `.asmbin` v3 synthetic models; the x86 reference is `build/asm-llm-qwe
 
 The explicit A64 targets use `aarch64-linux-gnu-` binutils (`A64_PREFIX`) and run the binaries under `qemu-aarch64 -cpu max` (`A64_RUN`). Each test target records the x86 references it needs before comparing.
 
+`test-rss-a64` and `test-q4-rss-a64` compare resident memory with and without the release of the model file's pages. On the development host they fail after `make golden-pack` has read the model files, and pass again once the models are rewritten:
+
+```bash
+python3 aarch64/tests/gen_synth_model.py --out build/golden-rss --shapes rss --fp16-only
+```
+
 ## Natively on an aarch64 host
 
 The references can only be recorded on x86-64, so record them there and copy the tarball over:

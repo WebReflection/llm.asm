@@ -46,7 +46,7 @@ Binary sizes:
 | x86-64, Qwen3.5 build | 26,704 B |
 | x86-64, upstream | 15,064 B |
 
-Both AArch64 binaries read v1, v2 and v3 files.
+Both AArch64 binaries read v1, v2 and both v3 layouts. The sizes are from GNU binutils 2.42 on the development host; with the binutils of Amazon Linux 2023 the fast binary of commit 871f81b is 43,912 B and the exact one 31,976 B.
 
 ## x86-64 engine
 
@@ -77,14 +77,14 @@ Fast mode has five int8 matmul kernels, a `clone()` + `futex()` thread pool, a w
 
 The fast build picks its matmul kernel at startup from the CPU (MIDR_EL1, read from sysfs) and the thread count. The decode statistics line ends with `kernel=<name>`.
 
-| CPU | AWS | kernel |
-|---|---|---|
-| Neoverse N1 | Graviton2 | `il16sdot` up to 16 threads, `r1legacy` above |
-| Neoverse V1 | Graviton3 | `il16sdot` |
-| Neoverse V2 | Graviton4 | `il16sdot` up to 8 threads, `il8mmla` above |
-| Neoverse V3 | Graviton5 | `il16sdot` up to 4 threads, `r1none` above |
-| Apple | - | `il16sdot` |
-| any other / unreadable | - | `r2pf512` |
+| CPU | AWS | kernel | Q4 kernel |
+|---|---|---|---|
+| Neoverse N1 | Graviton2 | `il16sdot` up to 16 threads, `r1legacy` above | `q4il` up to 16 threads, `q4r1` above |
+| Neoverse V1 | Graviton3 | `il16sdot` | `q4il` |
+| Neoverse V2 | Graviton4 | `il16sdot` up to 8 threads, `il8mmla` above | `q4il` |
+| Neoverse V3 | Graviton5 | `il16sdot` up to 4 threads, `r1none` above | `q4il` up to 8 threads, `q4r1` above |
+| Apple | - | `il16sdot` | `q4il` |
+| any other / unreadable | - | `r2pf512` | `q4r1` |
 
 - `--kernel <name>` forces one of `r1legacy`, `r1none`, `r2pf512`, `il16sdot`, `il8mmla`.
 - `il8mmla` needs i8mm. Without it `--kernel il8mmla` exits with status 4, and a table row that picks it gets `il16sdot`.
@@ -99,11 +99,25 @@ Q4 matrices ([MODELS.md](MODELS.md#qwen3-with-4-bit-weights-q4_0-q4_k)) have the
 | `q4r1` | the file layout, one row at a time |
 | `q4il` | a copy made at load time: four rows interleaved with their scale data inline, one sequential stream per row group |
 
-- The table has a Q4 column: `q4il` where the Q8 kernel of that row is an interleaved one, `q4r1` otherwise and on unknown CPUs. The column follows the Q8 measurements; it has not been measured on Graviton.
 - `--q4-kernel q4r1|q4il` forces the Q4 kernel. `--kernel` still selects the kernel for the Q8_0 matrices of the file, by default the embedding / LM head.
 - For a model with Q4 tensors the statistics line ends with `kernel=<name>, q4=<name>`.
 - In exact mode (`A64_EXACT=1`) a Q4 file gives the x86 engine's output byte for byte at any thread count.
 - The NUMA copy and worker mode work with Q4 files.
+
+The Q4 column comes from forcing each kernel on the real Qwen3-1.7B at 1, 8 and 32 threads on Graviton2-5 (2026-11-30). Decode tok/s, `q4r1` / `q4il`:
+
+| | 1 thread | 8 threads | 32 threads |
+|---|---:|---:|---:|
+| Graviton2, Q4_0 | 9.7 / 12.1 | 64.3 / 76.5 | 116.6 / 118.3 |
+| Graviton2, Q4_K | 7.5 / 10.0 | 52.1 / 65.6 | 115.2 / 115.6 |
+| Graviton3, Q4_0 | 14.0 / 19.0 | 89.6 / 107.1 | 151.3 / 155.3 |
+| Graviton3, Q4_K | 11.2 / 16.9 | 75.4 / 98.3 | 152.4 / 151.6 |
+| Graviton4, Q4_0 | 17.1 / 20.9 | 105.8 / 118.1 | 213.7 / 217.6 |
+| Graviton4, Q4_K | 13.5 / 19.4 | 89.0 / 110.8 | 197.8 / 210.5 |
+| Graviton5, Q4_0 | 23.4 / 27.7 | 132.3 / 136.7 | 182.4 / 166.1 |
+| Graviton5, Q4_K | 16.0 / 23.4 | 96.4 / 125.7 | 181.8 / 167.6 |
+
+`q4il` is the faster kernel at 1 and 8 threads on all four chips. At 32 threads the two are level on Graviton2 to Graviton4 and `q4r1` is faster on Graviton5. Nothing was measured between 8 and 32 threads: the Graviton5 threshold is the last measured point where `q4il` is ahead, and the Graviton2 threshold is the Q8 one. The Graviton5 threshold was 4 threads when these runs were made; the table with 8 has not run on hardware.
 
 ## NUMA
 

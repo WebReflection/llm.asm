@@ -1451,12 +1451,19 @@ text.
 A v3 file usually holds both formats (Q4 layers, Q8_0 embedding), so the
 run-time selection build selects one kernel per format: the Q8 kernel as
 before, and a Q4 kernel (`q4r1` or `q4il`) for Q4_0 and Q4_K matrices.
-`q8_sel_tab` rows have two more columns (Q4 kernel at or below the row's
-thread threshold, and above it). **These columns are not measured**: each is
-set to the layout family of the Q8 kernel next to it (interleaved copy ->
-`q4il`, plain -> `q4r1`), on the reasoning that the Q8 sweeps measured the
-memory walk, not the arithmetic. Unknown CPUs get `q4r1` (no copy, no extra
-memory), like `r2pf512` for Q8. `--q4-kernel <name>` forces the Q4 kernel
+`q8_sel_tab` rows have three more columns: a Q4 thread threshold, the Q4
+kernel at or below it, and the Q4 kernel above it. They come from forcing
+`q4r1` and `q4il` on the real Qwen3-1.7B (Q4_0 and Q4_K) at 1, 8 and 32
+threads on Graviton2-5 (`docs/USAGE.md`, "Kernel selection", has the
+numbers): `q4il` is faster at 1 and 8 threads on all four chips; at 32
+threads the two are level on Graviton2-4 and `q4r1` is 8-10% faster on
+Graviton5 (two NUMA nodes; the Q8 column selects a plain kernel there
+too). Rows: Graviton2 `q4il` up to 16 threads (the Q8
+threshold; 32 threads is a tie), Graviton3 and Graviton4 `q4il`, Graviton5
+`q4il` up to 8 threads and `q4r1` above (nothing was measured between 8 and
+32), Apple `q4il` (M5, 1-12 threads). The Graviton5 threshold was 4 when
+those runs were made; the row with 8 has run under qemu only. Unknown CPUs
+get `q4r1` (no copy, no extra memory), like `r2pf512` for Q8. `--q4-kernel <name>` forces the Q4 kernel
 (unknown name: the names listed, exit 1; other builds reject it with exit 1);
 `--kernel` keeps its meaning. For a model with Q4 tensors the decode
 statistics line ends `, kernel=<q8 name>, q4=<q4 name>`; for any other model
@@ -1539,8 +1546,7 @@ Run on the x86 development host (2 cores; ARM binaries under `qemu-aarch64
   with and without the NUMA copy, in worker mode;
 - the exporter gives the `kg/q4` exporter's bytes for every option.
 
-Procedure for hardware and real weights (the export, the engines and
-`bench_q4.sh` ran on the M5; the rest was not run):
+Procedure for hardware and real weights:
 
     # x86 host: references for the native ARM suites
     make golden-pack                                   # -> build/golden-a64.tar.gz
@@ -1561,31 +1567,29 @@ Procedure for hardware and real weights (the export, the engines and
         --models models/qwen3-1.7b-q8_0.asmbin models/qwen3-1.7b-q4_0.asmbin models/qwen3-1.7b-q4_k.asmbin \
         --texts scripts/eval_texts/*.txt
 
-Then set the Q4 columns of `q8_sel_tab` from the sweep.
+The Q4 columns of `q8_sel_tab` are set from such a sweep ("Kernel selection for Q4").
 
-Hardware: one machine, an Apple M5 (Linux VM), with the real Qwen3-1.7B, on
-the Q4 branch before its merge with the Qwen3.5 code: commit 327673a (the
-72 / 84-instruction loop) and commit 9b87f36 (the current loop). Both
-exports are 1,133,805,760 bytes; the text is identical for every Q4 kernel
-and thread count. With the current loop Q4_0 decodes at 1.14x the Q8_0
-speed at one thread (45.2 against 39.6 tok/s) and 1.43x at 12 (189.3
-against 132.5); with the earlier loop 40.2 against 37.8 and 170.2 against
-131.3. Tables, llama.cpp numbers and peak RSS: `docs/BENCHMARKS.md`, "Apple
-M5, Qwen3-1.7B with Q4 weights". The merge changed the loader and the layer
-pointers, not the kernels.
+Hardware. Graviton2-5 (c6g / c7g / c8g / c9g `.16xlarge`), commit 871f81b,
+real Qwen3-0.6B, 1.7B and 4B as Q4_0 and Q4_K: the native suites pass, both
+Q4 kernels give the same bytes with the NUMA copy off and on at 1 and 32
+threads, and every stdout hash is the same on the four chips. Q4_K exact
+and fast mode print the same text at 8 threads on all three sizes; Q4_0
+exact and fast differ on all three. Speed against Q8_0 and llama.cpp, load
+time and peak RSS: `docs/BENCHMARKS.md`, "Graviton, Qwen3 with Q4 weights".
+Quality: `docs/MODELS.md`, "Quality". An Apple M5 (Linux VM) ran the real
+Qwen3-1.7B on the Q4 branch before its merge with the Qwen3.5 code, at
+commit 327673a (the 72 / 84-instruction loop) and commit 9b87f36 (the
+current loop): `docs/BENCHMARKS.md`, "Apple M5, Qwen3-1.7B with Q4 weights".
 
 Not done:
 
-- No run on Graviton or any ARM hardware other than the M5, and none of the
-  merged Qwen3.5 + Q4 binary. The Q4 columns of the kernel table follow
-  the Q8 measurements (`q4il` is the faster kernel on the M5); the prefetch
-  of the plain kernel is unmeasured.
-- Quality (perplexity) of Q4_0 / Q4_K exports, the shipped imatrix files,
-  and the reported x86 numbers of `kg/q4` were not reproduced.
-  `scripts/eval_quant.py` was only run on a fabricated checkpoint.
-- Load time with Q4 copies on a real model (computed only; peak RSS is
-  measured on the M5).
-- A real set_mempolicy placement of the Q4 copies (qemu has no NUMA).
+- The kernel table with the Graviton5 threshold at 8 threads has not run on
+  hardware. Forced kernels were not measured between 8 and 32 threads. The
+  prefetch of the plain kernel is unmeasured.
+- Quality on Qwen3-0.6B and 4B, and the reported x86 numbers of `kg/q4`,
+  were not measured.
+- x86 hardware with Q4 files.
+- A real set_mempolicy placement of the Q4 copies was not observed.
 - The bare-metal OS loads v3 files through the shared loader but its banner
   still says Q8_0 (the `kg/q4` banner change was not taken); not booted with
   a Q4 file here.

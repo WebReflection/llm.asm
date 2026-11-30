@@ -145,6 +145,22 @@ The code that holds both features, with the layer stride deciding between the tw
 | `test-v3-cross`: both x86 builds and ARM exact and fast on a Q4 file, a Qwen3.5 file and four files that mix or swap the layouts (24 checks) | development host only | 2026-11-29 | each x86 build refuses the other layout with the line that names the right build; ARM runs both; mixed files give one error line, exit status 2 |
 | Exporter: Q4 options on a Qwen3.5 checkpoint (`test-export`) | development host only | 2026-11-29 | refused, exit status 2 |
 
+## Qwen3.5 and Q4 in one tree, Graviton2-5
+
+Commit 871f81b, built on each instance; c6g / c7g / c8g / c9g `.16xlarge`, 2026-11-30. Real Qwen3-0.6B, 1.7B and 4B weights as Q8_0, Q4_0 and Q4_K files.
+
+| Check | Where | Date | Result |
+|---|---|---|---|
+| `make test-a64-native`: the Qwen3, Q4 (`q4`), Qwen3.5 (`q35-*`) and `v3-cross` suites | Graviton2, 3, 4, 5 | 2026-11-30 | 21 suites pass on each (`export` is skipped from a source tarball; the `il8mmla` cases are skipped on Graviton2, which has no i8mm) |
+| Q4 kernels: `q4r1` and `q4il`, NUMA copy off and on, 1 and 32 threads, on the 0.6B and 1.7B Q4_0 and Q4_K files (8 runs per file); `q4r1` against `q4il` at 32 threads on the 4B files | each Graviton | 2026-11-30 | the same bytes within each file, no disagreement |
+| Stdout hashes of all nine files, fast and exact mode, 8 threads | Graviton2, 3, 4, 5 | 2026-11-30 | every hash is the same on the four chips |
+| Exact against fast mode, 8 threads, 48 tokens | each Graviton | 2026-11-30 | the same text for Q4_K (three sizes) and for Q8_0 on 1.7B and 4B; different text for Q4_0 (three sizes) and for Q8_0 on 0.6B. Fast mode is within an error bound of exact mode, not byte-identical |
+| Text across every thread count and Q4 kernel of the speed sweeps (`scripts/bench_q4.sh`) | each Graviton | 2026-11-30 | identical for each model file |
+| Decode speed, load time and peak RSS against Q8_0 and against llama.cpp b12855 with and without KleidiAI | Graviton2, 3, 4, 5 | 2026-11-30 | [BENCHMARKS.md](BENCHMARKS.md#graviton-qwen3-with-q4-weights); Graviton2 on 4B is partial |
+| Forced `q4r1` and `q4il` at 1, 8 and 32 threads on Qwen3-1.7B | each Graviton | 2026-11-30 | [USAGE.md](USAGE.md#kernel-selection) |
+| Quality of the Qwen3-1.7B Q8_0, Q4_0 and Q4_K files against the FP32 reference (`scripts/eval_quant.py`, 704 predictions) | Graviton3 | 2026-11-30 | [MODELS.md](MODELS.md#quality) |
+| Q4 kernel table after the change of the Graviton5 threshold from 4 to 8 threads: `check-a64-clang`, `test-kernels-a64`, `test-rt-a64`, `test-q4-a64`, `test-rt-plant-a64`, `test-q4-plant-a64`, `test-v3-cross` | development host only | 2026-11-30 | pass |
+
 ## Not tested
 
 Deployment and platforms:
@@ -169,12 +185,12 @@ Benchmarks:
 
 Q4 weights:
 
-- Any hardware other than the Apple M5: no Graviton run, no x86 hardware run.
-- The merged Qwen3.5 + Q4 binaries on any hardware; the `q4` and `v3-cross` suites natively on ARM.
-- The Q4 column of the kernel table: it follows the Q8 measurements.
-- Quality (perplexity, KL divergence) of Q4_0 and Q4_K exports and of the shipped importance matrices: `scripts/eval_quant.py` was run on a fabricated checkpoint only.
-- Load time with the `q4il` copy on a real model, and the page placement of a NUMA copy of Q4 matrices.
+- x86 hardware: the x86 engine's Q4 kernels ran on the development host only.
+- The Q4 kernel table as shipped: the Graviton5 threshold (`q4il` up to 8 threads) was set from the round above and has run under qemu only. Forced kernels were measured at 1, 8 and 32 threads, nothing between 8 and 32.
+- The Graviton5 comparison with llama.cpp above 8 threads: llama.cpp ran without NUMA interleaving.
+- Quality of llama.cpp's GGUF files: not measured, so the speed comparison is not at a measured equal quality. Quality of this engine's Q4 files was measured on Qwen3-1.7B only.
 - Q4 weights for Qwen3.5: not implemented; the exporter refuses them.
+- The page placement of a NUMA copy of Q4 matrices.
 - The bare-metal OS with a Q4 file: not booted.
 
 Qwen3.5:
