@@ -21,16 +21,20 @@ import (
 // fakeEngine emits fixed token byte strings; it honours ctx and onToken
 // errors the way the supervisor does (cancel -> Done with stopCancelled).
 type fakeEngine struct {
-	ready   atomic.Bool
-	tokens  [][]byte
-	stop    uint32
-	delay   time.Duration
-	err     error
-	mu      sync.Mutex
-	last    *GenRequest
-	calls   int
-	started chan struct{} // closed on first Generate, if set
-	once    sync.Once
+	ready  atomic.Bool
+	tokens [][]byte
+	stop   uint32
+	delay  time.Duration
+	err    error
+	mu     sync.Mutex
+	last   *GenRequest
+	calls  int
+	// Score: scores(group, candidate) is the candidate's log-probability
+	// (default -(candidate + 1)); lastScore is the request.
+	scores    func(g, c int) float64
+	lastScore *ScoreRequest
+	started   chan struct{} // closed on first Generate, if set
+	once      sync.Once
 }
 
 func newFake(tokens ...string) *fakeEngine {
@@ -78,12 +82,59 @@ func (f *fakeEngine) Generate(ctx context.Context, req *GenRequest, onToken func
 			return d, nil
 		}
 		d.NGen++
+		if req.Logprobs && req.OnLogprobs != nil { // token i: -0.25 * (i + 1); alternatives "alt<k>"
+			lp := &TokenLogprob{LogProb: -0.25 * float64(i+1)}
+			for k := uint32(0); k < req.TopN; k++ {
+				if k == 0 {
+					lp.Top = append(lp.Top, TopLogprob{ID: uint32(i), LogProb: lp.LogProb, Bytes: b})
+				} else {
+					lp.Top = append(lp.Top, TopLogprob{ID: 1000 + k, LogProb: lp.LogProb - float64(k), Bytes: []byte(fmt.Sprintf("alt%d", k))})
+				}
+			}
+			req.OnLogprobs(lp)
+		}
 		if err := onToken(uint32(i), b); err != nil {
 			d.Stop = stopCancelled
 			return d, nil
 		}
 	}
 	return d, nil
+}
+
+func (f *fakeEngine) Score(ctx context.Context, req *ScoreRequest) ([]Scored, *Done, error) {
+	f.mu.Lock()
+	cp := *req
+	f.lastScore = &cp
+	f.calls++
+	f.mu.Unlock()
+	if f.started != nil {
+		f.once.Do(func() { close(f.started) })
+	}
+	if f.err != nil {
+		return nil, nil, f.err
+	}
+	d := &Done{Stop: stopScored, NPrompt: 21, PrefillNS: 4e6, DecodeNS: 2e6}
+	if f.delay > 0 {
+		select {
+		case <-time.After(f.delay):
+		case <-ctx.Done():
+			d.Stop = stopCancelled
+			return nil, d, nil
+		}
+	}
+	var out []Scored
+	for g, grp := range req.Groups {
+		for c := range grp.Cands {
+			lp := -float64(c + 1)
+			if f.scores != nil {
+				lp = f.scores(g, c)
+			}
+			out = append(out, Scored{Group: uint32(g), Cand: uint32(c), NTokens: 1, First: 7, LogProb: lp,
+				At: time.Duration(5+g) * time.Millisecond})
+		}
+	}
+	d.NGen = uint32(len(out))
+	return out, d, nil
 }
 
 func testConfig() Config {
@@ -146,7 +197,15 @@ func TestChatValidation(t *testing.T) {
 		{"n=2", `{"n":2,` + user + `}`, 400, "invalid_value"},
 		{"stop", `{"stop":["x"],` + user + `}`, 400, "unsupported_parameter"},
 		{"tools", `{"tools":[{"type":"function"}],` + user + `}`, 400, "unsupported_parameter"},
-		{"logprobs", `{"logprobs":true,` + user + `}`, 400, "unsupported_parameter"},
+		{"top_logprobs without logprobs", `{"top_logprobs":2,` + user + `}`, 400, "invalid_value"},
+		{"top_logprobs 21", `{"logprobs":true,"top_logprobs":21,` + user + `}`, 400, "invalid_value"},
+		{"top_logprobs -1", `{"logprobs":true,"top_logprobs":-1,` + user + `}`, 400, "invalid_value"},
+		{"logit_bias key", `{"logit_bias":{"abc":1},` + user + `}`, 400, "invalid_value"},
+		{"logit_bias id past the vocabulary", `{"logit_bias":{"151936":1},` + user + `}`, 400, "invalid_value"},
+		{"logit_bias 101", `{"logit_bias":{"5":101},` + user + `}`, 400, "invalid_value"},
+		{"logit_bias -100.5", `{"logit_bias":{"5":-100.5},` + user + `}`, 400, "invalid_value"},
+		{"logit_bias null value", `{"logit_bias":{"5":null},` + user + `}`, 400, "invalid_value"},
+		{"logit_bias not an object", `{"logit_bias":[1],` + user + `}`, 400, "invalid_json"},
 		{"max_tokens 0", `{"max_tokens":0,` + user + `}`, 400, "invalid_value"},
 		{"max_tokens big", `{"max_tokens":8193,` + user + `}`, 400, "invalid_value"},
 		{"max_completion_tokens neg", `{"max_completion_tokens":-1,` + user + `}`, 400, "invalid_value"},

@@ -26,6 +26,9 @@ type Engine interface {
 	// request is cancelled too. A cancelled request still returns its Done
 	// (Stop == stopCancelled) unless the engine had to be killed.
 	Generate(ctx context.Context, req *GenRequest, onToken func(id uint32, b []byte) error) (*Done, error)
+	// Score runs one SCORE request: no generation; one Scored per candidate,
+	// in request order. Cancellation as for Generate.
+	Score(ctx context.Context, req *ScoreRequest) ([]Scored, *Done, error)
 	Ready() bool
 	Info() ReadyInfo
 }
@@ -368,6 +371,27 @@ func (s *Supervisor) Generate(ctx context.Context, req *GenRequest, onToken func
 	if err != nil {
 		return nil, err
 	}
+	return s.run(ctx, data, onToken, req.OnLogprobs, nil)
+}
+
+func (s *Supervisor) Score(ctx context.Context, req *ScoreRequest) ([]Scored, *Done, error) {
+	data, err := req.Encode()
+	if err != nil {
+		return nil, nil, err
+	}
+	var out []Scored
+	t0 := time.Now()
+	d, err := s.run(ctx, data, nil, nil, func(sc Scored) {
+		sc.At = time.Since(t0)
+		out = append(out, sc)
+	})
+	return out, d, err
+}
+
+// run sends one request frame and reads the engine's frames up to its DONE
+// or ERROR.
+func (s *Supervisor) run(ctx context.Context, data []byte, onToken func(uint32, []byte) error,
+	onLogprobs func(*TokenLogprob), onScored func(Scored)) (*Done, error) {
 	s.gen.Lock()
 	defer s.gen.Unlock()
 	s.mu.Lock()
@@ -407,11 +431,31 @@ func (s *Supervisor) Generate(ctx context.Context, req *GenRequest, onToken func
 					s.fail(p)
 					return nil, err
 				}
+				if onToken == nil {
+					s.fail(p)
+					return nil, errors.New("TOKEN frame in a SCORE request")
+				}
 				if !cancelled {
 					if err := onToken(id, b); err != nil {
 						cancel()
 					}
 				}
+			case frameLogprobs:
+				lp, err := parseLogprobs(f.payload)
+				if err != nil {
+					s.fail(p)
+					return nil, err
+				}
+				if onLogprobs != nil && !cancelled {
+					onLogprobs(lp)
+				}
+			case frameScored:
+				sc, err := parseScored(f.payload)
+				if err != nil || onScored == nil {
+					s.fail(p)
+					return nil, fmt.Errorf("unexpected or malformed SCORED frame (%d bytes)", len(f.payload))
+				}
+				onScored(sc)
 			case frameDone:
 				d, err := parseDone(f.payload)
 				if err != nil {

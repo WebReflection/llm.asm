@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"time"
 )
 
 const (
@@ -17,18 +18,30 @@ const (
 
 	frameGenerate = 0x01
 	frameCancel   = 0x02
+	frameScore    = 0x03
 	frameReady    = 0x81
 	frameToken    = 0x82
 	frameDone     = 0x83
 	frameError    = 0x84
+	frameScored   = 0x85
+	frameLogprobs = 0x86
 
-	flagReset = 1
-	flagThink = 2
-	flagSeed  = 4
+	flagReset    = 1
+	flagThink    = 2
+	flagSeed     = 4
+	flagLogprobs = 8
+	flagBias     = 16
 
 	segTokens = 1
 	segText   = 2
 	segChat   = 3
+	segGroup  = 4 // SCORE: a group starts
+	segCand   = 5 // SCORE: a candidate starts
+
+	// Engine limits of the scoring and log-probability requests.
+	maxTopLogprobs = 20
+	maxBias        = 1024
+	maxMarks       = 1024 // groups + candidates of one SCORE
 
 	// Engine limits for frames it accepts (DESIGN.md).
 	maxRequestPayload = 65536
@@ -41,6 +54,7 @@ const (
 	stopCtxFull   = 3
 	stopCancelled = 4
 	stopError     = 5
+	stopScored    = 6
 
 	doneCtxReset    = 1
 	doneKVDiscarded = 2
@@ -56,6 +70,7 @@ const (
 	errEmpty     = 9
 	errProtocol  = 10
 	errTruncated = 11
+	errNoMem     = 12
 )
 
 // Segment is one piece of a prompt: token ids, raw text (BPE without
@@ -64,6 +79,26 @@ type Segment struct {
 	Kind   uint32
 	Tokens []uint32
 	Text   []byte
+}
+
+// TokenBias adds Bias to the logit of token ID before every pick.
+type TokenBias struct {
+	ID   uint32
+	Bias float32
+}
+
+// TopLogprob is one of the most likely tokens at a position.
+type TopLogprob struct {
+	ID      uint32
+	LogProb float64
+	Bytes   []byte
+}
+
+// TokenLogprob is a LOGPROBS frame: the log-probability of the token that
+// follows it and the TopN most likely tokens, most likely first.
+type TokenLogprob struct {
+	LogProb float64
+	Top     []TopLogprob
 }
 
 // GenRequest is one GENERATE frame.
@@ -76,6 +111,36 @@ type GenRequest struct {
 	UseSeed     bool
 	Reset       bool
 	Think       bool
+	// Logprobs asks for a LOGPROBS frame before every TOKEN, with TopN
+	// (0..20) alternatives; OnLogprobs receives it before the token's
+	// onToken call.
+	Logprobs   bool
+	TopN       uint32
+	OnLogprobs func(*TokenLogprob)
+	Bias       []TokenBias
+}
+
+// ScoreGroup is one question of a SCORE frame: its own prompt segments after
+// the shared prefix, and the candidate continuations to score.
+type ScoreGroup struct {
+	Own   []Segment
+	Cands [][]Segment
+}
+
+// ScoreRequest is one SCORE frame: no generation; per candidate the sum of
+// the log-probabilities of its tokens after prefix + the group's segments.
+type ScoreRequest struct {
+	Prefix []Segment
+	Groups []ScoreGroup
+	Think  bool // for CHAT segments
+}
+
+// Scored is one SCORED frame. At: when it arrived, counted from the moment
+// the request was written to the engine (0 if not measured).
+type Scored struct {
+	Group, Cand, NTokens, First uint32
+	LogProb                     float64
+	At                          time.Duration
 }
 
 // ReadyInfo is the engine's READY frame. Tmpl is set when the engine loaded an
@@ -122,7 +187,13 @@ func (r *GenRequest) Encode() ([]byte, error) {
 	if len(r.Segments) == 0 || len(r.Segments) > maxSegments {
 		return nil, fmt.Errorf("segment count %d out of range", len(r.Segments))
 	}
+	if r.TopN > maxTopLogprobs || (r.TopN != 0 && !r.Logprobs) || len(r.Bias) > maxBias {
+		return nil, fmt.Errorf("top_n %d / %d bias entries out of range", r.TopN, len(r.Bias))
+	}
 	n := 32
+	if len(r.Bias) > 0 {
+		n += 4 + 8*len(r.Bias)
+	}
 	for _, s := range r.Segments {
 		n += 8
 		if s.Kind == segTokens {
@@ -135,6 +206,12 @@ func (r *GenRequest) Encode() ([]byte, error) {
 		}
 	}
 	var flags uint32
+	if r.Logprobs {
+		flags |= flagLogprobs
+	}
+	if len(r.Bias) > 0 {
+		flags |= flagBias
+	}
 	if r.Reset {
 		flags |= flagReset
 	}
@@ -152,18 +229,76 @@ func (r *GenRequest) Encode() ([]byte, error) {
 	b = binary.LittleEndian.AppendUint32(b, math.Float32bits(r.TopP))
 	b = binary.LittleEndian.AppendUint64(b, r.Seed)
 	b = binary.LittleEndian.AppendUint32(b, uint32(len(r.Segments)))
-	b = binary.LittleEndian.AppendUint32(b, 0)
+	b = binary.LittleEndian.AppendUint32(b, r.TopN)
 	for _, s := range r.Segments {
-		b = binary.LittleEndian.AppendUint32(b, s.Kind)
-		if s.Kind == segTokens {
-			b = binary.LittleEndian.AppendUint32(b, uint32(len(s.Tokens)))
-			for _, t := range s.Tokens {
-				b = binary.LittleEndian.AppendUint32(b, t)
-			}
-		} else {
-			b = binary.LittleEndian.AppendUint32(b, uint32(len(s.Text)))
-			b = append(b, s.Text...)
+		b = appendSegment(b, s)
+	}
+	if len(r.Bias) > 0 {
+		b = binary.LittleEndian.AppendUint32(b, uint32(len(r.Bias)))
+		for _, e := range r.Bias {
+			b = binary.LittleEndian.AppendUint32(b, e.ID)
+			b = binary.LittleEndian.AppendUint32(b, math.Float32bits(e.Bias))
 		}
+	}
+	return b, nil
+}
+
+func appendSegment(b []byte, s Segment) []byte {
+	b = binary.LittleEndian.AppendUint32(b, s.Kind)
+	if s.Kind == segTokens {
+		b = binary.LittleEndian.AppendUint32(b, uint32(len(s.Tokens)))
+		for _, t := range s.Tokens {
+			b = binary.LittleEndian.AppendUint32(b, t)
+		}
+		return b
+	}
+	b = binary.LittleEndian.AppendUint32(b, uint32(len(s.Text)))
+	return append(b, s.Text...)
+}
+
+func segmentSize(s Segment) int {
+	if s.Kind == segTokens {
+		return 8 + 4*len(s.Tokens)
+	}
+	return 8 + len(s.Text)
+}
+
+// Encode returns the complete SCORE frame: {u32 flags, u32 n_segments, u64
+// 0}, the prefix segments, then per group a GROUP marker, its segments, and
+// per candidate a CAND marker and its segments.
+func (r *ScoreRequest) Encode() ([]byte, error) {
+	var segs []Segment
+	marks := 0
+	segs = append(segs, r.Prefix...)
+	for _, g := range r.Groups {
+		segs = append(segs, Segment{Kind: segGroup})
+		segs = append(segs, g.Own...)
+		marks += 1 + len(g.Cands)
+		for _, c := range g.Cands {
+			segs = append(segs, Segment{Kind: segCand})
+			segs = append(segs, c...)
+		}
+	}
+	if len(r.Groups) == 0 || marks > maxMarks || len(segs) > maxSegments {
+		return nil, fmt.Errorf("%d groups, %d markers, %d segments out of range", len(r.Groups), marks, len(segs))
+	}
+	n := 16
+	for _, s := range segs {
+		if n += segmentSize(s); n > maxRequestPayload {
+			return nil, errPayloadTooLarge
+		}
+	}
+	var flags uint32
+	if r.Think {
+		flags |= flagThink
+	}
+	b := make([]byte, 0, 8+n)
+	b = appendFrameHeader(b, frameScore, n)
+	b = binary.LittleEndian.AppendUint32(b, flags)
+	b = binary.LittleEndian.AppendUint32(b, uint32(len(segs)))
+	b = binary.LittleEndian.AppendUint64(b, 0)
+	for _, s := range segs {
+		b = appendSegment(b, s)
 	}
 	return b, nil
 }
@@ -224,6 +359,39 @@ func parseToken(p []byte) (uint32, []byte, error) {
 		return 0, nil, fmt.Errorf("malformed TOKEN frame (%d bytes)", len(p))
 	}
 	return binary.LittleEndian.Uint32(p[0:4]), p[8:], nil
+}
+
+func parseScored(p []byte) (Scored, error) {
+	if len(p) != 24 {
+		return Scored{}, fmt.Errorf("SCORED payload %d bytes", len(p))
+	}
+	le := binary.LittleEndian
+	return Scored{Group: le.Uint32(p[0:]), Cand: le.Uint32(p[4:]), NTokens: le.Uint32(p[8:]), First: le.Uint32(p[12:]),
+		LogProb: math.Float64frombits(le.Uint64(p[16:]))}, nil
+}
+
+// parseLogprobs reads {f64 logprob, u32 n, u32 0, n x {u32 id, u32 nbytes,
+// f64 logprob, bytes}}.
+func parseLogprobs(p []byte) (*TokenLogprob, error) {
+	le := binary.LittleEndian
+	if len(p) < 16 || le.Uint32(p[8:]) > maxTopLogprobs {
+		return nil, fmt.Errorf("malformed LOGPROBS frame (%d bytes)", len(p))
+	}
+	t := &TokenLogprob{LogProb: math.Float64frombits(le.Uint64(p[0:]))}
+	n, o := int(le.Uint32(p[8:])), 16
+	for i := 0; i < n; i++ {
+		if len(p)-o < 16 || uint64(len(p)-o-16) < uint64(le.Uint32(p[o+4:])) {
+			return nil, fmt.Errorf("malformed LOGPROBS frame (%d bytes)", len(p))
+		}
+		nb := int(le.Uint32(p[o+4:]))
+		t.Top = append(t.Top, TopLogprob{ID: le.Uint32(p[o:]), LogProb: math.Float64frombits(le.Uint64(p[o+8:])),
+			Bytes: p[o+16 : o+16+nb]})
+		o += 16 + nb
+	}
+	if o != len(p) {
+		return nil, fmt.Errorf("malformed LOGPROBS frame (%d bytes)", len(p))
+	}
+	return t, nil
 }
 
 func parseDone(p []byte) (Done, error) {

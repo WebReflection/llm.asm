@@ -15,6 +15,7 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -55,6 +56,14 @@ func (s *Server) Handler() http.Handler {
 			return
 		}
 		s.handleChat(w, r)
+	})
+	mux.HandleFunc("/v1/decide", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", "POST")
+			writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "", "use POST")
+			return
+		}
+		s.handleDecide(w, r)
 	})
 	mux.HandleFunc("GET /v1/models", s.handleModels)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -110,6 +119,7 @@ type logInfo struct {
 	queueWait               time.Duration
 	stream                  bool
 	errCode                 string
+	questions               int
 }
 
 type ctxKey struct{}
@@ -175,6 +185,13 @@ func (s *Server) logRequests(next http.Handler) http.Handler {
 					attrs = append(attrs, "error", info.errCode)
 				}
 			}
+			if r.URL.Path == "/v1/decide" {
+				attrs = append(attrs, "questions", info.questions, "prompt_tokens", info.promptTokens,
+					"queue_ms", info.queueWait.Milliseconds())
+				if info.errCode != "" {
+					attrs = append(attrs, "error", info.errCode)
+				}
+			}
 			s.log.Info("request", attrs...)
 		}()
 		next.ServeHTTP(sw, r)
@@ -236,20 +253,22 @@ type chatMessage struct {
 }
 
 type chatRequest struct {
-	Model               string          `json:"model"`
-	Messages            []chatMessage   `json:"messages"`
-	MaxTokens           *int64          `json:"max_tokens"`
-	MaxCompletionTokens *int64          `json:"max_completion_tokens"`
-	Temperature         *float64        `json:"temperature"`
-	TopP                *float64        `json:"top_p"`
-	Seed                *int64          `json:"seed"`
-	Stream              bool            `json:"stream"`
-	StreamOptions       *streamOptions  `json:"stream_options"`
-	N                   *int64          `json:"n"`
-	Stop                json.RawMessage `json:"stop"`
-	Tools               json.RawMessage `json:"tools"`
-	Logprobs            *bool           `json:"logprobs"`
-	Think               *bool           `json:"think"` // extension: enable Qwen3 thinking
+	Model               string              `json:"model"`
+	Messages            []chatMessage       `json:"messages"`
+	MaxTokens           *int64              `json:"max_tokens"`
+	MaxCompletionTokens *int64              `json:"max_completion_tokens"`
+	Temperature         *float64            `json:"temperature"`
+	TopP                *float64            `json:"top_p"`
+	Seed                *int64              `json:"seed"`
+	Stream              bool                `json:"stream"`
+	StreamOptions       *streamOptions      `json:"stream_options"`
+	N                   *int64              `json:"n"`
+	Stop                json.RawMessage     `json:"stop"`
+	Tools               json.RawMessage     `json:"tools"`
+	Logprobs            *bool               `json:"logprobs"`
+	TopLogprobs         *int64              `json:"top_logprobs"`
+	LogitBias           map[string]*float64 `json:"logit_bias"`
+	Think               *bool               `json:"think"` // extension: enable Qwen3 thinking
 	ChatTemplateKwargs  *struct {
 		EnableThinking *bool `json:"enable_thinking"`
 	} `json:"chat_template_kwargs"` // vLLM-style switch, same effect as think
@@ -263,6 +282,7 @@ type parsedChat struct {
 	gen          GenRequest
 	stream       bool
 	includeUsage bool
+	logprobs     bool
 	model        string
 }
 
@@ -301,29 +321,26 @@ func contentText(raw json.RawMessage, i int) (string, *apiError) {
 	return b.String(), nil
 }
 
-func (s *Server) parseChat(req *chatRequest) (*parsedChat, *apiError) {
-	info := s.eng.Info()
-	think := false
-	if req.Think != nil {
-		think = *req.Think
-	}
-	if req.ChatTemplateKwargs != nil && req.ChatTemplateKwargs.EnableThinking != nil {
-		think = *req.ChatTemplateKwargs.EnableThinking
-	}
-	switch req.Model {
+// checkModel: the request's model is empty or the one served.
+func (s *Server) checkModel(model string) *apiError {
+	switch model {
 	case "", s.cfg.ModelName:
-	default:
-		return nil, &apiError{http.StatusNotFound, "invalid_request_error", "model_not_found", "model",
-			fmt.Sprintf("model %q does not exist; this server serves %q", req.Model, s.cfg.ModelName)}
+		return nil
 	}
-	if len(req.Messages) == 0 {
+	return &apiError{http.StatusNotFound, "invalid_request_error", "model_not_found", "model",
+		fmt.Sprintf("model %q does not exist; this server serves %q", model, s.cfg.ModelName)}
+}
+
+// parseMessages validates the messages of a request; the last must be a user turn.
+func (s *Server) parseMessages(in []chatMessage) ([]Message, *apiError) {
+	if len(in) == 0 {
 		return nil, badRequest("messages", "invalid_value", "messages must not be empty")
 	}
-	if len(req.Messages) > s.cfg.MaxMessages {
+	if len(in) > s.cfg.MaxMessages {
 		return nil, badRequest("messages", "invalid_value", "at most %d messages are allowed", s.cfg.MaxMessages)
 	}
-	msgs := make([]Message, len(req.Messages))
-	for i, m := range req.Messages {
+	msgs := make([]Message, len(in))
+	for i, m := range in {
 		role := m.Role
 		if role == "developer" {
 			role = "system"
@@ -341,6 +358,46 @@ func (s *Server) parseChat(req *chatRequest) (*parsedChat, *apiError) {
 	if msgs[len(msgs)-1].Role != "user" {
 		return nil, badRequest("messages", "invalid_value", "the last message must have role user")
 	}
+	return msgs, nil
+}
+
+// parseBias turns OpenAI's logit_bias (token id as a string -> bias in
+// [-100, 100]) into engine entries, sorted by id.
+func parseBias(in map[string]*float64, vocab uint32) ([]TokenBias, *apiError) {
+	if len(in) > maxBias {
+		return nil, badRequest("logit_bias", "invalid_value", "at most %d logit_bias entries are allowed", maxBias)
+	}
+	out := make([]TokenBias, 0, len(in))
+	for k, v := range in {
+		id, err := strconv.ParseUint(k, 10, 32)
+		if err != nil || (vocab != 0 && id >= uint64(vocab)) {
+			return nil, badRequest("logit_bias", "invalid_value", "logit_bias key %q is not a token id of this model", k)
+		}
+		if v == nil || math.IsNaN(*v) || *v < -100 || *v > 100 {
+			return nil, badRequest("logit_bias", "invalid_value", "logit_bias values must be between -100 and 100")
+		}
+		out = append(out, TokenBias{ID: uint32(id), Bias: float32(*v)})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, nil
+}
+
+func (s *Server) parseChat(req *chatRequest) (*parsedChat, *apiError) {
+	info := s.eng.Info()
+	think := false
+	if req.Think != nil {
+		think = *req.Think
+	}
+	if req.ChatTemplateKwargs != nil && req.ChatTemplateKwargs.EnableThinking != nil {
+		think = *req.ChatTemplateKwargs.EnableThinking
+	}
+	if e := s.checkModel(req.Model); e != nil {
+		return nil, e
+	}
+	msgs, e := s.parseMessages(req.Messages)
+	if e != nil {
+		return nil, e
+	}
 	if req.N != nil && *req.N != 1 {
 		return nil, badRequest("n", "invalid_value", "only n = 1 is supported")
 	}
@@ -350,8 +407,20 @@ func (s *Server) parseChat(req *chatRequest) (*parsedChat, *apiError) {
 	if !isNullOrEmpty(req.Tools) {
 		return nil, badRequest("tools", "unsupported_parameter", "tools are not supported")
 	}
-	if req.Logprobs != nil && *req.Logprobs {
-		return nil, badRequest("logprobs", "unsupported_parameter", "logprobs are not supported")
+	logprobs := req.Logprobs != nil && *req.Logprobs
+	var topN uint32
+	if req.TopLogprobs != nil {
+		if !logprobs {
+			return nil, badRequest("top_logprobs", "invalid_value", "top_logprobs needs logprobs: true")
+		}
+		if *req.TopLogprobs < 0 || *req.TopLogprobs > maxTopLogprobs {
+			return nil, badRequest("top_logprobs", "invalid_value", "top_logprobs must be between 0 and %d", maxTopLogprobs)
+		}
+		topN = uint32(*req.TopLogprobs)
+	}
+	bias, e := parseBias(req.LogitBias, info.Vocab)
+	if e != nil {
+		return nil, e
 	}
 
 	maxGen := int64(info.MaxGen)
@@ -396,9 +465,9 @@ func (s *Server) parseChat(req *chatRequest) (*parsedChat, *apiError) {
 		gen: GenRequest{
 			Segments: BuildPromptFor(info, msgs, think), MaxTokens: uint32(maxTokens),
 			Temperature: float32(temp), TopP: float32(topP), Seed: seed, UseSeed: true,
-			Reset: true, Think: think,
+			Reset: true, Think: think, Logprobs: logprobs, TopN: topN, Bias: bias,
 		},
-		stream: req.Stream, model: s.cfg.ModelName,
+		stream: req.Stream, logprobs: logprobs, model: s.cfg.ModelName,
 	}
 	if req.StreamOptions != nil {
 		p.includeUsage = req.StreamOptions.IncludeUsage
@@ -485,41 +554,31 @@ func (u *utf8Stream) flush() string {
 	return s
 }
 
-func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
-	info, _ := r.Context().Value(ctxKey{}).(*logInfo)
-	if info == nil {
-		info = &logInfo{}
-	}
-	if s.draining.Load() {
-		s.fail(w, r, errShuttingDown)
-		return
-	}
+// decodeBody reads the JSON request body into v; on failure the error
+// response is written and it returns false.
+func (s *Server) decodeBody(w http.ResponseWriter, r *http.Request, v any) bool {
 	r.Body = http.MaxBytesReader(w, r.Body, s.cfg.MaxBodyBytes)
 	dec := json.NewDecoder(r.Body)
-	var req chatRequest
-	if err := dec.Decode(&req); err != nil {
+	if err := dec.Decode(v); err != nil {
 		var mbe *http.MaxBytesError
 		if errors.As(err, &mbe) {
 			s.fail(w, r, &apiError{http.StatusRequestEntityTooLarge, "invalid_request_error", "body_too_large", "",
 				fmt.Sprintf("request body exceeds %d bytes", s.cfg.MaxBodyBytes)})
-			return
+			return false
 		}
 		s.fail(w, r, badRequest("", "invalid_json", "invalid JSON body: %v", err))
-		return
+		return false
 	}
 	if _, err := dec.Token(); err != io.EOF {
 		s.fail(w, r, badRequest("", "invalid_json", "unexpected data after the JSON object"))
-		return
+		return false
 	}
-	p, e := s.parseChat(&req)
-	if e != nil {
-		s.fail(w, r, e)
-		return
-	}
-	info.stream = p.stream
+	return true
+}
 
-	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.RequestTimeout)
-	defer cancel()
+// acquire waits for the engine. On failure the response is written (or the
+// client is gone) and release is nil.
+func (s *Server) acquire(ctx context.Context, w http.ResponseWriter, r *http.Request, info *logInfo) (release func()) {
 	tq := time.Now()
 	release, err := s.queue.Acquire(ctx)
 	info.queueWait = time.Since(tq)
@@ -533,13 +592,70 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 			info.errCode = "client_closed"
 			s.metrics.Request(499)
 		}
+		return nil
+	}
+	if !s.eng.Ready() {
+		release()
+		s.fail(w, r, s.engineFailure(ctx, errEngineUnavailable))
+		return nil
+	}
+	return release
+}
+
+// minLogprob stands in for minus infinity, which JSON cannot carry.
+const minLogprob = -9999.0
+
+func jsonLogprob(v float64) float64 {
+	if math.IsNaN(v) || v < minLogprob {
+		return minLogprob
+	}
+	return v
+}
+
+func byteInts(b []byte) []int {
+	out := make([]int, len(b))
+	for i, c := range b {
+		out[i] = int(c)
+	}
+	return out
+}
+
+// logprobEntry renders one token as OpenAI's logprobs.content element.
+func logprobEntry(tok []byte, lp *TokenLogprob) map[string]any {
+	top := make([]map[string]any, 0, len(lp.Top))
+	for _, t := range lp.Top {
+		top = append(top, map[string]any{"token": validUTF8(t.Bytes), "logprob": jsonLogprob(t.LogProb), "bytes": byteInts(t.Bytes)})
+	}
+	return map[string]any{"token": validUTF8(tok), "logprob": jsonLogprob(lp.LogProb), "bytes": byteInts(tok), "top_logprobs": top}
+}
+
+func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
+	info, _ := r.Context().Value(ctxKey{}).(*logInfo)
+	if info == nil {
+		info = &logInfo{}
+	}
+	if s.draining.Load() {
+		s.fail(w, r, errShuttingDown)
+		return
+	}
+	var req chatRequest
+	if !s.decodeBody(w, r, &req) {
+		return
+	}
+	p, e := s.parseChat(&req)
+	if e != nil {
+		s.fail(w, r, e)
+		return
+	}
+	info.stream = p.stream
+
+	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.RequestTimeout)
+	defer cancel()
+	release := s.acquire(ctx, w, r, info)
+	if release == nil {
 		return
 	}
 	defer release()
-	if !s.eng.Ready() {
-		s.fail(w, r, s.engineFailure(ctx, errEngineUnavailable))
-		return
-	}
 
 	id, created := newID(), time.Now().Unix()
 	if p.stream {
@@ -547,8 +663,15 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var out []byte
+	var pending *TokenLogprob
+	entries := []map[string]any{}
+	p.gen.OnLogprobs = func(t *TokenLogprob) { pending = t }
 	done, err := s.eng.Generate(ctx, &p.gen, func(_ uint32, b []byte) error {
 		out = append(out, b...)
+		if pending != nil {
+			entries = append(entries, logprobEntry(b, pending))
+			pending = nil
+		}
 		return nil
 	})
 	if done != nil {
@@ -577,14 +700,18 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	}
 	info.stop = finishReason(done.Stop)
 	s.metrics.Request(http.StatusOK)
+	choice := map[string]any{
+		"index":         0,
+		"message":       map[string]any{"role": "assistant", "content": validUTF8(out)},
+		"finish_reason": finishReason(done.Stop),
+	}
+	if p.logprobs {
+		choice["logprobs"] = map[string]any{"content": entries, "refusal": nil}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"id": id, "object": "chat.completion", "created": created, "model": p.model,
-		"choices": []map[string]any{{
-			"index":         0,
-			"message":       map[string]any{"role": "assistant", "content": validUTF8(out)},
-			"finish_reason": finishReason(done.Stop),
-		}},
-		"usage": usage(done),
+		"choices": []map[string]any{choice},
+		"usage":   usage(done),
 	})
 }
 
@@ -604,6 +731,17 @@ func sseChunk(id string, created int64, model string, delta map[string]any, fini
 		chunk["usage"] = usage
 	}
 	b, _ := json.Marshal(chunk)
+	return append(append([]byte("data: "), b...), '\n', '\n')
+}
+
+// sseChunkLogprobs is a content chunk whose choice carries logprobs.content.
+func sseChunkLogprobs(id string, created int64, model, text string, entries []map[string]any) []byte {
+	if entries == nil {
+		entries = []map[string]any{}
+	}
+	b, _ := json.Marshal(map[string]any{"id": id, "object": "chat.completion.chunk", "created": created, "model": model,
+		"choices": []map[string]any{{"index": 0, "delta": map[string]any{"content": text},
+			"logprobs": map[string]any{"content": entries, "refusal": nil}, "finish_reason": nil}}})
 	return append(append([]byte("data: "), b...), '\n', '\n')
 }
 
@@ -630,9 +768,27 @@ func (s *Server) streamChat(ctx context.Context, w http.ResponseWriter, r *http.
 		return
 	}
 	var u utf8Stream
+	// With logprobs every content chunk carries the entries of the tokens
+	// whose text it ends: a token that stops inside a UTF-8 sequence waits
+	// for the next one.
+	var pending *TokenLogprob
+	var entries []map[string]any
+	content := func(text string) []byte {
+		if !p.logprobs {
+			return sseChunk(id, created, p.model, map[string]any{"content": text}, nil, nil)
+		}
+		b := sseChunkLogprobs(id, created, p.model, text, entries)
+		entries = nil
+		return b
+	}
+	p.gen.OnLogprobs = func(t *TokenLogprob) { pending = t }
 	done, err := s.eng.Generate(ctx, &p.gen, func(_ uint32, b []byte) error {
+		if pending != nil {
+			entries = append(entries, logprobEntry(b, pending))
+			pending = nil
+		}
 		if text := u.push(b); text != "" {
-			return send(sseChunk(id, created, p.model, map[string]any{"content": text}, nil, nil))
+			return send(content(text))
 		}
 		return nil
 	})
@@ -672,8 +828,8 @@ func (s *Server) streamChat(ctx context.Context, w http.ResponseWriter, r *http.
 		_ = send(sseDone)
 		return
 	}
-	if text := u.flush(); text != "" {
-		_ = send(sseChunk(id, created, p.model, map[string]any{"content": text}, nil, nil))
+	if text := u.flush(); text != "" || len(entries) > 0 {
+		_ = send(content(text))
 	}
 	info.stop = finishReason(done.Stop)
 	s.metrics.Request(http.StatusOK)

@@ -55,6 +55,8 @@ type Metrics struct {
 	prefill      *histogram
 	decode       *histogram
 	tps          *histogram
+	decisions    uint64
+	decide       *histogram
 
 	InFlight   func() int
 	QueueDepth func() int
@@ -69,6 +71,7 @@ func NewMetrics() *Metrics {
 		prefill:  newHistogram(secs...),
 		decode:   newHistogram(secs...),
 		tps:      newHistogram(1, 2, 5, 10, 20, 30, 50, 75, 100, 150, 200, 300, 500),
+		decide:   newHistogram(0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60),
 	}
 }
 
@@ -95,10 +98,23 @@ func (m *Metrics) Generation(d *Done) {
 	}
 }
 
+// Decision records one finished /v1/decide engine request.
+func (m *Metrics) Decision(d *Done, questions int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.promptTokens += uint64(d.NPrompt)
+	if d.Stop != stopScored {
+		m.cancelled++
+		return
+	}
+	m.decisions += uint64(questions)
+	m.decide.observe(float64(d.PrefillNS+d.DecodeNS) / 1e9)
+}
+
 func (m *Metrics) Write(w io.Writer) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	fmt.Fprintf(w, "# HELP asmllm_requests_total Chat completion requests by HTTP status.\n# TYPE asmllm_requests_total counter\n")
+	fmt.Fprintf(w, "# HELP asmllm_requests_total Chat completion and decide requests by HTTP status.\n# TYPE asmllm_requests_total counter\n")
 	codes := make([]string, 0, len(m.requests))
 	for c := range m.requests {
 		codes = append(codes, c)
@@ -129,4 +145,6 @@ func (m *Metrics) Write(w io.Writer) {
 	m.prefill.write(w, "asmllm_prefill_seconds", "Prefill time per request.")
 	m.decode.write(w, "asmllm_decode_seconds", "Decode time per request.")
 	m.tps.write(w, "asmllm_decode_tokens_per_second", "Decode throughput per request (requests with at least 2 tokens).")
+	counter("asmllm_decisions_total", "Questions answered by /v1/decide.", m.decisions)
+	m.decide.write(w, "asmllm_decide_seconds", "Engine time per /v1/decide request (all its questions).")
 }

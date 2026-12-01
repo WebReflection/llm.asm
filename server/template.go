@@ -81,15 +81,43 @@ func BuildPromptFor(info ReadyInfo, msgs []Message, think bool) []Segment {
 
 // buildPrompt: system is the id of "system", 0 = send the role name as text.
 func buildPrompt(ids *TemplateIDs, system uint32, msgs []Message, think bool) []Segment {
-	var segs []Segment
-	var toks []uint32
+	segs, toks := renderMessages(ids, system, msgs, false)
+	toks = append(toks, generationPrompt(ids, think)...)
+	return append(segs, Segment{Kind: segTokens, Tokens: toks})
+}
+
+// generationPrompt: the assistant header, with the think block closed unless
+// thinking is on.
+func generationPrompt(ids *TemplateIDs, think bool) []uint32 {
+	toks := []uint32{ids.ImStart, ids.Assistant, ids.NL}
+	if !think {
+		toks = append(toks, ids.ThinkStart, ids.NL2, ids.ThinkEnd, ids.NL2)
+	} else if ids.ThinkNL {
+		toks = append(toks, ids.ThinkStart, ids.NL)
+	}
+	return toks
+}
+
+// templateFor: the ids of the model the engine loaded and its "system" id
+// (0 = the role name goes as text).
+func templateFor(info ReadyInfo) (*TemplateIDs, uint32) {
+	if info.Tmpl == nil {
+		return &qwen3IDs, tokSystem
+	}
+	return info.Tmpl, 0
+}
+
+// renderMessages renders the turns; toks are the ids not yet in a segment.
+// With openLast the last message is left open: its closing <|im_end|>\n is
+// not added, so more text can follow in the same turn.
+func renderMessages(ids *TemplateIDs, system uint32, msgs []Message, openLast bool) (segs []Segment, toks []uint32) {
 	flush := func() {
 		if len(toks) > 0 {
 			segs = append(segs, Segment{Kind: segTokens, Tokens: toks})
 			toks = nil
 		}
 	}
-	for _, m := range msgs {
+	for i, m := range msgs {
 		content := m.Content
 		if m.Role == "assistant" {
 			content = stripThink(content)
@@ -111,14 +139,10 @@ func buildPrompt(ids *TemplateIDs, system uint32, msgs []Message, think bool) []
 			flush()
 			segs = append(segs, Segment{Kind: segText, Text: []byte(content)})
 		}
+		if openLast && i == len(msgs)-1 {
+			break
+		}
 		toks = append(toks, ids.ImEnd, ids.NL)
 	}
-	toks = append(toks, ids.ImStart, ids.Assistant, ids.NL)
-	if !think {
-		toks = append(toks, ids.ThinkStart, ids.NL2, ids.ThinkEnd, ids.NL2)
-	} else if ids.ThinkNL {
-		toks = append(toks, ids.ThinkStart, ids.NL)
-	}
-	flush()
-	return segs
+	return segs, toks
 }

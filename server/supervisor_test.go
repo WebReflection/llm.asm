@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"math"
 	"os"
 	"strconv"
 	"testing"
@@ -59,6 +60,37 @@ func fakeWorker(mode string) {
 		}
 	}()
 	for f := range frames {
+		if f.typ == frameScore { // one SCORED per CAND marker: -(candidate + 1) - group
+			var g, c, n uint32
+			started := false
+			for o := 16; o+8 <= len(f.payload); {
+				kind, ln := le.Uint32(f.payload[o:]), le.Uint32(f.payload[o+4:])
+				o += 8
+				switch kind {
+				case segTokens:
+					o += 4 * int(ln)
+				case segText, segChat:
+					o += int(ln)
+				case segGroup:
+					if started {
+						g++
+					}
+					started, c = true, 0
+				case segCand:
+					sc := le.AppendUint32(le.AppendUint32(le.AppendUint32(le.AppendUint32(nil, g), c), 1), 42)
+					sc = le.AppendUint64(sc, math.Float64bits(-float64(c+1)-float64(g)))
+					send(frameScored, sc)
+					c++
+					n++
+				}
+			}
+			done := make([]byte, 40)
+			le.PutUint32(done[0:], stopScored)
+			le.PutUint32(done[8:], 9)
+			le.PutUint32(done[12:], n)
+			send(frameDone, done)
+			continue
+		}
 		if f.typ != frameGenerate {
 			continue // idle CANCEL
 		}
@@ -84,6 +116,17 @@ func fakeWorker(mode string) {
 			}
 			tok := le.AppendUint32(le.AppendUint32(nil, n), 2)
 			tok = append(tok, 't', byte('0'+n%10))
+			if le.Uint32(f.payload[0:])&flagLogprobs != 0 { // LOGPROBS before the TOKEN, top_n entries
+				lp := le.AppendUint64(nil, math.Float64bits(-0.5*float64(n+1)))
+				topN := le.Uint32(f.payload[28:])
+				lp = le.AppendUint32(le.AppendUint32(lp, topN), 0)
+				for k := uint32(0); k < topN; k++ {
+					lp = le.AppendUint32(le.AppendUint32(lp, 100+k), 1)
+					lp = le.AppendUint64(lp, math.Float64bits(-float64(k)))
+					lp = append(lp, byte('a'+k))
+				}
+				send(frameLogprobs, lp)
+			}
 			send(frameToken, tok)
 			n++
 		}
