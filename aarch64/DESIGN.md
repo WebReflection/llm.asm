@@ -2054,8 +2054,10 @@ All integers little-endian. Every frame is an 8-byte header plus payload:
 | 5 | u8 | frame type |
 | 6 | u16 | reserved, 0 |
 
-Front end -> engine: `0x01` GENERATE, `0x02` CANCEL (empty payload).
-Engine -> front end: `0x81` READY, `0x82` TOKEN, `0x83` DONE, `0x84` ERROR.
+Front end -> engine: `0x01` GENERATE, `0x02` CANCEL (empty payload),
+`0x03` SCORE.
+Engine -> front end: `0x81` READY, `0x82` TOKEN, `0x83` DONE, `0x84` ERROR,
+`0x85` SCORED, `0x86` LOGPROBS.
 
 **READY** (sent once after the model is loaded and the pool started;
 36 bytes): u32 protocol version, vocab size, context length (`max_seq`
@@ -2074,13 +2076,18 @@ accepted up to the vocabulary size.
 
 | off | type | field |
 |---|---|---|
-| 0 | u32 | flags: bit 0 RESET (new conversation: KV position 0), bit 1 THINK (for CHAT segments), bit 2 SEED (reseed the sampler); other bits must be 0 |
+| 0 | u32 | flags: bit 0 RESET (new conversation: KV position 0), bit 1 THINK (for CHAT segments), bit 2 SEED (reseed the sampler), bit 3 LOGPROBS, bit 4 BIAS; other bits must be 0 |
 | 4 | u32 | max_tokens, 0..8192 |
 | 8 | f32 | temperature, 0..100 (0 = greedy) |
 | 12 | f32 | top_p, (0, 1] |
 | 16 | u64 | seed (used with SEED; 0 is treated as 1, like `--seed`) |
 | 24 | u32 | n_segments, 1..4096 |
-| 28 | u32 | reserved, 0 |
+| 28 | u32 | with LOGPROBS: top_n, 0..20; otherwise 0 |
+
+With BIAS a block follows the last segment: u32 n (1..1024), then n times
+{u32 token id (< vocab size), f32 bias, -100..100}. Before every pick the
+bias is added to the logit of its token (an id listed twice gets both).
+With LOGPROBS every TOKEN frame is preceded by a LOGPROBS frame (below).
 
 Segment: u32 kind, u32 n, then data (no padding).
 Kind 1 TOKENS: n token ids (u32 each, each < vocab size).
@@ -2095,8 +2102,9 @@ rejected), reserved, segment count; every segment header and its data must
 lie inside the payload; token ids < vocab; the prompt buffer (8192 tokens)
 must hold every segment without truncation (TEXT: n bytes <= free slots,
 since BPE starts from one token per byte; CHAT: n + 16 <= free slots, the
-template's reserve); no bytes after the last segment; total tokens >= 1 and
-<= context length.
+template's reserve); the bias block (count, inside the payload, ids, values;
+NaN and infinity are rejected); no bytes after the last segment or the bias
+block; total tokens >= 1 and <= context length.
 
 A valid request runs through the CLI's own `run_tokens` with `opt_chat = 1`,
 so without RESET the KV cache continues from the previous request exactly as
@@ -2109,11 +2117,69 @@ requests unless SEED is set (as in the REPL).
 u32 token id, u32 n, n raw token bytes (a token can hold part of a UTF-8
 sequence; the front end must buffer). EOS tokens are not sent.
 
+**LOGPROBS** (before the TOKEN frame it describes): f64 ln p of the token,
+u32 n = top_n, u32 0, then n times {u32 token id, u32 nbytes, f64 ln p,
+nbytes of token text}: the n most likely ids, most likely first, ties to the
+lower id. A token text over 255 bytes is sent with nbytes 0. The
+probabilities are the softmax of the logits the token was picked from, after
+the bias and before the temperature, over the ids the engine can generate
+(the whole vocabulary; for a v3 model the ids below its sampling limit).
+ln p(t) = (logit[t] - max logit) + ln p(argmax): the float32 softmax of the
+sampler (`softmax_avx2`) gives p(argmax), `log_f64` its logarithm, the rest
+is two float64 additions, so the exact A64 build and the x86 build send the
+same bytes (`make test-score-cross`).
+
+**SCORE** asks for log-probabilities of given continuations instead of
+generated text. Payload: u32 flags (only THINK, for CHAT segments), u32
+n_segments (1..4096), u64 0, then segments. Two more kinds, both with n = 0
+and no data, structure the list:
+
+    prefix segments                      shared by every group (may be empty)
+    GROUP (kind 4)  the group's own segments (may be empty in the first group only)
+      CAND (kind 5) the candidate's segments (at least one token)
+      CAND ...
+    GROUP ...
+
+Limits: at least one group, at least one candidate per group, at most 1024
+GROUP and CAND markers together, 8192 tokens in all; prefix + a group's own
+tokens: 1..context length; prefix + own + a candidate's tokens minus its
+last: at most the context length; candidate ids below the sampling limit.
+Errors: 5 for the fixed part, 6 for the structure (a marker with data, a
+candidate before the first group, a group without candidates, a later group
+without tokens of its own, too many markers, markers in a GENERATE frame),
+7, 8, 9 (no prompt tokens, or an empty candidate) as for GENERATE, 12 when
+the state copies of a DeltaNet model cannot be mapped.
+
+The engine runs the prefix once from KV position 0, then per group the
+group's tokens after it, and reads every candidate's first token from the
+logits of that last pass. A candidate of m tokens costs m - 1 passes of its
+own (its tokens but the last, each giving the next token's probability); so
+a request whose candidates are single tokens costs exactly one pass per
+prompt token. Logits are computed only where they are read: at a group's
+last token, at the prefix's last token only when the first group adds none,
+and at every candidate pass. Going back to the end of the prefix or of a
+group costs nothing for attention layers (the KV cache is indexed by
+position and later rows are overwritten); for DeltaNet layers the recurrent
+state and conv history are copied after the prefix and after a group that
+has a candidate of several tokens, and copied back before each use (two
+copies of `CTX_DN_ZERO_BYTES`, mapped at the first SCORE; computed for
+Qwen3.5-2B: 20 MB each). The score of a candidate is the sum of its tokens' ln p, as
+float64, added in token order; ln p as for LOGPROBS.
+
+**SCORED** (24 bytes, one per candidate, in request order, sent when the
+candidate is done): u32 group, u32 candidate (within the group), u32 token
+count, u32 first token id, f64 score. A SCORE ends with DONE: stop reason 6,
+"prompt tokens" = forward passes run, "generated tokens" = SCORED frames,
+prefill time = the prefix, decode time = everything after it, KV position 0.
+The KV cache is left empty: the next GENERATE starts a new conversation
+with or without RESET. CANCEL (polled before every pass) ends it with stop
+reason 4 and DONE flag bit 1; a SCORE never continues a conversation.
+
 **DONE** (40 bytes, ends every request that started generating):
 
 | off | type | field |
 |---|---|---|
-| 0 | u32 | stop reason: 1 EOS, 2 max_tokens, 3 context full, 4 cancelled, 5 error |
+| 0 | u32 | stop reason: 1 EOS, 2 max_tokens, 3 context full, 4 cancelled, 5 error, 6 scored (SCORE) |
 | 4 | u32 | flags: bit 0 KV cache was reset before prefill (context full), bit 1 KV cache discarded (cancel during prefill) |
 | 8 | u32 | prompt tokens processed |
 | 12 | u32 | generated tokens (= number of TOKEN frames) |
@@ -2126,7 +2192,8 @@ sequence; the front end must buffer). EOS tokens are not sent.
 header (reserved bits, CANCEL with payload), 2 unsupported version, 3 frame
 too large, 4 unknown frame type, 5 invalid request field, 6 malformed
 segment list, 7 token id out of range, 8 prompt too long, 9 empty prompt,
-10 unexpected frame during generation, 11 truncated frame. Codes 2, 3, 10
+10 unexpected frame during generation, 11 truncated frame, 12 out of memory
+(SCORE on a DeltaNet model). Codes 2, 3, 10
 and 11 are fatal: the worker sends ERROR and exits with status 5 (after a
 bad length or version it cannot find the next frame boundary). All others
 reject one request.
@@ -2151,6 +2218,15 @@ exits 0 (`tp_shutdown`, `model_free`). A write error on stdout exits 5.
   `tok_encode_bpe` / `tok_build_chat_prompt`), `w_read_exact`, `w_send_tx`,
   `w_send_error`, `w_emit_token`, `w_poll_cancel`. Static buffers in `.bss`
   (64 KiB receive buffer, chat text copy, 256-byte transmit buffer).
+- SCORE: the segment loop of GENERATE also records the GROUP / CAND markers
+  with the token offset they stand at (`w_marks`); `run_score` checks the
+  structure and runs it (`rs_forward`, `rs_prep`, `rs_lp`, `rs_state_copy`).
+  LOGPROBS: `w_emit_logprobs`, which finds the top ids with `argmax_f32`,
+  masking each found id with -inf and putting the logits back afterwards.
+  BIAS: applied at the top of `pick_next_token` from the entries where they
+  lie in the receive buffer; without a worker request that set it the count
+  is 0 and the CLI and REPL are unchanged. No new arithmetic kernels: the
+  softmax, argmax and logarithm are the ones the sampler and RoPE setup use.
 - `run_tokens` changes, all inert without `--worker`: stop reasons stored in
   `w_stop` at each decode exit; TOKEN frame instead of `tok_write_stdout`;
   cancel poll in prefill and decode; no trailing newline, no statistics and
@@ -2166,7 +2242,16 @@ exits 0 (`tp_shutdown`, `model_free`). A write error on stdout exits 5.
   frames during generation; every error code; and a seeded fuzz pass of
   mutated, truncated, oversized and garbage frames that fails on any exit
   other than 0 or 5 (a signal shows as a negative status, also under qemu)
-  or on a malformed response frame.
+  or on a malformed response frame. Groups `score` and `logprobs`: every
+  SCORED and LOGPROBS value against ln softmax of the CLI's
+  `--dump-all-logits` for the same token sequence (tolerance 2e-4 per token:
+  the engine's softmax is float32 with a polynomial exp), candidates of one
+  and several tokens, three groups over one prefix, no prefix, pass counts,
+  the same bytes on a second run, alone or among other groups, at one
+  thread, and after a GENERATE; text candidates; bias against a reference
+  with the bias added; every error; cancel and EOF during a SCORE; the fuzz
+  pass mutates SCORE frames too. With `--arch qwen35` the same groups run on
+  the DeltaNet fixtures, which is what tests the state copies.
 
 ## Streaming loader (`aarch64/loader.s`)
 

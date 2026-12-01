@@ -158,6 +158,37 @@ make server
 build/server/server -engine build/asm-llm -model models/qwen3-0.6b-q8_0.asmbin
 ```
 
+### Decisions instead of text
+
+For yes/no checks, routing and classification the server has a second way to ask: `POST /v1/decide` runs the prompt through the model once and reads the model's scores for a fixed set of options at the position where the answer would start. Nothing is generated. It works with the stock Qwen3 and Qwen3.5 weights, on both engines, behind the same bearer token and TLS as the other `/v1` routes.
+
+```bash
+curl -s localhost:8080/v1/decide -H 'Content-Type: application/json' -d '{
+  "input": "URGENT!!! You have won $1,000,000. Click here to claim your prize now.",
+  "questions": [{"id": "spam", "prompt": "Is this message spam?", "type": "bool"}]}'
+```
+
+Qwen3-0.6B answers (x86-64 engine, numbers rounded):
+
+```json
+{"id": "decide-8c11a701a14d1cbbc340a0f2", "object": "decision", "created": 1796104772, "model": "qwen3-0.6b",
+ "decisions": [
+  {"id": "spam", "choice": "yes", "index": 0,
+   "probabilities": {"no": 0.0681, "yes": 0.9319},
+   "logprobs": {"no": -2.6862, "yes": -0.0706},
+   "tokens": {"no": 1, "yes": 1}, "option_mass": 1.0, "ms": 1493.9344}
+ ],
+ "usage": {"forward_passes": 55, "prompt_tokens": 55},
+ "timing": {"prefill_ms": 1493.2013, "queue_ms": 0.0008, "score_ms": 0.7331, "total_ms": 1494.5995}}
+```
+
+- A question has `"type": "bool"` (the options `yes` and `no`) or its own `"options": ["billing", "shipping", "technical"]`. The answer gives the chosen option, the probabilities normalized over the options, the raw log-probabilities and timing.
+- A yes/no question costs exactly one forward pass per prompt token. Several questions about one input share the passes over the input.
+- `"messages": [...]` in place of `"input"` decides about the last user message of a conversation.
+- On `/v1/chat/completions`, `"logprobs": true` with `"top_logprobs": N` (up to 20) reports the same kind of scores for generated tokens, and `"logit_bias"` adjusts them.
+
+This reads a general chat model's scores. It is not a model trained or calibrated for decisions, and how good a 0.6B model's decisions are has not been measured: the request and answer in full, the cost, the limits and a benchmark that would measure it are in [server/README.md](../server/README.md#decisions-v1decide). The bare-metal image does not serve this route.
+
 The server can terminate TLS itself: `-tls-cert` and `-tls-key` (`TLS_CERT`, `TLS_KEY`) switch it to HTTPS (TLS 1.2 or later, HTTP/1.1 and HTTP/2), and `-tls-client-ca` (`TLS_CLIENT_CA`) requires client certificates. Renewed certificate files are picked up without a restart. Without these it serves plain HTTP. `API_KEY` or `API_KEY_FILE` (`-api-key`, `-api-key-file`) requires `Authorization: Bearer <token>` on everything except `/healthz` and `/readyz`. Details: [server/README.md](../server/README.md#tls). The bare-metal image has no TLS ([BAREMETAL.md](BAREMETAL.md#not-tested-and-limits)).
 
 ## Images and AWS

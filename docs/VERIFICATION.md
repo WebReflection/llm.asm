@@ -253,10 +253,28 @@ Not run after the sync: `test-kernels-a64`, `test-fast-a64`, `test-rt-a64`, `tes
 
 Never run on this work: `test-rt-a64`, `test-q35-rt-a64`, `test-numa-a64`, `test-server`, `test-q35-server`, the x86 targets, `test-export`, `test-power-scan-a64`, and of `test-baremetal-a64` everything but the load step. Not on hardware: anything of this section. Real files of the converted types other than Q6_K: none loaded ([MODELS.md](MODELS.md#tensor-types)).
 
+## Decisions: scoring requests, `/v1/decide`, `logprobs`, `logit_bias`
+
+2026-11-30, development host, commits of the branch `decide` on 91bb245.
+
+| | Result |
+|---|---|
+| `test-worker-a64` (default fast build), `test-worker-x86` | pass, with the new `score` and `logprobs` groups: SCORED and LOGPROBS values against ln softmax of the CLI's `--dump-all-logits` within 2e-4 per token |
+| The `score` and `logprobs` groups on the Qwen3.5 fixtures (`worker_test.py --arch qwen35`): exact A64 build and x86 Qwen3.5 build both groups, fast A64 build `score` only | pass (run as these groups only, not as `test-q35-worker-*`) |
+| `test-score-cross`: SCORED and LOGPROBS payloads, exact A64 build against the x86 engine | same bytes; the same comparison by hand on the Qwen3.5 fixtures (not through `SCORE_Q35=1`): same bytes |
+| `test-e2e-a64` | all 390 cases byte-identical with recordings of this tree's x86 engine; the x86 engine of 91bb245 and this tree's x86 engine give the same 390 recordings (compared after the fact, the usage cases byte for byte) |
+| `test-server`, `test-server-x86` | pass, with the integration test of `/v1/decide`, `logprobs` and `logit_bias` |
+| `check-a64-clang`; `make inference AVX1=1` with `make isa-check AVX1=1`; `make baremetal-a64` (build only) | pass |
+| Real Qwen3-0.6B Q8_0 through the server: fourteen prompts on the x86 engine natively and on the fast A64 build under qemu | 11 of 14 as expected in both; times, probabilities and how the wording was chosen: [server/README.md](../server/README.md#decide-on-the-real-model) |
+| Real Qwen3-0.6B Q8_0, exact A64 build under qemu against the x86 engine: one SCORE (82 passes, options of one and of three tokens) and one GENERATE with `top_logprobs` | same payload bytes |
+
+Not run on this work: every other target (`test-q35-*` as targets, `test-fast-*`, `test-rt-a64`, `test-gguf-a64`, `test-compat`, `test-baremetal-*` beyond the build, `test-q4*`, `image-test`), anything on ARM or x86 server hardware, `/v1/decide` with real Qwen3.5 weights, the quality of the decisions beyond the fourteen prompts.
+
 ## Not tested
 
 Deployment and platforms:
 
+- `/v1/decide`: how good or how well calibrated its answers are (fourteen prompts were run on Qwen3-0.6B, [server/README.md](../server/README.md#decide-on-the-real-model)); real Qwen3.5 weights; ARM hardware; load.
 - The ECS deployment in `deploy/aws/`: never applied to an AWS account.
 - Real pre-AVX2 x86 hardware: the CPU check was only exercised under qemu.
 - The amd64 image under x86 emulation on Apple silicon: with Docker Desktop the engine dies with SIGSEGV there. It runs on real x86.

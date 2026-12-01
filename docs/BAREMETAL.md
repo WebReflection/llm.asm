@@ -1248,6 +1248,23 @@ below; the rows above were run again with it):
   a private network and put the cloud's load balancer in front for anything
   external. The Linux and container builds can terminate TLS themselves
   (`-tls-cert`, `-tls-key`, [server/README.md](../server/README.md#tls)).
+- No `/v1/decide`, and `logprobs: true` is refused (`logit_bias` is
+  ignored like any unknown field). The engine inside the image is the Linux
+  engine in worker mode and understands SCORE frames and GENERATE with
+  LOGPROBS or BIAS ([DESIGN.md](../aarch64/DESIGN.md), "Worker mode"); the
+  image's HTTP server (`platform/api.s`, `platform/http.s`) and the glue
+  that writes the frames (`engine/asmllm.s`) do not use them. What
+  `/v1/decide` would take there, none of it written: a route in `http.s`;
+  in `api.s` a parser for `input` / `messages` (the message parser exists)
+  and for `questions`, an array of objects with a nested array of strings,
+  with the Go server's validation and error texts; in `asmllm.s` an
+  `engine_score` beside `engine_generate` that renders the messages with
+  the last turn left open, adds the question text, GROUP / CAND markers and
+  options, and collects SCORED frames; and for the answer, things the
+  image's JSON writer has never needed: escaped strings as object keys,
+  `exp` of a float64 and a float64-to-decimal printer (chat answers hold
+  only integers and text). With tests on the QEMU harness that is of the
+  order of a thousand lines of assembly, about the size of `api.s` today.
 - TCP has no congestion control, no out-of-order reassembly and no window
   scaling; packet loss and reordering are untested beyond what the EC2 runs
   met. DHCP renewal has not been observed (it comes at half the lease).

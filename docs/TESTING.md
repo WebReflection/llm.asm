@@ -22,7 +22,7 @@ Run as `make <target>`. On x86-64 they run the A64 binaries under `qemu-aarch64`
 | `test-tune-a64` | the tunable build's configurations (see [aarch64/DESIGN.md](../aarch64/DESIGN.md), "Tunable build") |
 | `test-repack-e2e-a64` | the interleaved repack on the e2e matrix (see [aarch64/DESIGN.md](../aarch64/DESIGN.md), "Interleaved repack") |
 | `test-tp-stress-a64-all` | the thread pool |
-| `test-worker-a64` | the worker protocol |
+| `test-worker-a64` | the worker protocol, with the scoring requests (`SCORE`, log-probabilities and logit bias of `GENERATE`) against the CLI's logits |
 | `test-server` | the HTTP front end with the A64 engine |
 | `check-a64-clang` | every A64 source assembles with clang |
 | `test-bigfile` | a model file larger than 4 GiB (sparse) on the x86 engine, exact mode and every fast kernel |
@@ -101,6 +101,7 @@ These use `.asmbin` v3 synthetic models; the x86 reference is `build/asm-llm-qwe
 | `make test-q4` | Q4 kernels against NumPy |
 | `make test-threads-x86` | automatic thread count with the quota cap |
 | `make test-worker-x86` | worker protocol with the x86 engine |
+| `make test-score-cross` | the `score` and `logprobs` groups of the worker test on the exact A64 build and on the x86 engine, then a byte comparison of every SCORED and LOGPROBS payload of the two; `SCORE_Q35=1` adds the Qwen3.5 fixtures and the Qwen3.5 build |
 | `make test-server-x86` | front end with the x86 engine |
 | `make test-q35-worker-x86` | worker protocol with the Qwen3.5 build and a v3 model |
 | `make test-q35-server-x86` | front end with the Qwen3.5 build and a v3 model |
