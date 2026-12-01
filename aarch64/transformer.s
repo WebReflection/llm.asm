@@ -52,7 +52,7 @@
         .global model_check_v3
         .global model_layer_table
         .global g_slot_len
-        .global me_range, me_short, me_tokhdr, me_tok, me_tokoffs, me_v3_q35q4, me_v3_q4tab, me_lin
+        .global me_range, me_short, me_tokhdr, me_tok, me_tokoffs, me_tokids, me_v3_q35q4, me_v3_q4tab, me_lin
         .global mc_tok_default, mi_tok_zero
 
 .macro  ADDR reg, sym
@@ -921,6 +921,7 @@ me_range:  .asciz "error: a tensor in the model header lies outside the file\n"
 me_tokhdr: .asciz "error: tokenizer section header lies outside the file\n"
 me_tok:    .asciz "error: a tokenizer table lies outside the file\n"
 me_tokoffs: .asciz "error: tokenizer token offsets descend or run past the token bytes\n"
+me_tokids: .asciz "error: a token id in the tokenizer tables is outside the vocabulary, or the merge table is full\n"
 // model_check_v3 only
 me_rot:    .asciz "error: rotary dims per head must be a multiple of 16 and at most head_dim\n"
 me_tokid:  .asciz "error: a token id or the sampling limit in the model header is outside the vocabulary\n"

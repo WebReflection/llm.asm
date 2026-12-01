@@ -710,6 +710,37 @@ model_load:
         mov     w10, w1
         subs    x9, x9, #1
         b.pl    10b
+        // token ids stored in the tables: every byte's token and every
+        // merged token below vocab_size (they index the embedding and the
+        // offsets), and one empty merge slot at least, or a probe for an
+        // absent pair never ends
+        ldr     x0, [x19, #CTX_B2T_PTR]
+        ldr     x9, [x19, #CTX_VOCAB_SIZE]
+        mov     x10, #256
+.Lml_tk_b2t:
+        ldr     w1, [x0], #4
+        cmp     x1, x9
+        b.hs    .Lml_err_tokids
+        subs    x10, x10, #1
+        b.ne    .Lml_tk_b2t
+        ldr     x0, [x19, #CTX_HT_PTR]
+        ldr     x10, [x19, #CTX_HT_MASK]
+        add     x10, x10, #1
+        mov     x11, #0                         // empty slots
+.Lml_tk_ht:
+        ldp     w1, w2, [x0, #HT_MERGED]        // merged id, rank
+        cmn     w2, #1
+        b.ne    .Lml_tk_used
+        add     x11, x11, #1
+        b       .Lml_tk_next
+.Lml_tk_used:
+        cmp     x1, x9
+        b.hs    .Lml_err_tokids
+.Lml_tk_next:
+        add     x0, x0, #16
+        subs    x10, x10, #1
+        b.ne    .Lml_tk_ht
+        cbz     x11, .Lml_err_tokids
 
 92:
         // ---- the matrices, in file order. A matrix in the .asmbin layout
@@ -881,6 +912,9 @@ model_load:
         b       .Lml_err_shape
 .Lml_err_tok:
         ADDR    x0, me_tokoffs
+        b       .Lml_err_shape
+.Lml_err_tokids:
+        ADDR    x0, me_tokids
         b       .Lml_err_shape
 .Lml_err_tokhdr:
         ADDR    x0, me_tokhdr

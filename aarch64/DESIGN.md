@@ -1280,6 +1280,15 @@ gives the same bytes as the `kg/q4` exporter on a fabricated checkpoint.
 
 ### Loader (both engines, same rules)
 
+The tokenizer section is checked beyond its bounds: the token offsets must
+not descend, and the ids stored in the tables (the 256 of the byte table,
+the merged id of every used merge slot) must be below `vocab_size`, with
+at least one merge slot empty (`error: a token id in the tokenizer tables
+is outside the vocabulary, or the merge table is full`): those ids index
+the embedding and the offsets at the first prompt, and a probe for a pair
+that is not in a full table would not end. x86: `model_check`; ARM: the
+loader, once the tables are read (`aarch64/loader.s`).
+
 `model_init`: version 1, 2 or 3 with a non-zero layer stride ("The two
 version 3 layouts"); a Q4 file without the fp16 flag, or with a partial
 q|k|v or gate|up mask, is rejected like a bad version ("failed to load", as

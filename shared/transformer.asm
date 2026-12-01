@@ -1017,6 +1017,37 @@ model_check:
     jb      .mc_offs
     cmp     rdx, rcx
     ja      .mc_ret
+    ; token ids stored in the tables: every byte's token and every merged
+    ; token below vocab_size (they index the embedding and the offsets), and
+    ; one empty merge slot at least, or a probe for an absent pair never ends
+    lea     rax, [rel me_tokids]
+    mov     rdx, [r12 + TOKH_OFF_B2T]
+    lea     r13, [r12 + rdx]
+    xor     esi, esi
+.mc_b2t:
+    cmp     [r13 + rsi*4], ebx
+    jae     .mc_ret
+    inc     esi
+    cmp     esi, 256
+    jb      .mc_b2t
+    mov     rdx, [r12 + TOKH_OFF_HT]
+    lea     r13, [r12 + rdx]
+    mov     esi, MODEL_HT_MASK + 1
+    xor     ecx, ecx                    ; empty slots
+.mc_ht:
+    cmp     dword [r13 + HT_RANK], HT_EMPTY_RANK
+    jne     .mc_ht_used
+    inc     ecx
+    jmp     .mc_ht_next
+.mc_ht_used:
+    cmp     [r13 + HT_MERGED], ebx
+    jae     .mc_ret
+.mc_ht_next:
+    add     r13, 16
+    dec     esi
+    jnz     .mc_ht
+    test    ecx, ecx
+    jz      .mc_ret
     xor     eax, eax
 .mc_ret:
     pop     r15
@@ -1338,6 +1369,37 @@ model_check:
     jb      .mc_offs
     cmp     rdx, rcx
     ja      .mc_ret
+    ; token ids stored in the tables: every byte's token and every merged
+    ; token below vocab_size (they index the embedding and the offsets), and
+    ; one empty merge slot at least, or a probe for an absent pair never ends
+    lea     rax, [rel me_tokids]
+    mov     rdx, [r12 + TOKH_OFF_B2T]
+    lea     r13, [r12 + rdx]
+    xor     esi, esi
+.mc_b2t:
+    cmp     [r13 + rsi*4], ebx
+    jae     .mc_ret
+    inc     esi
+    cmp     esi, 256
+    jb      .mc_b2t
+    mov     rdx, [r12 + TOKH_OFF_HT]
+    lea     r13, [r12 + rdx]
+    mov     esi, MODEL_HT_MASK + 1
+    xor     ecx, ecx                    ; empty slots
+.mc_ht:
+    cmp     dword [r13 + HT_RANK], HT_EMPTY_RANK
+    jne     .mc_ht_used
+    inc     ecx
+    jmp     .mc_ht_next
+.mc_ht_used:
+    cmp     [r13 + HT_MERGED], ebx
+    jae     .mc_ret
+.mc_ht_next:
+    add     r13, 16
+    dec     esi
+    jnz     .mc_ht
+    test    ecx, ecx
+    jz      .mc_ret
     xor     eax, eax
 .mc_ret:
     add     rsp, MC_FRAME
@@ -2569,6 +2631,7 @@ me_range:  db "error: a tensor in the model header lies outside the file", 10, 0
 me_tokhdr: db "error: tokenizer section header lies outside the file", 10, 0
 me_tok:    db "error: a tokenizer table lies outside the file", 10, 0
 me_tokoffs: db "error: tokenizer token offsets descend or run past the token bytes", 10, 0
+me_tokids: db "error: a token id in the tokenizer tables is outside the vocabulary, or the merge table is full", 10, 0
 %endif
 %ifdef QWEN35
 me_short:  db "error: model file is shorter than the 128-byte .asmbin header", 10, 0
@@ -2595,6 +2658,7 @@ me_range:  db "error: a tensor in the model header lies outside the file", 10, 0
 me_tokhdr: db "error: tokenizer section header lies outside the file", 10, 0
 me_tok:    db "error: a tokenizer table lies outside the file", 10, 0
 me_tokoffs: db "error: tokenizer token offsets descend or run past the token bytes", 10, 0
+me_tokids: db "error: a token id in the tokenizer tables is outside the vocabulary, or the merge table is full", 10, 0
 align 4
 mc_tok_default: dd TOK_ENDOFTEXT, TOK_IM_START, TOK_IM_END, TOK_THINK_START, TOK_THINK_END
                 dd TOK_USER, TOK_ASSISTANT, TOK_NL, TOK_NL2

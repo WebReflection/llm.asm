@@ -46,6 +46,7 @@ MSG_RANGE = "error: a tensor in the model header lies outside the file\n"
 MSG_TOKHDR = "error: tokenizer section header lies outside the file\n"
 MSG_TOK = "error: a tokenizer table lies outside the file\n"
 MSG_TOKOFFS = "error: tokenizer token offsets descend or run past the token bytes\n"
+MSG_TOKIDS = "error: a token id in the tokenizer tables is outside the vocabulary, or the merge table is full\n"
 
 
 def align64(n):
@@ -207,6 +208,29 @@ class ModelCheckTests(unittest.TestCase):
         for value in (self.tok_room, 0xFFFFFFFF):
             with self.subTest(last=value):
                 self.refused(MSG_TOKOFFS, self.tok_offset(VOCAB, value))
+
+    def test_token_ids_in_the_tables(self):
+        """Ids the tokenizer would hand to the embedding lookup are checked at load."""
+        b2t = self.off_tok + get(self.base[2], self.off_tok + TOK["b2t"][0], "<Q")
+        ht = self.off_tok + get(self.base[2], self.off_tok + TOK["ht"][0], "<Q")
+        for index, value in ((0, VOCAB), (65, 0xFFFFFFFF), (255, VOCAB + 1)):
+            with self.subTest(byte=index, value=value):
+                self.refused(MSG_TOKIDS, lambda data: struct.pack_into("<I", data, b2t + 4 * index, value))
+        # a used merge slot (rank 0) whose merged id is no token
+        for slot, value in ((0, VOCAB), (12345, 0x7FFFFFFF), (HT_SLOTS - 1, 0xFFFFFFFF)):
+            with self.subTest(slot=slot, value=value):
+                self.refused(MSG_TOKIDS, lambda data: struct.pack_into("<QII", data, ht + 16 * slot, 1, value, 0))
+        # every slot used: a lookup of a pair that is not in the table would not end
+
+        def full(data):
+            data[ht:ht + 16 * HT_SLOTS] = struct.pack("<QII", (7 << 32) | 7, 7, 5) * HT_SLOTS
+        self.refused(MSG_TOKIDS, full)
+        # the largest id and one used slot are fine
+        data = bytearray(self.base[2])
+        struct.pack_into("<I", data, b2t + 4 * 200, VOCAB - 1)
+        struct.pack_into("<QII", data, ht + 16 * 99, (300 << 32) | 301, VOCAB - 1, 0)
+        result = self.run_model(data)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_tables_at_the_end_of_the_file(self):
         """A table that ends exactly at the end of the file is accepted."""
