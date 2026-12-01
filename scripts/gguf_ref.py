@@ -15,6 +15,14 @@ that position's logits, at most --tol, and the same most likely token at
 every position where the reference's lead over its second choice is larger
 than the differences found. Prints both, and the KL divergence.
 
+The engine's Q8_0 kernels round the input vector of every matmul to 127
+steps per block of 32 values; the reference computes with the float values
+unless --act-quant is given, which makes it round the same way. Without it
+single positions of a random-weight model can differ by a few percent of
+the spread; with it what is left is float summation order, the engine's
+own exp and a rounding that falls the other way here and there (the two
+generated test files: 3e-5 and 2e-3 of the spread; the test uses --tol 5e-3).
+
 With --also-file the same forward pass runs on the file's own values of the
 converted tensors (not requantized) as well, and the report says how far
 the conversion moves the logits.
@@ -99,11 +107,15 @@ def main():
     ap.add_argument("--threads", type=int, default=os.cpu_count())
     ap.add_argument("--tol", type=float, default=0.02)
     ap.add_argument("--also-file", action="store_true")
+    ap.add_argument("--act-quant", action="store_true",
+                    help="the reference rounds every matmul input to int8 steps as the engine does")
     ap.add_argument("engine", nargs="*", help="further engine arguments (after --)")
     a = ap.parse_args()
     eval_quant.RUN_PREFIX = a.run.split()
     np.seterr(over="ignore")
     ref = GgufRef(a.gguf)
+    if a.act_quant:
+        ref.act_quant = eval_quant.act_q8
     toks = [int(x) for x in a.tokens.split(",")] if a.tokens else eval_quant.tokenize(a.bin, a.gguf, a.p)
     want = ref.logits(toks)
     got = eval_quant.asm_logits(a.bin, a.gguf, toks, a.threads, ref.emb_rows, a.engine)
@@ -112,8 +124,8 @@ def main():
     srt = np.sort(want, axis=1)
     clear = (srt[:, -1] - srt[:, -2]) > 2 * np.abs(want - got).max(axis=1)
     same_clear = int((want.argmax(1) == got.argmax(1))[clear].sum())
-    print("%s: %d tokens; engine against the reference: largest difference %.5f of the logit spread, "
-          "top-1 equal at %d of %d positions (%d of %d with a clear lead), KL %.6f"
+    print("%s: %d tokens; engine against the reference: largest difference %.2g of the logit spread, "
+          "top-1 equal at %d of %d positions (%d of %d with a clear lead), KL %.2g"
           % (os.path.basename(a.gguf), n, rel, same, n, same_clear, int(clear.sum()), kl))
     ok = rel <= a.tol and same_clear == int(clear.sum())
     if a.also_file:

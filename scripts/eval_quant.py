@@ -74,6 +74,17 @@ def make_fq(kind, imatrix=None):
     return f
 
 
+def act_q8(x):
+    """Rows of matmul inputs as the engines' Q8_0 kernels take them: per 32 values with largest magnitude a,
+    q = round(x * (127 / a)) and the value q * (a * float32(1 / 127)), in float32."""
+    n, K = x.shape
+    b = x.reshape(n, K // 32, 32).astype(np.float32)
+    a = np.abs(b).max(axis=2, keepdims=True)
+    inv = np.where(a > 0, np.float32(127) / np.where(a > 0, a, 1), 0).astype(np.float32)
+    s = (a * np.frombuffer(b"\x04\x02\x01\x3c", dtype="<f4")[0]).astype(np.float32)
+    return (np.rint(b * inv) * s).reshape(n, K).astype(np.float32)
+
+
 class Bf16Ref:
     """FP32 forward pass from BF16 weights. fake_quant='q4_0' / 'q8_0' replaces the 7
     projections by their quantize-dequantize image (embedding then Q8_0), so the
@@ -105,6 +116,7 @@ class Bf16Ref:
         D, H, KV, hd = c["hidden_size"], c["num_attention_heads"], c["num_key_value_heads"], c["head_dim"]
         eps, theta = c["rms_norm_eps"], c["rope_theta"]
         N = len(tokens)
+        A = getattr(self, "act_quant", None) or (lambda x: x)    # what a matmul does to its input vector
         h = np.concatenate([self.emb(t, t + 1) for t in tokens], axis=0)  # [N, D]
         if self.fq:
             h = _fq_q8(h)
@@ -128,9 +140,9 @@ class Bf16Ref:
                 return self.fq(w, f"{p}.{n}") if (self.fq and w.ndim == 2) else w
             xn = rms(h, W("input_layernorm"))
             self._acc(f"{l}.qkv", xn)
-            q = (xn @ W("self_attn.q_proj").T).reshape(N, H, hd)
-            k = (xn @ W("self_attn.k_proj").T).reshape(N, KV, hd)
-            v = (xn @ W("self_attn.v_proj").T).reshape(N, KV, hd)
+            q = (A(xn) @ W("self_attn.q_proj").T).reshape(N, H, hd)
+            k = (A(xn) @ W("self_attn.k_proj").T).reshape(N, KV, hd)
+            v = (A(xn) @ W("self_attn.v_proj").T).reshape(N, KV, hd)
             q = rope(rms(q, W("self_attn.q_norm")))
             k = rope(rms(k, W("self_attn.k_norm")))
             att = np.empty((N, H, hd), dtype=np.float32)
@@ -141,20 +153,21 @@ class Bf16Ref:
                 s /= s.sum(axis=1, keepdims=True)
                 att[:, hh, :] = s @ v[:, hh // g, :]
             self._acc(f"{l}.o", att.reshape(N, H * hd))
-            h = h + att.reshape(N, H * hd) @ W("self_attn.o_proj").T
+            h = h + A(att.reshape(N, H * hd)) @ W("self_attn.o_proj").T
             xn = rms(h, W("post_attention_layernorm"))
             self._acc(f"{l}.gate_up", xn)
-            gt = xn @ W("mlp.gate_proj").T
-            up = xn @ W("mlp.up_proj").T
+            gt = A(xn) @ W("mlp.gate_proj").T
+            up = A(xn) @ W("mlp.up_proj").T
             act = (gt / (1.0 + np.exp(-gt))) * up
             self._acc(f"{l}.down", act)
-            h = h + act @ W("mlp.down_proj").T
+            h = h + A(act) @ W("mlp.down_proj").T
         h = rms(h, self.t("model.norm.weight"))
+        hq = A(h)
         V = self.emb_rows
         out = np.empty((N, V), dtype=np.float32)
         for r in range(0, V, 16384):
             e = self.emb(r, min(V, r + 16384))
-            out[:, r : r + 16384] = h @ (_fq_q8(e) if self.fq else e).T
+            out[:, r : r + 16384] = hq @ (_fq_q8(e) if self.fq else e).T
         return out
 
 

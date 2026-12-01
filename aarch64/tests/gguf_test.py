@@ -103,7 +103,8 @@ def main():
                 for name, binary in bins:
                     p = subprocess.run([sys.executable, os.path.join(HERE, "..", "..", "scripts", "gguf_ref.py"),
                                         "--gguf", os.path.join(a.dir, f), "--bin", binary, "--run", a.run,
-                                        "--threads", "2"], capture_output=True, timeout=3600)
+                                        "--threads", "2", "--act-quant", "--tol", "5e-3"],
+                                       capture_output=True, timeout=3600)
                     check("%s %s: logits agree with the numpy reference on the weights the loader makes" % (f, name),
                           p.returncode == 0, (p.stdout + p.stderr).decode(errors="replace"))
             for f, line in sorted(files["bad"].items()):
