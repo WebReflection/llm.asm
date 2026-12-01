@@ -38,6 +38,13 @@
 // matmul_q8_0_range dispatches here while matmul_set_wq4(1 | 2) is in effect.
 // ============================================================================
 
+// The exact Q4 kernels below keep plain SDOT (v30/v31 are constants and
+// accumulators there, not free scratch). An A64_PORTABLE exact build refuses
+// Q4/Q4_K models at load; the fast Q4 kernels use Q4DOT (matmul.s).
+        .ifdef A64_PORTABLE
+        .arch   armv8.2-a+dotprod
+        .endif
+
         .global matmul_set_wq4
         .global dequant_row_q4_0
         .global matmul_q4_0_range
@@ -393,10 +400,10 @@ matmul_q4k_range:
         ushr    v1.16b, v1.16b, #4
         movi    v20.4s, #0
         movi    v21.4s, #0
-        sdot    v20.4s, v18.16b, v4.16b
-        sdot    v20.4s, v19.16b, v5.16b
-        sdot    v21.4s, v0.16b, v6.16b
-        sdot    v21.4s, v1.16b, v7.16b
+        Q4DOT   v20, v18, v4
+        Q4DOT   v20, v19, v5
+        Q4DOT   v21, v0, v6
+        Q4DOT   v21, v1, v7
         ldp     q4, q5, [x13, #(\xoff + 64)]
         ldp     q6, q7, [x13, #(\xoff + 96)]
         and     v18.16b, v2.16b, v30.16b
@@ -405,10 +412,10 @@ matmul_q4k_range:
         ushr    v3.16b, v3.16b, #4
         movi    v22.4s, #0
         movi    v23.4s, #0
-        sdot    v22.4s, v18.16b, v4.16b
-        sdot    v22.4s, v19.16b, v5.16b
-        sdot    v23.4s, v2.16b, v6.16b
-        sdot    v23.4s, v3.16b, v7.16b
+        Q4DOT   v22, v18, v4
+        Q4DOT   v22, v19, v5
+        Q4DOT   v23, v2, v6
+        Q4DOT   v23, v3, v7
         addp    v20.4s, v20.4s, v21.4s
         addp    v22.4s, v22.4s, v23.4s
         addp    v20.4s, v20.4s, v22.4s
@@ -474,10 +481,10 @@ matmul_q4_0_range:
         ushr    v1.16b, v1.16b, #4
         movi    v20.4s, #0
         movi    v21.4s, #0
-        sdot    v20.4s, v18.16b, v4.16b
-        sdot    v20.4s, v19.16b, v5.16b
-        sdot    v21.4s, v0.16b, v6.16b
-        sdot    v21.4s, v1.16b, v7.16b
+        Q4DOT   v20, v18, v4
+        Q4DOT   v20, v19, v5
+        Q4DOT   v21, v0, v6
+        Q4DOT   v21, v1, v7
         addv    s20, v20.4s
         addv    s21, v21.4s
         fmov    w4, s20

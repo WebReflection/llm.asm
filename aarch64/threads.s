@@ -53,7 +53,11 @@
 //     join-wake check on static tp_join), so tp_init may be called again. See DESIGN.md "Ordering argument".
 // ============================================================================
 
+        .ifdef A64_PORTABLE
+        .arch   armv8-a
+        .else
         .arch   armv8.2-a+dotprod       // ARMv8.1+ includes LSE (ldaddal)
+        .endif
         .include "constants.inc"
 
 // Spin bounds before blocking on a futex. A spin ends at whichever comes
@@ -428,7 +432,15 @@ tp_init:
         DBG_ST  x19, ST_W_SLEEP, x16, x17
         // Dekker side A: waiters++ ; full barrier ; re-read generation.
         mov     w9, #1
+        .ifdef A64_PORTABLE
+.Lport_waiters_inc:
+        ldaxr   w10, [x26]
+        add     w11, w10, w9
+        stlxr   w12, w11, [x26]
+        cbnz    w12, .Lport_waiters_inc
+        .else
         ldaddal w9, w10, [x26]
+        .endif
         dmb     ish
         ldar    w0, [x20]
         cmp     w0, w21
@@ -445,7 +457,15 @@ tp_init:
 
 .Lw_unwait:
         mov     w9, #-1
+        .ifdef A64_PORTABLE
+.Lport_waiters_dec:
+        ldaxr   w10, [x26]
+        add     w11, w10, w9
+        stlxr   w12, w11, [x26]
+        cbnz    w12, .Lport_waiters_dec
+        .else
         ldaddal w9, w10, [x26]                  // waiters--
+        .endif
         b       .Lw_wait                        // re-poll with LDAR (never trust the futex)
 
 .Lw_got:
@@ -531,7 +551,15 @@ tp_init:
         ldr     w9, [x11, #JOIN_WAIT]
         cbz     w9, 1f
         mov     w9, #1
+        .ifdef A64_PORTABLE
+.Lport_joinword_inc:
+        ldaxr   w10, [x11]
+        add     w0, w10, w9
+        stlxr   w1, w0, [x11]
+        cbnz    w1, .Lport_joinword_inc
+        .else
         ldaddal w9, w10, [x11]                  // JOIN_WORD++ (offset 0)
+        .endif
         mov     x0, x11
         mov     x1, #FUTEX_WAKE_PRIVATE
         mov     w2, #1                          // only the main thread waits here
@@ -588,7 +616,11 @@ tp_join_all:
         ldar    w5, [x16]                       // v = JOIN_WORD (before the flag)
         add     x15, x16, #JOIN_WAIT
         mov     w12, #1
+        .ifdef A64_PORTABLE
+        stlr    w12, [x15]                      // JOIN_WAIT = 1 (release)
+        .else
         swpal   w12, w12, [x15]
+        .endif
         dmb     ish
         ldar    w12, [x11]
         cmp     w12, w6
@@ -661,7 +693,20 @@ tp_run_claims:
 3:
         add     x13, x10, x22                   // next + chunk < 2^24 (M < 2^23)
         mov     x14, x10
+        .ifdef A64_PORTABLE
+.Lport_cas_retry:
+        ldaxr   x15, [x9]
+        cmp     x15, x14
+        b.ne    .Lport_cas_fail
+        stlxr   w16, x13, [x9]
+        cbnz    w16, .Lport_cas_retry
+        b       .Lport_cas_done
+.Lport_cas_fail:
+        mov     x14, x15
+.Lport_cas_done:
+        .else
         casal   x14, x13, [x9]
+        .endif
         cmp     x14, x10
         mov     x10, x14
         b.ne    2b                              // lost the race: retry with the new value
@@ -673,7 +718,15 @@ tp_run_claims:
         DBG_RANGE x25, ST_COMPUTE, x23, x24, x16, x17
         ADDR    x16, tp_dbg_logidx              // claim log: {G, tid | tag << 16, lo, hi}
         mov     x17, #1
+        .ifdef A64_PORTABLE
+.Lport_dbg_add:
+        ldaxr   x17, [x16]
+        add     x15, x17, #1
+        stlxr   w14, x15, [x16]
+        cbnz    w14, .Lport_dbg_add
+        .else
         ldadd   x17, x17, [x16]
+        .endif
         and     x17, x17, #(DBG_LOG_N - 1)
         ADDR    x16, tp_dbg_log
         add     x16, x16, x17, lsl #4
@@ -702,7 +755,15 @@ tp_run_claims:
         ADDR    x9, tp_claim
         add     x9, x9, #CLAIM_DONE
         sub     x10, x24, x23
+        .ifdef A64_PORTABLE
+.Lport_done_add:
+        ldaxr   x11, [x9]
+        add     x15, x11, x10
+        stlxr   w16, x15, [x9]
+        cbnz    w16, .Lport_done_add
+        .else
         ldaddal x10, x11, [x9]                  // release: this chunk is written
+        .endif
         add     x11, x11, x10
         cmp     x11, x21
         b.ne    1b
@@ -756,7 +817,11 @@ tp_wait_rows:
         ldar    w5, [x16]                       // v = JOIN_WORD (before the flag)
         add     x15, x16, #JOIN_WAIT
         mov     w12, #1
+        .ifdef A64_PORTABLE
+        stlr    w12, [x15]                      // JOIN_WAIT = 1 (release)
+        .else
         swpal   w12, w12, [x15]
+        .endif
         dmb     ish
         ldar    x12, [x11]
         cmp     x12, x6
@@ -797,7 +862,15 @@ tp_shutdown:
         orr     x9, x21, x9, lsl #32            // (1 << 32) | G_s (x21 zero-extended)
         str     x9, [x19, #CTL_STOP]            // plain; published by the LDADDAL
         mov     w9, #1
+        .ifdef A64_PORTABLE
+.Lport_shutdown_gen:
+        ldaxr   w10, [x19]
+        add     w11, w10, w9
+        stlxr   w12, w11, [x19]
+        cbnz    w12, .Lport_shutdown_gen
+        .else
         ldaddal w9, w10, [x19]                  // generation++ -> G_s (release + acquire)
+        .endif
         dmb     ish                             // (wake is unconditional; kept for symmetry)
         mov     x0, x19
         FUTEX_WAKE_ALL_X0
@@ -904,7 +977,15 @@ tp_matmul_q8_0:
         // KV rows, buf_q) are ordered before the new claim word.
         stlr    x12, [x11]                      // CLAIM_WORD (offset 0)
         mov     w10, #1
+        .ifdef A64_PORTABLE
+.Lport_publish_workers:
+        ldaxr   w11, [x9]
+        add     w12, w11, w10
+        stlxr   w13, w12, [x9]
+        cbnz    w13, .Lport_publish_workers
+        .else
         ldaddal w10, w11, [x9]                  // publish G to the workers (release)
+        .endif
         dmb     ish                             // Dekker side B (worker sleep)
         ADDR    x10, tp_waiters
         ldr     w10, [x10]
@@ -944,7 +1025,15 @@ tp_matmul_q8_0:
         // Publish: generation++ with release (orders the field stores and all
         // earlier input writes -- q8_xq/q8_xs, KV rows, buf_q -- before it).
         mov     w10, #1
+        .ifdef A64_PORTABLE
+.Lport_publish_single:
+        ldaxr   w11, [x9]
+        add     w12, w11, w10
+        stlxr   w13, w12, [x9]
+        cbnz    w13, .Lport_publish_single
+        .else
         ldaddal w10, w11, [x9]
+        .endif
         add     w25, w11, #1                    // new generation
 
         // Dekker side B: generation RMW ; full barrier ; read waiters.

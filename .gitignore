@@ -9,6 +9,7 @@
 *.r1m
 *.sqlite*
 build/
+build-*/
 runs/
 models/
 data/

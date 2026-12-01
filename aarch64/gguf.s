@@ -3085,6 +3085,9 @@ gg_templates:
         .quad   0xb54ff7c6019392bd              // and as Unsloth's Qwen3-0.6B files carry it (4905 bytes):
                                                 // that one with an assistant message's content allowed
                                                 // to be absent and blank reasoning text left out
+        .quad   0x959a4551391a6549              // Qwen3 tools-enabled variant as ggml-org's
+                                                // Qwen3-0.6B-GGUF carries it (4168 bytes); same
+                                                // non-tool turns, the tool block is unused here
         .quad   0
 gg_templates35:
         .quad   0xec78de75eacfb478              // Qwen3.5 as Unsloth's GGUF files carry it (7816 bytes)

@@ -29,15 +29,20 @@
 //     None of these options is in the usage text (the usage cases compare it).
 // ============================================================================
 
+        .ifdef A64_PORTABLE
+        .arch   armv8-a
+        .else
         .arch   armv8.2-a+dotprod
+        .endif
         .include "constants.inc"
 
         // AT_HWCAP (include/uapi/linux/auxvec.h) and the arm64 bits we need
-        // (arch/arm64/include/uapi/asm/hwcap.h: HWCAP_ATOMICS = 1 << 8,
-        //  HWCAP_ASIMDDP = 1 << 20).
+        // (arch/arm64/include/uapi/asm/hwcap.h: HWCAP_ASIMD = 1 << 1,
+        //  HWCAP_ATOMICS = 1 << 8, HWCAP_ASIMDDP = 1 << 20).
         .equ    AT_NULL,        0
         .equ    AT_HWCAP,       16
         .equ    AT_HWCAP2,      26              // include/uapi/linux/auxvec.h
+        .equ    HWCAP_ASIMD_BIT,  1
         .equ    HWCAP_ATOMICS_BIT, 8
         .equ    HWCAP_ASIMDDP_BIT, 20
         .equ    EXIT_CPU,       4
@@ -167,8 +172,12 @@ _start:
         b       2b
 3:
         STQ     x13, g_hwcap2
+        .ifdef A64_PORTABLE
+        tbz     x11, #HWCAP_ASIMD_BIT, .Lerr_cpu
+        .else
         tbz     x11, #HWCAP_ASIMDDP_BIT, .Lerr_cpu
         tbz     x11, #HWCAP_ATOMICS_BIT, .Lerr_cpu
+        .endif
 
         // ---- default CLI options ----
         STQ     xzr, opt_model
