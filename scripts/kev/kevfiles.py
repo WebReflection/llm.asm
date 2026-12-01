@@ -403,6 +403,40 @@ def to_record(req):
     return render(req["state"]), qs
 
 
+def _normalize(p):
+    t = sum(p)
+    return [1 / len(p)] * len(p) if t == 0 else [x / t for x in p]
+
+
+def choice_confidence(p):
+    """(p_max - 1/K) / (1 - 1/K): 0 at uniform, 1 at certainty"""
+    K = len(p)
+    return 1.0 if K == 1 else (max(_normalize(p)) - 1 / K) / (1 - 1 / K)
+
+
+def score_confidence(p):
+    """max(0, 1 - E|level - mode| / D), D = mean absolute deviation of a uniform distribution over the levels"""
+    L = len(p)
+    if L == 1:
+        return 1.0
+    p = _normalize(p)
+    mode = max(range(L), key=p.__getitem__)
+    D = sum(abs(i - (L - 1) / 2) for i in range(L)) / L
+    return max(0.0, 1.0 - sum(pi * abs(i - mode) for i, pi in enumerate(p)) / D)
+
+
+def to_answer(qtype, keys, options, p):
+    """one question's answer in the shape of Kev's /v1/systemone (kev/api.py `to_answers`)"""
+    r4 = lambda x: round(float(x), 4)
+    if qtype == "noul":
+        return {"type": "noul", "noul": r4(p[1])}
+    if qtype == "choice":
+        return {"type": "choice", "choice": keys[max(range(len(p)), key=lambda i: p[i])],
+                "confidence": r4(choice_confidence(p)), "probabilities": {k: r4(v) for k, v in zip(keys, p)}}
+    return {"type": "score", "score": r4(sum(i * pi for i, pi in enumerate(p))), "legend": dict(zip(keys, options)),
+            "probabilities": {str(i): r4(v) for i, v in enumerate(p)}, "confidence": r4(score_confidence(p))}
+
+
 def label_index(q):
     """index of a suite question's label among its options (Kev's evals/*.jsonl)"""
     t, lab = q["type"], q["label"]

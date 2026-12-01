@@ -217,6 +217,8 @@ class Checkpoint:
                 if t is None or os.path.basename(t[0]) != shard:
                     raise ExportError(f"{index}: {name} is listed in {shard} but not found there")
         self._fh = {}
+        self.lora = {}       # tensor name -> (A [r, in], B [out, r], alpha / r): added to the rows read (--kev)
+        self.lora_used = set()
 
     def __contains__(self, name):
         return name in self.tensors
@@ -252,11 +254,20 @@ class Checkpoint:
         if dtype == "BF16":
             u16 = np.frombuffer(raw, dtype=np.uint16)
             f32 = (u16.astype(np.uint32) << 16).view(np.float32)
-            return f32.reshape(out_shape)
+            w = f32.reshape(out_shape)
         elif dtype == "F32":
-            return np.frombuffer(raw, dtype=np.float32).reshape(out_shape).copy()
+            w = np.frombuffer(raw, dtype=np.float32).reshape(out_shape).copy()
         else:
-            return np.frombuffer(raw, dtype=np.float16).astype(np.float32).reshape(out_shape)
+            w = np.frombuffer(raw, dtype=np.float16).astype(np.float32).reshape(out_shape)
+        ab = self.lora.get(name)
+        if ab is not None:
+            # merged LoRA: W + (B @ A) * alpha / r in float32, one rounding per weight
+            A, B, scale = ab
+            if len(shape) != 2 or (B.shape[0], A.shape[1]) != tuple(shape):
+                raise ExportError(f"tensor {name}: the adapter's matrices {B.shape} x {A.shape} do not match {shape}")
+            w = (w + (B[r0:r1] @ A) * scale).astype(np.float32)
+            self.lora_used.add(name)
+        return w
 
     def read_f32(self, name: str) -> np.ndarray:
         return self.read_rows_f32(name, 0, self.shape(name)[0])
@@ -537,13 +548,17 @@ def tokenizer_ids(tok_json_path: str, tok_cfg_path: str) -> dict:
         tj = json.load(f)
     vocab = tj["model"]["vocab"]
     added = {a["content"]: a["id"] for a in tj.get("added_tokens", [])}
+    cfg_added = {}
+    if os.path.exists(tok_cfg_path):  # a base model's tokenizer.json can lack <think>; tokenizer_config.json has it
+        with open(tok_cfg_path, "r", encoding="utf-8") as f:
+            cfg_added = json.load(f).get("added_tokens_decoder", {})
+        for k, v in cfg_added.items():
+            added.setdefault(v["content"], int(k))
     ids = {k: added[v] for k, v in (("endoftext", "<|endoftext|>"), ("im_start", "<|im_start|>"),
                                     ("im_end", "<|im_end|>"), ("think_start", "<think>"), ("think_end", "</think>"))}
     ids.update(user=vocab["user"], assistant=vocab["assistant"], nl=vocab["\u010a"], nl2=vocab["\u010a\u010a"])
-    top = max(max(vocab.values()), max(added.values()))
-    if os.path.exists(tok_cfg_path):  # tokenizer_config.json declares 7 more special ids (audio/tts) past tokenizer.json
-        with open(tok_cfg_path, "r", encoding="utf-8") as f:
-            top = max([top] + [int(k) for k in json.load(f).get("added_tokens_decoder", {})])
+    # tokenizer_config.json declares 7 more special ids (audio/tts) past tokenizer.json
+    top = max([max(vocab.values()), max(added.values())] + [int(k) for k in cfg_added])
     ids["argmax_limit"] = top + 1
     return ids
 
@@ -1058,8 +1073,55 @@ def read_config_v3(model_dir: str) -> dict:
     return c
 
 
-def export_model_v3(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_dtype: str = "fp16"):
-    """Qwen3.5 -> .asmbin v3 (scripts/ASMBIN_V3.md)."""
+def kev_head_bytes(kev_dir: str, head: dict, dim: int, tok_path: str, vocab_size: int, model_size: int) -> bytes:
+    """The head file written next to the model for a Kev checkpoint (--kev;
+    layout: scripts/kev/KEVHEAD.md): 256-byte header, then q.weight, q.bias,
+    k.weight, k.bias as float32."""
+    import hashlib
+    hd = int(head["q.weight"].shape[0])
+    if head["q.weight"].shape != (hd, dim):
+        raise ExportError(f"{kev_dir}/head.pt: the head reads {head['q.weight'].shape[1]} values, the model has dim {dim}")
+    if head.get("head_dim", hd) != hd:
+        raise ExportError(f"{kev_dir}/head.pt: head_dim does not match its tensors")
+    with open(tok_path, "r", encoding="utf-8") as f:
+        added = {t["content"]: t["id"] for t in json.load(f).get("added_tokens", [])}
+    names = ("<|fim_prefix|>", "<|fim_middle|>", "<|box_start|>", "<|box_end|>", "<|fim_suffix|>")
+    try:
+        ids = [added[n] for n in names]
+    except KeyError as e:
+        raise ExportError(f"tokenizer.json lacks the token {e} that Kev uses as a delimiter")
+    if not all(0 <= i < vocab_size for i in ids):
+        raise ExportError("a delimiter token id is outside the embedding table")
+
+    def sha(name):
+        h = hashlib.sha256()
+        with open(os.path.join(kev_dir, name), "rb") as f:
+            for blk in iter(lambda: f.read(1 << 20), b""):
+                h.update(blk)
+        return h.digest()
+
+    def text(v, n):
+        b = str(v or "").encode("utf-8")
+        if len(b) >= n:
+            raise ExportError(f"{kev_dir}/head.pt: a name is longer than {n - 1} bytes")
+        return b + b"\x00" * (n - len(b))
+
+    hdr = struct.pack("<8sIIII5IIdd", b"KEVHEAD1", 1, dim, hd, 255, *ids, 0, float(head["temperature"]),
+                      1.0 / float(np.sqrt(np.float64(hd))))
+    hdr += text(head.get("base"), 64) + text(head.get("base_revision"), 48)
+    hdr += sha("adapter_model.safetensors") + sha("head.pt") + struct.pack("<Q", model_size)
+    hdr += b"\x00" * (256 - len(hdr))
+    assert len(hdr) == 256
+    return hdr + b"".join(np.ascontiguousarray(head[k], dtype="<f4").tobytes()
+                          for k in ("q.weight", "q.bias", "k.weight", "k.bias"))
+
+
+def export_model_v3(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_dtype: str = "fp16",
+                    kev_dir: str = None):
+    """Qwen3.5 -> .asmbin v3 (scripts/ASMBIN_V3.md). kev_dir: a Kev checkpoint
+    (adapter_config.json, adapter_model.safetensors, head.pt): its LoRA is
+    merged into the weights before they are quantized and its pointer head is
+    written to out_path + ".kev"."""
     t0 = time.time()
     use_fp16 = scale_dtype == "fp16"
     version = VERSION_V3
@@ -1076,6 +1138,24 @@ def export_model_v3(model_dir: str, out_path: str, max_seq_len: int = 4096, scal
     ck = Checkpoint(model_dir)
     tok_path = os.path.join(model_dir, "tokenizer.json")
     tok_cfg = os.path.join(model_dir, "tokenizer_config.json")
+    kev_head = None
+    if kev_dir:
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "kev"))
+        import kevfiles
+        try:
+            ck.lora, _ = kevfiles.load_lora(kev_dir, prefix=pre)
+            kev_head = kevfiles.read_head(os.path.join(kev_dir, "head.pt"))
+        except (OSError, ValueError, KeyError) as e:
+            raise ExportError(f"{kev_dir}: {e}")
+        if kev_head.get("special_embeddings") or kev_head.get("option_isolation"):
+            raise ExportError(f"{kev_dir}: checkpoints with trained delimiter embeddings or option isolation "
+                              f"are not supported")
+        missing = sorted(n for n in ck.lora if n not in ck)
+        if missing:
+            raise ExportError(f"{kev_dir}: the adapter changes {missing[0]}, which the base checkpoint does not have")
+        kev_head_bytes(kev_dir, kev_head, dim, tok_path, vocab_size, 0)  # its refusals come before any output
+        print(f"Kev checkpoint: {len(ck.lora)} LoRA matrices to merge, head {kev_head['q.weight'].shape}, "
+              f"temperature {kev_head['temperature']:.6f}")
     print("Architecture: qwen35 (hybrid DeltaNet + gated attention)")
     print(f"Checkpoint: {len(ck.files)} file(s), {len(ck.tensors)} tensors; dim={dim} hidden={hidden_dim} "
           f"layers={n_layers} ({bin(mask).count('1')} DeltaNet) heads={n_heads}/{n_kv_heads} head_dim={head_dim} "
@@ -1263,7 +1343,17 @@ def export_model_v3(model_dir: str, out_path: str, max_seq_len: int = 4096, scal
         assert len(header) == HEADER_SIZE_V3
         out.seek(0)
         out.write(header)
+        if kev_dir:
+            unused = sorted(set(ck.lora) - ck.lora_used)
+            if unused:
+                raise ExportError(f"{kev_dir}: {len(unused)} adapter matrices were not merged (e.g. {unused[0]})")
     ck.close()
+    if kev_dir:
+        blob = kev_head_bytes(kev_dir, kev_head, dim, tok_path, vocab_size, file_size)
+        with open(out_path + ".kev.tmp", "wb") as f:
+            f.write(blob)
+        os.replace(out_path + ".kev.tmp", out_path + ".kev")
+        print(f"Kev head: {out_path}.kev ({len(blob):,} bytes)")
 
     dt = time.time() - t0
     print(f"\nExport complete: {out_path}")
@@ -1302,6 +1392,10 @@ def main():
                     help="importance matrix .npz from scripts/make_imatrix.py (weights the Q4 scale search)")
     ap.add_argument("--q4-search", choices=["rmse", "none"], default="rmse",
                     help="Q4_0 block scale: RMSE search (default) or llama.cpp-style max/-8")
+    ap.add_argument("--kev",
+                    help="Qwen3.5 only: directory of a Kev checkpoint (adapter_config.json, adapter_model.safetensors, "
+                         "head.pt). Its LoRA is merged into the weights and its pointer head is written to OUT.kev "
+                         "for the server's /v1/systemone (scripts/kev/KEVHEAD.md)")
     args = ap.parse_args()
     try:
         with open(os.path.join(args.model_dir, "config.json"), "r") as f:
@@ -1310,8 +1404,11 @@ def main():
             if args.quant != "q8_0" or args.embed_quant != "q8_0" or args.q8_keep or args.imatrix:
                 raise ExportError("Q4 weights (--quant, --embed-quant, --q8-keep, --imatrix) are not supported for "
                                   "Qwen3.5 models: its .asmbin v3 layout and kernels are Q8_0 only")
-            export_model_v3(args.model_dir, args.out, args.max_seq_len, scale_dtype=args.scale_dtype)
+            export_model_v3(args.model_dir, args.out, args.max_seq_len, scale_dtype=args.scale_dtype,
+                            kev_dir=args.kev)
         else:
+            if args.kev:
+                raise ExportError("--kev is supported for Qwen3.5 bases only")
             export_model(args.model_dir, args.out, args.max_seq_len, scale_dtype=args.scale_dtype,
                          quant=args.quant, embed_quant=args.embed_quant, q4_search=args.q4_search,
                          q8_keep=[g for g in args.q8_keep.split(",") if g], imatrix=args.imatrix,
