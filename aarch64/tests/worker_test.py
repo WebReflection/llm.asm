@@ -31,6 +31,10 @@ CLI and --chat REPL (make test-worker-a64, make test-worker-x86):
   logprobs   GENERATE with LOGPROBS (a LOGPROBS frame before every TOKEN: the
              token's log-probability and the top_n ids) and with BIAS, against
              the CLI's logits; their errors
+  point      POINT frames (final-norm hidden vectors at marked tokens of a
+             prefix + groups): the LM head applied to each vector against
+             the CLI's logits for the same token sequence, pass counts,
+             repeatability, text segments, errors, cancel
   fuzz       random malformed / truncated / oversized / mutated frames; the
              process must answer with ERROR/DONE frames or exit 0 or 5,
              never die by a signal or hang
@@ -38,7 +42,7 @@ CLI and --chat REPL (make test-worker-a64, make test-worker-x86):
 Usage:
   worker_test.py --bin build/a64/asm-llm|build/asm-llm --models DIR [--run RUNNER]
                  [--group NAME[,NAME]] [--fuzz-iters N] [--seed N] [-t N]
-                 [--score-out FILE]
+                 [--score-out FILE] [--point-out FILE]
 """
 
 import array
@@ -57,11 +61,11 @@ import tempfile
 import time
 
 VERSION = 1
-T_GENERATE, T_CANCEL, T_SCORE = 0x01, 0x02, 0x03
-T_READY, T_TOKEN, T_DONE, T_ERROR, T_SCORED, T_LOGPROBS = 0x81, 0x82, 0x83, 0x84, 0x85, 0x86
+T_GENERATE, T_CANCEL, T_SCORE, T_POINT = 0x01, 0x02, 0x03, 0x04
+T_READY, T_TOKEN, T_DONE, T_ERROR, T_SCORED, T_LOGPROBS, T_HIDDEN = 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87
 F_RESET, F_THINK, F_SEED, F_LOGPROBS, F_BIAS = 1, 2, 4, 8, 16
-SEG_TOKENS, SEG_TEXT, SEG_CHAT, SEG_GROUP, SEG_CAND = 1, 2, 3, 4, 5
-S_EOS, S_MAX, S_CTX, S_CANCEL, S_ERROR, S_SCORED = 1, 2, 3, 4, 5, 6
+SEG_TOKENS, SEG_TEXT, SEG_CHAT, SEG_GROUP, SEG_CAND, SEG_MARK = 1, 2, 3, 4, 5, 6
+S_EOS, S_MAX, S_CTX, S_CANCEL, S_ERROR, S_SCORED, S_POINTED = 1, 2, 3, 4, 5, 6, 7
 D_CTX_RESET, D_KV_DISCARDED = 1, 2
 (E_FRAME, E_VERSION, E_TOO_LARGE, E_TYPE, E_FIELD, E_SEGMENT, E_TOKEN,
  E_PROMPT_LEN, E_EMPTY, E_PROTOCOL, E_TRUNCATED) = range(1, 12)
@@ -147,6 +151,18 @@ def template_segments(text, think=False, model=None):
     return [seg_tokens([IM_START, USER, NL]), seg_text(text), seg_tokens(tail)]
 
 
+def point_payload(prefix, groups, flags=0, nseg=None, reserved=0):
+    """POINT payload. prefix: segments; groups: [[segments, ...], ...]: a MARK
+    follows every element of a group (the hidden vector of its last token)."""
+    segs = list(prefix)
+    for parts in groups:
+        segs.append(struct.pack("<II", SEG_GROUP, 0))
+        for part in parts:
+            segs += part
+            segs.append(struct.pack("<II", SEG_MARK, 0))
+    return struct.pack("<IIQ", flags, len(segs) if nseg is None else nseg, reserved) + b"".join(segs)
+
+
 class Worker:
     def __init__(self, cfg, model, ctx=None, threads=None):
         self.cfg = cfg
@@ -197,7 +213,8 @@ class Worker:
                     raise AssertionError("partial frame header at EOF")
                 return None
         n, ver, ftype, res = struct.unpack("<IBBH", self.buf[:8])
-        if ver != VERSION or res != 0 or ftype not in (T_READY, T_TOKEN, T_DONE, T_ERROR, T_SCORED, T_LOGPROBS):
+        if ver != VERSION or res != 0 or ftype not in (T_READY, T_TOKEN, T_DONE, T_ERROR, T_SCORED, T_LOGPROBS,
+                                                      T_HIDDEN):
             raise AssertionError("bad frame from worker: %r" % self.buf[:8])
         while len(self.buf) < 8 + n:
             if not self._fill(deadline):
@@ -221,7 +238,7 @@ class Worker:
 
     def result(self, timeout=None, on_token=None):
         """Read frames of one request -> dict(kind='done'|'error'|'eof', ...)."""
-        toks, data, scores, raw, lps = [], b"", [], b"", []
+        toks, data, scores, raw, lps, hid = [], b"", [], b"", [], []
         while True:
             f = self.read_frame(timeout)
             if f is None:
@@ -231,6 +248,14 @@ class Worker:
                 if len(p) != 24:
                     raise AssertionError("SCORED length %d" % len(p))
                 scores.append(struct.unpack("<IIIId", p))
+                raw += p
+            elif ftype == T_HIDDEN:
+                if len(p) < 16:
+                    raise AssertionError("HIDDEN length %d" % len(p))
+                g, m, dim, pos = struct.unpack("<IIII", p[:16])
+                if len(p) != 16 + 4 * dim:
+                    raise AssertionError("HIDDEN of %d bytes for dim %d" % (len(p), dim))
+                hid.append((g, m, pos, p[16:]))
                 raw += p
             elif ftype == T_LOGPROBS:
                 if len(lps) != len(toks):
@@ -259,11 +284,12 @@ class Worker:
                 if len(p) != 40:
                     raise AssertionError("DONE length %d" % len(p))
                 stop, flags, npr, ngen, pre, dec, pos, mseq = struct.unpack("<IIIIQQII", p)
-                if ngen != len(toks) + len(scores):
-                    raise AssertionError("DONE n_gen %d != %d TOKEN / SCORED frames" % (ngen, len(toks) + len(scores)))
+                if ngen != len(toks) + len(scores) + len(hid):
+                    raise AssertionError("DONE n_gen %d != %d TOKEN / SCORED / HIDDEN frames"
+                                         % (ngen, len(toks) + len(scores) + len(hid)))
                 if lps and len(lps) != len(toks):
                     raise AssertionError("%d LOGPROBS frames for %d tokens" % (len(lps), len(toks)))
-                return dict(kind="done", ids=toks, text=data, scores=scores, raw=raw, lps=lps, stop=stop, flags=flags, n_prompt=npr,
+                return dict(kind="done", ids=toks, text=data, scores=scores, raw=raw, lps=lps, hidden=hid, stop=stop, flags=flags, n_prompt=npr,
                             n_gen=ngen, prefill_ns=pre, decode_ns=dec, pos=pos, max_seq=mseq)
             elif ftype == T_ERROR:
                 code, ln = struct.unpack("<II", p[:8])
@@ -282,6 +308,12 @@ class Worker:
     def score(self, prefix, groups, **kw):
         timeout = kw.pop("timeout", None)
         if not self.send(frame(T_SCORE, score_payload(prefix, groups, **kw))):
+            return dict(kind="eof", ids=[], text=b"")
+        return self.result(timeout)
+
+    def point(self, prefix, groups, **kw):
+        timeout = kw.pop("timeout", None)
+        if not self.send(frame(T_POINT, point_payload(prefix, groups, **kw))):
             return dict(kind="eof", ids=[], text=b"")
         return self.result(timeout)
 
@@ -664,6 +696,10 @@ def g_fuzz(cfg):
         score_payload([seg_chat(b"Hi")], [([seg_text(b"x")], [[seg_tokens([5, 6])]]), ([seg_tokens([7])], [[seg_tokens([8])]])],
                       think=True),
     ]
+    pbases = [
+        point_payload([seg_tokens([1, 2, 3])], [[[seg_tokens([4])], [seg_text(b"ab")]]]),
+        point_payload([seg_text(b"Hi")], [[[seg_text(b"x")], [seg_tokens([5, 6])]], [[seg_tokens([7])]]]),
+    ]
     w = None
     stats = dict(frames=0, errors=0, done=0, exits=0, fatal=0)
     for i in range(cfg.fuzz_iters):
@@ -672,8 +708,10 @@ def g_fuzz(cfg):
         kind = rng.random()
         if kind < 0.50:      # well-framed, mutated payload
             data = frame(T_GENERATE, mutate(rng, rng.choice(bases)))
-        elif kind < 0.70:
+        elif kind < 0.62:
             data = frame(T_SCORE, mutate(rng, rng.choice(sbases)))
+        elif kind < 0.70:
+            data = frame(T_POINT, mutate(rng, rng.choice(pbases)))
         elif kind < 0.80:    # mutated header type / reserved, payload intact
             p = rng.choice(bases)
             data = frame(rng.choice([0, 2, 3, 0x81, 0x84, 0xFF, T_GENERATE]), p,
@@ -886,6 +924,212 @@ def g_score(cfg):
             f.write(out)
         print("  score: %d SCORED payload bytes -> %s" % (len(out), cfg.score_out))
 
+# ------------------------------------------------------------------ POINT --
+
+POINT_TOL = 1e-4      # of the logit range: the LM head redone in Python on the returned vector
+
+
+class Embedding:
+    """the Q8_0 embedding rows of an .asmbin file (stdlib only)"""
+
+    def __init__(self, path):
+        self.f = open(path, "rb")
+        h = self.f.read(128)
+        self.dim, = struct.unpack_from("<I", h, 8)
+        self.vocab, = struct.unpack_from("<I", h, 32)
+        flags, = struct.unpack_from("<I", h, 60)
+        self.off, = struct.unpack_from("<Q", h, 72)
+        self.fp16 = bool(flags & 4)
+        self.q8 = not flags & 16
+        self.nb = self.dim // 32
+        self.stride = self.dim + self.nb * (2 if self.fp16 else 4)
+
+    def row(self, tok):
+        self.f.seek(self.off + tok * self.stride)
+        b = self.f.read(self.stride)
+        return struct.unpack("<%db" % self.dim, b[:self.dim]), struct.unpack("<%d%s" % (self.nb, "e" if self.fp16 else "f"),
+                                                                             b[self.dim:])
+
+    def logit(self, vec, tok):
+        """row(tok) . vec with the input quantized per block of 32 as the engines do"""
+        q, sc = self.row(tok)
+        f32 = lambda x: struct.unpack("<f", struct.pack("<f", x))[0]
+        acc = 0.0
+        for b in range(self.nb):
+            xb = vec[b * 32:b * 32 + 32]
+            amax = max(abs(x) for x in xb)
+            if amax == 0:
+                continue
+            inv = f32(127.0 / amax)
+            dot = sum(q[b * 32 + k] * int(round(f32(xb[k] * inv))) for k in range(32))
+            acc += dot * f32(sc[b] * f32(amax / 127.0))
+        return acc
+
+
+def ref_logits(cfg, model, seq):
+    """the CLI's logits at every position of seq -> (array of floats, vocabulary)"""
+    fd, path = tempfile.mkstemp(suffix=".logits")
+    os.close(fd)
+    try:
+        cli(cfg, model, ["--tokens", ",".join(map(str, seq)), "-n", "1", "--dump-all-logits", path])
+        a = array.array("f")
+        with open(path, "rb") as f:
+            a.frombytes(f.read())
+    finally:
+        os.unlink(path)
+    if sys.byteorder != "little":
+        a.byteswap()
+    return a, len(a) // len(seq)
+
+
+def point_case(cfg, w, model, emb, prefix, groups, tag, probe):
+    """groups: [[token lists]]: a MARK after each list. Every HIDDEN vector,
+    pushed through the LM head here, must give the CLI's logits for the row
+    (prefix + the group's tokens up to the mark) at the ids in `probe`.
+    -> raw HIDDEN bytes."""
+    r = w.point([seg_tokens(prefix)] if prefix else [], [[[seg_tokens(part)] for part in parts] for parts in groups])
+    if not check(r["kind"] == "done" and r["stop"] == S_POINTED, "point %s: %r" % (tag, r)):
+        return b""
+    passes = len(prefix) + sum(len(part) for parts in groups for part in parts)
+    check(r["n_prompt"] == passes, "point %s: %d passes, expected %d" % (tag, r["n_prompt"], passes))
+    check(r["pos"] == 0 and r["flags"] == 0 and not r["ids"], "point %s: DONE %r" % (tag, r))
+    want = [(g, m) for g, parts in enumerate(groups) for m in range(len(parts))]
+    check([(h[0], h[1]) for h in r["hidden"]] == want, "point %s: frame order" % tag)
+    worst = 0.0
+    for g, m, pos, raw in r["hidden"]:
+        row = prefix + [t for part in groups[g][:m + 1] for t in part]
+        check(pos == len(row) - 1, "point %s g%d m%d: position %d, expected %d" % (tag, g, m, pos, len(row) - 1))
+        vec = struct.unpack("<%df" % (len(raw) // 4), raw)
+        check(len(vec) == emb.dim and all(math.isfinite(x) for x in vec), "point %s g%d m%d: vector" % (tag, g, m))
+        if not emb.q8:
+            continue
+        logits, v = ref_logits(cfg, model, row)
+        last = logits[(len(row) - 1) * v:len(row) * v]
+        rng = max(last) - min(last)
+        for t in probe:
+            d = abs(emb.logit(vec, t) - last[t]) / rng
+            worst = max(worst, d)
+            check(d <= POINT_TOL, "point %s g%d m%d: logit of id %d off by %.2e of the range" % (tag, g, m, t, d))
+    print("  point %s: %d vectors, LM head on them within %.1e of the CLI's logit range" % (tag, len(r["hidden"]), worst))
+    return r["raw"]
+
+
+def g_point(cfg):
+    out = b""
+    P = [1000, 2000, 3000, 4000, 5000, 6000, 7000]
+    for model in (S1, S2):
+        emb = Embedding(os.path.join(cfg.models, model))
+        probe = [0, 1, 17, 255, 1000, 4097, emb.vocab // 2, emb.vocab - 1]
+        w = Worker(cfg, model).start()
+        check(w.ready["vocab"] == emb.vocab, "point %s: vocabulary" % model)
+        # one group, marks inside it and at its end
+        a = point_case(cfg, w, model, emb, P, [[[10, 11], [12], [13, 14, 15]]], model + " one group", probe)
+        # three groups over one prefix: each restarts after the prefix
+        groups = [[[10, 11], [12]], [[7, 8, 9], [20], [21, 22]], [[5]]]
+        b = point_case(cfg, w, model, emb, P, groups, model + " groups", probe)
+        # no prefix: every group starts at position 0
+        c = point_case(cfg, w, model, emb, [], [[[900, 901], [902]], [[903], [904, 905, 906]]], model + " no prefix", probe)
+        out += a + b + c
+        # a group gives the same bytes alone, and the request a second time
+        b1 = w.point([seg_tokens(P)], [[[seg_tokens([7, 8, 9])], [seg_tokens([20])], [seg_tokens([21, 22])]]])
+        n = 16 + 4 * emb.dim
+        check([h[3] for h in b1.get("hidden", [])] == [b[i * n + 16:(i + 1) * n] for i in (2, 3, 4)],
+              "point %s: group alone == group among others" % model)
+        again = w.point([seg_tokens(P)], [[[seg_tokens(part)] for part in parts] for parts in groups])
+        check(again.get("raw") == b, "point %s: same request twice" % model)
+        # a mark splits a token run without changing the passes
+        whole = w.point([seg_tokens(P)], [[[seg_tokens([7, 8, 9, 20, 21, 22])]]])
+        check(whole.get("kind") == "done" and whole["hidden"][0][3] == b[4 * n + 16:5 * n],
+              "point %s: vector at a token does not depend on earlier marks" % model)
+        # generation and scoring after a POINT start from an empty context
+        g1 = w.request([seg_chat(b"Hello!")], max_tokens=8, reset=False)
+        ref = cli(cfg, model, ["-p", "Hello!", "-n", "8"])
+        check(g1.get("ids") == ref["gens"][0], "point %s: GENERATE after POINT" % model)
+        again = w.point([seg_tokens(P)], [[[seg_tokens([10, 11])], [seg_tokens([12])], [seg_tokens([13, 14, 15])]]])
+        check(again.get("raw") == a, "point %s: POINT after GENERATE" % model)
+        s1 = w.score([seg_tokens(P)], [([], [[seg_tokens([10])], [seg_tokens([20, 21])]])])
+        again = w.point([seg_tokens(P)], [[[seg_tokens(part)] for part in parts] for parts in groups])
+        check(s1.get("kind") == "done" and again.get("raw") == b, "point %s: POINT after SCORE" % model)
+        # text segments: the tokens the CLI's --raw gives
+        tp = cli(cfg, model, ["-p", "Is the sky blue?", "-n", "1", "--raw"])["prompts"][0]
+        ty = cli(cfg, model, ["-p", "yes indeed", "-n", "1", "--raw"])["prompts"][0]
+        rt = w.point([seg_text(b"Is the sky blue?")], [[[seg_tokens([5]), seg_text(b"yes indeed")], [seg_tokens([6])]]])
+        rk = w.point([seg_tokens(tp)], [[[seg_tokens([5] + ty)], [seg_tokens([6])]]])
+        check(rt.get("kind") == "done" and rt.get("raw") == rk.get("raw") and len(rt.get("hidden", [])) == 2,
+              "point %s: text segments == their tokens" % model)
+        out += rt.get("raw", b"")
+        check(w.stop() == 0, "point %s: clean exit" % model)
+        w1 = Worker(cfg, model, threads=1).start()
+        one = w1.point([seg_tokens(P)], [[[seg_tokens(part)] for part in parts] for parts in groups])
+        check(one.get("raw") == b, "point %s: -t 1 == -t %d" % (model, cfg.threads))
+        check(w1.stop() == 0, "point %s: clean exit (-t 1)" % model)
+
+    # errors: the request is rejected and the worker keeps serving
+    w = Worker(cfg, S1, ctx=64).start()
+    T = seg_tokens
+    G, M, C = (struct.pack("<II", k, 0) for k in (SEG_GROUP, SEG_MARK, SEG_CAND))
+    ok = point_payload([T([1, 2])], [[[T([3])]]])
+    H = lambda n, body: struct.pack("<IIQ", 0, n, 0) + body
+    bad = [
+        ("short payload", ok[:15], E_FIELD),
+        ("flags", point_payload([T([1])], [[[T([3])]]], flags=1), E_FIELD),
+        ("reserved", point_payload([T([1])], [[[T([3])]]], reserved=1), E_FIELD),
+        ("zero segments", point_payload([], [], nseg=0), E_SEGMENT),
+        ("no group", H(1, T([1, 2])), E_SEGMENT),
+        ("mark before a group", H(3, T([1]) + M + G), E_SEGMENT),
+        ("group without a mark", H(3, T([1]) + G + T([2])), E_SEGMENT),
+        ("mark without a token", H(3, T([1]) + G + M), E_SEGMENT),
+        ("two marks at one token", H(5, T([1]) + G + T([2]) + M + M), E_SEGMENT),
+        ("tokens after the last mark", H(5, T([1]) + G + T([2]) + M + T([3])), E_SEGMENT),
+        ("group ends without a mark", H(7, T([1]) + G + T([2]) + M + T([3]) + G + T([4]) + M), E_SEGMENT),
+        ("empty second group", H(6, T([1]) + G + T([2]) + M + G + M), E_SEGMENT),
+        ("candidate marker", H(4, T([1]) + G + T([2]) + C), E_SEGMENT),
+        ("marker with data", H(4, T([1]) + G + T([2]) + struct.pack("<II", SEG_MARK, 1)), E_SEGMENT),
+        ("trailing bytes", ok + b"\0", E_SEGMENT),
+        ("id past the vocabulary", point_payload([T([VOCAB])], [[[T([3])]]]), E_TOKEN),
+        ("prefix fills the context", point_payload([T([1] * 64)], [[[T([3])]]]), E_PROMPT_LEN),
+        ("group past the context", point_payload([T([1] * 60)], [[[T([2] * 5)]]]), E_PROMPT_LEN),
+        ("second group past the context", point_payload([T([1] * 60)], [[[T([2])]], [[T([2] * 3)], [T([4, 5])]]]), E_PROMPT_LEN),
+        ("too many markers", point_payload([T([1])], [[[T([3])]] * 1024]), E_SEGMENT),
+    ]
+    for name, payload, code in bad:
+        w.send(frame(T_POINT, payload))
+        r = w.result()
+        check(r["kind"] == "error" and r["code"] == code, "point error: %s -> ERROR %d (%r)" % (name, code, r))
+    w.send(frame(T_GENERATE, generate_payload([T([1]), M, T([2])], max_tokens=1)))
+    r = w.result()
+    check(r["kind"] == "error" and r["code"] == E_SEGMENT, "a MARK in a GENERATE frame is rejected (%r)" % (r,))
+    w.send(frame(T_SCORE, H(5, T([1]) + G + C + M + T([3]))))
+    r = w.result()
+    check(r["kind"] == "error" and r["code"] == E_SEGMENT, "a MARK in a SCORE frame is rejected (%r)" % (r,))
+    # the context exactly full; 1023 markers; no prefix
+    r = w.point([T([1] * 60)], [[[T([2] * 3)], [T([3])]], [[T([4] * 4)]]])
+    check(r["kind"] == "done" and r["n_prompt"] == 68 and [h[2] for h in r["hidden"]] == [62, 63, 63],
+          "point: rows of exactly the context (%r)" % ({k: v for k, v in r.items() if k not in ("hidden", "raw")},))
+    r = w.point([T([1, 2])], [[[T([3])]] * 60] + [[[T([3])]]] * 481)
+    check(r["kind"] == "done" and len(r["hidden"]) == 541 and r["n_prompt"] == 543, "point: 1023 markers")
+    check(len(set(h[3] for h in r["hidden"][60:])) == 1, "point: 481 equal groups give equal vectors")
+    check(w.stop() == 0, "point errors: clean exit")
+
+    # cancel during a POINT; EOF during a POINT
+    w = Worker(cfg, S3).start()
+    long_p = [T([1000 + i for i in range(400)])]
+    w.send(frame(T_POINT, point_payload(long_p, [[[T([3, 4, 5])]]])) + frame(T_CANCEL))
+    r = w.result()
+    check(r["kind"] == "done" and r["stop"] == S_CANCEL and r["flags"] & D_KV_DISCARDED and r["pos"] == 0 and
+          r["n_prompt"] < 400, "point: cancel -> %r" % (r,))
+    r = w.point([T([1, 2, 3])], [[[T([3])]]])
+    check(r["kind"] == "done" and r["stop"] == S_POINTED, "point: serving after a cancel")
+    w.send(frame(T_POINT, point_payload(long_p, [[[T([3, 4, 5])]]])))
+    w.close_stdin()
+    r = w.result()
+    check(r["kind"] == "done" and r["stop"] == S_CANCEL, "point: EOF -> %r" % (r,))
+    check(w.wait() == 0, "point: exit 0 after EOF")
+    if cfg.point_out:
+        with open(cfg.point_out, "wb") as f:
+            f.write(out)
+        print("  point: %d HIDDEN payload bytes -> %s" % (len(out), cfg.point_out))
+
 
 def g_logprobs(cfg):
     out = b""
@@ -1027,6 +1271,7 @@ def g_q4(cfg):
 
 GROUPS = [("ready", g_ready), ("single", g_single), ("session", g_session), ("continue", g_continue),
           ("limits", g_limits), ("cancel", g_cancel), ("errors", g_errors), ("score", g_score), ("logprobs", g_logprobs),
+          ("point", g_point),
           ("fuzz", g_fuzz),
           ("q4", g_q4)]
 
@@ -1044,6 +1289,7 @@ def main():
                     help="seconds without output after which a fuzz input counts as consumed")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--score-out", default="", help="write the score group's SCORED payloads to this file")
+    ap.add_argument("--point-out", default="", help="write the point group's HIDDEN payloads to this file")
     ap.add_argument("--arch", choices=["qwen3", "qwen35"], default="qwen3",
                     help="qwen35: the .asmbin v3 fixtures (gen_synth_model.py --arch qwen35)")
     ap.add_argument("--engine-args", default="",

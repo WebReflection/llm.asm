@@ -1403,6 +1403,8 @@ model_free:
 ; ----------------------------------------------------------------------------
 ; void transformer_forward(uint32 token_id, uint64 pos, int compute_logits)
 ; rdi = token_id, rsi = pos, rdx = compute_logits (0 during non-final prefill)
+; compute_logits = 2 stops after the final RMSNorm and leaves the normed
+; vector in buf_x
 ; ----------------------------------------------------------------------------
 transformer_forward:
     push    rbx
@@ -2061,6 +2063,11 @@ transformer_forward:
 %ifdef QWEN35
     TAP_CALL -2
 %endif
+
+    ; compute_logits = 2: the caller reads the final-norm vector in buf_x
+    ; (worker POINT request); no LM head
+    cmp     qword [rsp + 8], 2
+    je      .done
 
 %if Q4_ON
     mov     edi, [rbx + CTX_Q4_EMBED]   ; LM head uses the embedding weight type

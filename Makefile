@@ -1439,6 +1439,30 @@ ifneq ($(SCORE_Q35),)
 endif
 	@echo "test-score-cross: SCORED and LOGPROBS bytes identical"
 
+# Kev checkpoints: the exporter's --kev (LoRA merge, head file) and the
+# restricted head.pt reader, on a fabricated checkpoint (python3 + numpy).
+.PHONY: test-kev-export
+test-kev-export:
+	$(PYTHON) scripts/kev/test_kev_export.py --work $(BUILD)/kev-export-test
+
+# POINT frames (hidden vectors): the exact A64 build and the x86 builds give
+# the same HIDDEN payload bytes, on the Qwen3 fixtures and on the Qwen3.5 ones
+# (x86_64 host).
+.PHONY: test-point-cross
+test-point-cross: $(A64_EXACT_TARGET) $(TARGET) $(Q35_TARGET) $(WORKER_DEP) $(GOLDEN_Q35_DEP)
+	@test "$(HOST_ARCH)" = x86_64 || { echo "$@ runs the x86 binary: x86_64 host only"; exit 1; }
+	$(PYTHON) $(A64_DIR)/tests/worker_test.py --bin $(A64_EXACT_TARGET) --models $(WORKER_MODELS) \
+		--run "$(A64_RUN)" --group point --point-out $(BUILD)/point-a64.bin
+	$(PYTHON) $(A64_DIR)/tests/worker_test.py --bin $(TARGET) --models $(WORKER_MODELS) \
+		--run "$(X86_RUN)" --group point --point-out $(BUILD)/point-x86.bin
+	cmp $(BUILD)/point-a64.bin $(BUILD)/point-x86.bin
+	$(PYTHON) $(A64_DIR)/tests/worker_test.py --arch qwen35 --bin $(A64_EXACT_TARGET) --models $(GOLDEN_Q35)/models \
+		--run "$(A64_RUN)" --group point --point-out $(BUILD)/point35-a64.bin
+	$(PYTHON) $(A64_DIR)/tests/worker_test.py --arch qwen35 --bin $(Q35_TARGET) --models $(GOLDEN_Q35)/models \
+		--run "$(X86_RUN)" --group point --point-out $(BUILD)/point35-x86.bin
+	cmp $(BUILD)/point35-a64.bin $(BUILD)/point35-x86.bin
+	@echo "test-point-cross: HIDDEN bytes identical"
+
 # Default thread count of the x86 engine (aarch64/tests/x86_threads_test.py):
 # fake cgroup trees, --cpus and taskset against the harness rule.
 .PHONY: test-threads-x86

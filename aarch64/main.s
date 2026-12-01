@@ -54,16 +54,18 @@
         .equ    WT_GENERATE,    0x01            // front end -> engine
         .equ    WT_CANCEL,      0x02
         .equ    WT_SCORE,       0x03
+        .equ    WT_POINT,       0x04
         .equ    WT_READY,       0x81            // engine -> front end
         .equ    WT_TOKEN,       0x82
         .equ    WT_DONE,        0x83
         .equ    WT_ERROR,       0x84
         .equ    WT_SCORED,      0x85
         .equ    WT_LOGPROBS,    0x86
+        .equ    WT_HIDDEN,      0x87
         .equ    W_MAX_TOP,      20              // top_logprobs of a GENERATE
         .equ    W_MAX_BIAS,     1024            // logit bias entries of a GENERATE
         .equ    W_LP_BYTES,     255             // longest token text in a LOGPROBS frame
-        .equ    W_SCORE_FIXED,  16              // fixed part of a SCORE payload
+        .equ    W_SCORE_FIXED,  16              // fixed part of a SCORE or POINT payload
         .equ    W_MAX_MARKS,    1024            // GROUP + CAND segments of one SCORE
         .equ    WF_RESET,       1               // GENERATE flags
         .equ    WF_THINK,       2
@@ -75,12 +77,14 @@
         .equ    SEG_CHAT,       3
         .equ    SEG_GROUP,      4               // SCORE only: a group starts (no data)
         .equ    SEG_CAND,       5               // SCORE only: a candidate starts (no data)
+        .equ    SEG_MARK,       6               // POINT only: report the token before it (no data)
         .equ    WS_EOS,         1               // DONE stop reasons
         .equ    WS_MAX_TOKENS,  2
         .equ    WS_CTX_FULL,    3
         .equ    WS_CANCELLED,   4
         .equ    WS_ERROR,       5
         .equ    WS_SCORED,      6
+        .equ    WS_POINTED,     7
         .equ    WD_CTX_RESET,   1               // DONE flags
         .equ    WD_KV_DISCARDED, 2
         .equ    WE_FRAME,       1               // ERROR codes (index into w_err_tab)
@@ -1310,6 +1314,8 @@ worker_main:
 5:
         cmp     w21, #WT_SCORE
         b.eq    .Lw_score
+        cmp     w21, #WT_POINT
+        b.eq    .Lw_score                       // same fixed part and segment list
         mov     w0, #WE_TYPE
         cmp     w21, #WT_GENERATE
         b.ne    .Lw_err
@@ -1458,8 +1464,12 @@ worker_main:
 .Lw_seg_mark:
         LDQ     w10, w_mode
         cbz     w10, .Lw_err
-        cmp     w20, #SEG_CAND
-        b.hi    .Lw_err
+        cmp     w20, #SEG_GROUP                 // GROUP: both; CAND: SCORE; MARK: POINT
+        b.eq    17f
+        add     w10, w10, #SEG_CAND - 1
+        cmp     w20, w10
+        b.ne    .Lw_err
+17:
         cbnz    w21, .Lw_err
         LDQ     w11, w_nmarks
         cmp     w11, #W_MAX_MARKS
@@ -1607,7 +1617,9 @@ worker_main:
         cbz     w27, .Lw_err
         cmp     w27, #W_MAX_SEGMENTS
         b.hi    .Lw_err
-        mov     w10, #1
+        mov     w10, #1                         // w_mode: 1 SCORE, 2 POINT
+        cmp     w21, #WT_POINT
+        cinc    w10, w10, eq
         STQ     w10, w_mode
         STQ     wzr, w_nmarks
         mov     x25, #W_SCORE_FIXED
@@ -1619,7 +1631,14 @@ worker_main:
         STQ     wzr, w_flags
         STQ     wzr, w_exit
         mov     x0, x26
+        LDQ     w10, w_mode
+        cmp     w10, #2
+        b.eq    18f
         bl      run_score
+        cbz     x0, .Lw_done
+        b       .Lw_err
+18:
+        bl      run_point
         cbz     x0, .Lw_done
         // fall through: request rejected
 
@@ -2127,6 +2146,224 @@ run_score:
         ret
         .size run_score, . - run_score
 
+
+// ----------------------------------------------------------------------------
+// uint64 run_point(uint64 n_tokens in x0) -> x0 = 0 (ran, DONE fields
+// stored) or a WE_* code (nothing ran).
+// POINT: the shared prefix once from KV position 0, then per GROUP its
+// tokens after the prefix; after every token that a MARK follows, the
+// final-norm hidden vector goes out in a HIDDEN frame. No LM head, no logits.
+// Marks: GROUP (MARK+) (GROUP (MARK+))*; every MARK has at least one token
+// since the marker before it, and a group's last token carries a MARK.
+// x19 = marks, x20 = n_marks, x21 = pos, x22 = prompt buffer, x23 = n_tokens,
+// x24 = g_ctx, x25 = mark index, x26 = prefix length, x27 = token index,
+// x28 = token offset of the mark
+// ----------------------------------------------------------------------------
+        .type run_point, %function
+run_point:
+        stp     x29, x30, [sp, #-96]!
+        mov     x29, sp
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        stp     x25, x26, [sp, #64]
+        stp     x27, x28, [sp, #80]
+        mov     x23, x0
+        ADDR    x24, g_ctx
+        ADDR    x19, w_marks
+        LDQ     w20, w_nmarks
+        ldr     x22, [x24, #CTX_BUF_PROMPT]
+
+        mov     w0, #WE_FIELD                   // a HIDDEN frame must fit
+        ldr     x10, [x24, #CTX_DIM]
+        lsl     x10, x10, #2
+        add     x10, x10, #16
+        cmp     x10, #W_MAX_PAYLOAD
+        b.hi    .Lrp_ret
+        mov     w0, #WE_SEGMENT
+        cmp     x20, #2
+        b.lo    .Lrp_ret
+        ldr     w10, [x19]
+        cmp     w10, #SEG_GROUP
+        b.ne    .Lrp_ret
+        ldr     w26, [x19, #4]                  // prefix length
+        mov     w0, #WE_PROMPT_LEN              // the prefix leaves room for a token
+        ldr     x16, [x24, #CTX_MAX_SEQ]
+        cmp     x26, x16
+        b.hs    .Lrp_ret
+        mov     x25, #0
+        mov     x12, x26                        // token offset of the marker before
+        mov     x13, x26                        // token offset of the group
+        mov     w14, #SEG_MARK                  // kind of the marker before
+.Lrp_v:
+        cmp     x25, x20
+        b.hs    .Lrp_v_done
+        add     x9, x19, x25, lsl #3
+        ldp     w10, w11, [x9]                  // kind, token offset
+        mov     w0, #WE_SEGMENT
+        cmp     w10, #SEG_GROUP
+        b.ne    1f
+        cmp     w14, #SEG_MARK                  // the group before ended with a MARK
+        b.ne    .Lrp_ret
+        cmp     x11, x12                        // and has no token after it
+        b.ne    .Lrp_ret
+        mov     x13, x11
+        b       2f
+1:
+        cmp     x11, x12                        // a MARK reports a token of its own
+        b.ls    .Lrp_ret
+        mov     w0, #WE_PROMPT_LEN              // prefix + the group's tokens fit
+        sub     x15, x11, x13
+        add     x15, x15, x26
+        cmp     x15, x16
+        b.hi    .Lrp_ret
+2:
+        mov     x12, x11
+        mov     w14, w10
+        add     x25, x25, #1
+        b       .Lrp_v
+.Lrp_v_done:
+        mov     w0, #WE_SEGMENT
+        cmp     w14, #SEG_MARK
+        b.ne    .Lrp_ret
+        cmp     x12, x23                        // no token after the last MARK
+        b.ne    .Lrp_ret
+        // DeltaNet layers: room for the copies of the recurrent state
+        ldr     x10, [x24, #CTX_DN_ZERO_BYTES]
+        cbz     x10, 1f
+        LDQ     x11, w_snap
+        cbnz    x11, 1f
+        lsl     x0, x10, #1
+        bl      sys_mmap_anon
+        mov     x10, x0
+        mov     w0, #WE_NOMEM
+        tbnz    x10, #63, .Lrp_ret
+        STQ     x10, w_snap
+1:
+        bl      sys_clock_ns
+        STQ     x0, tm_prefill_start
+        STQ     x0, tm_prefill_end
+        STQ     x0, tm_decode_start
+        STQ     xzr, w_n_prompt
+        STQ     xzr, w_n_gen
+        mov     w10, #-1
+        STQ     w10, rs_gidx
+
+        mov     x27, #0                         // ---- shared prefix ----
+.Lrp_pfx:
+        cmp     x27, x26
+        b.hs    .Lrp_pfx_done
+        ldr     w0, [x22, x27, lsl #2]
+        mov     x1, x27
+        mov     x2, #0
+        bl      rs_forward
+        cbnz    x0, .Lrp_cancel
+        add     x27, x27, #1
+        b       .Lrp_pfx
+.Lrp_pfx_done:
+        bl      sys_clock_ns
+        STQ     x0, tm_prefill_end
+        STQ     x0, tm_decode_start
+        mov     x0, #0
+        mov     x1, #0
+        bl      rs_state_copy
+
+        mov     x25, #0
+.Lrp_m:
+        cmp     x25, x20
+        b.hs    .Lrp_finish_ok
+        add     x9, x19, x25, lsl #3
+        ldp     w10, w28, [x9]                  // kind, token offset
+        cmp     w10, #SEG_GROUP
+        b.ne    .Lrp_mark
+        // ---- group: back to the end of the prefix ----
+        LDQ     w10, rs_gidx
+        add     w10, w10, #1
+        STQ     w10, rs_gidx
+        STQ     wzr, rs_cidx
+        cbz     w10, 1f
+        mov     x0, #0
+        mov     x1, #1
+        bl      rs_state_copy
+1:
+        mov     x21, x26
+        mov     x27, x28
+        b       .Lrp_m_next
+        // ---- mark: the tokens up to it; the last one through the final norm ----
+.Lrp_mark:
+        cmp     x27, x28
+        b.hs    2f
+        add     x10, x27, #1
+        cmp     x10, x28
+        cset    x2, eq
+        lsl     x2, x2, #1
+        ldr     w0, [x22, x27, lsl #2]
+        mov     x1, x21
+        bl      rs_forward
+        cbnz    x0, .Lrp_cancel
+        add     x27, x27, #1
+        add     x21, x21, #1
+        b       .Lrp_mark
+2:
+        // HIDDEN {u32 group, u32 mark, u32 dim, u32 position, dim x f32}
+        ADDR    x12, w_tx
+        ldr     x11, [x24, #CTX_DIM]
+        lsl     x13, x11, #2
+        add     w10, w13, #16
+        str     w10, [x12]
+        mov     w10, #(W_VERSION | (WT_HIDDEN << 8))
+        str     w10, [x12, #4]
+        LDQ     w10, rs_gidx
+        str     w10, [x12, #8]
+        LDQ     w10, rs_cidx
+        str     w10, [x12, #12]
+        add     w10, w10, #1
+        STQ     w10, rs_cidx
+        str     w11, [x12, #16]
+        sub     x10, x21, #1
+        str     w10, [x12, #20]
+        mov     x0, #1
+        mov     x1, x12
+        mov     x2, #24
+        bl      sys_write_all
+        cbnz    x0, w_write_failed
+        mov     x0, #1
+        ldr     x1, [x24, #CTX_BUF_X]
+        ldr     x2, [x24, #CTX_DIM]
+        lsl     x2, x2, #2
+        bl      sys_write_all
+        cbnz    x0, w_write_failed
+        LDQ     x10, w_n_gen
+        add     x10, x10, #1
+        STQ     x10, w_n_gen
+.Lrp_m_next:
+        add     x25, x25, #1
+        b       .Lrp_m
+
+.Lrp_cancel:                                    // w_stop is set
+        LDQ     w10, w_flags
+        orr     w10, w10, #WD_KV_DISCARDED
+        STQ     w10, w_flags
+        b       .Lrp_finish
+.Lrp_finish_ok:
+        mov     w10, #WS_POINTED
+        STQ     w10, w_stop
+.Lrp_finish:
+        bl      sys_clock_ns
+        STQ     x0, tm_decode_end
+        STQ     xzr, w_pos
+        STQ     xzr, g_chat_pos
+        mov     x0, #0
+.Lrp_ret:
+        ldp     x19, x20, [sp, #16]
+        ldp     x21, x22, [sp, #32]
+        ldp     x23, x24, [sp, #48]
+        ldp     x25, x26, [sp, #64]
+        ldp     x27, x28, [sp, #80]
+        ldp     x29, x30, [sp], #96
+        ret
+        .size run_point, . - run_point
+
 // uint64 rs_forward(token in w0, pos in x1, compute_logits in x2) -> x0 = 1
 // when a CANCEL (or the end of stdin) arrived instead; counts the pass.
         .type rs_forward, %function
@@ -2497,7 +2734,7 @@ w_pos:            .skip 8
 w_stop:           .skip 4
 w_flags:          .skip 4
 w_exit:           .skip 4
-w_mode:           .skip 4                       // 0 GENERATE, 1 SCORE
+w_mode:           .skip 4                       // 0 GENERATE, 1 SCORE, 2 POINT
 w_nmarks:         .skip 4
 w_nbias:          .skip 4
 w_lp_on:          .skip 4                       // 0, or top_n + 1 of the running GENERATE

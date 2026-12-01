@@ -961,7 +961,8 @@ model_free:
 // ----------------------------------------------------------------------------
 // void transformer_forward(uint32 token_id, uint64 pos, int compute_logits)
 // x0 = token_id (used as a full 64-bit index, as x86 `imul rdi, rdx`),
-// x1 = pos, x2 = compute_logits (0 during non-final prefill)
+// x1 = pos, x2 = compute_logits (0 during non-final prefill; 2 = stop after
+// the final RMSNorm, leaving the normed vector in buf_x)
 // x19 = g_ctx, x20 = token_id, x27 = this layer's CTX_LAYER_TAB entry.
 // ----------------------------------------------------------------------------
         .equ    TF_POS,    96           // pos
@@ -1291,6 +1292,12 @@ transformer_forward:
         ldr     x3, [x19, #CTX_DIM]
         ldr     s0, [x19, #CTX_RMS_EPS]
         bl      rmsnorm_avx2
+
+        // compute_logits = 2: the caller reads the final-norm vector in
+        // buf_x (worker POINT request); no LM head
+        ldr     x9, [sp, #TF_CL]
+        cmp     x9, #2
+        b.eq    .Ltf_done
 
         ldr     w0, [x19, #CTX_Q4_EMBED]        // LM head uses the embedding weight type
         bl      matmul_set_wq4

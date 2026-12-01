@@ -2055,9 +2055,9 @@ All integers little-endian. Every frame is an 8-byte header plus payload:
 | 6 | u16 | reserved, 0 |
 
 Front end -> engine: `0x01` GENERATE, `0x02` CANCEL (empty payload),
-`0x03` SCORE.
+`0x03` SCORE, `0x04` POINT.
 Engine -> front end: `0x81` READY, `0x82` TOKEN, `0x83` DONE, `0x84` ERROR,
-`0x85` SCORED, `0x86` LOGPROBS.
+`0x85` SCORED, `0x86` LOGPROBS, `0x87` HIDDEN.
 
 **READY** (sent once after the model is loaded and the pool started;
 36 bytes): u32 protocol version, vocab size, context length (`max_seq`
@@ -2175,11 +2175,57 @@ The KV cache is left empty: the next GENERATE starts a new conversation
 with or without RESET. CANCEL (polled before every pass) ends it with stop
 reason 4 and DONE flag bit 1; a SCORE never continues a conversation.
 
+**POINT** asks for hidden vectors instead of text or scores: the residual
+stream after the last layer and the final RMSNorm (what the LM head would
+read), at marked tokens. It is what a decision head outside the engine
+needs (`server/systemone.go`: Kev's pointer head). Payload as SCORE: u32
+flags (only THINK, for CHAT segments), u32 n_segments (1..4096), u64 0,
+then segments. The
+structure uses GROUP and a third marker kind, 6 MARK (n = 0, no data):
+
+    prefix segments                      shared by every group (may be empty)
+    GROUP (kind 4)
+      segments (at least one token)  MARK (kind 6)    the vector of the token before the MARK
+      segments (at least one token)  MARK
+      ...
+    GROUP ...
+
+Rules (error 6 otherwise): at least one group; every MARK has at least one
+token since the marker before it, so no token is reported twice and no group
+is empty; a group ends with a MARK (no tokens after its last one); no CAND
+marker; at most 1024 GROUP and MARK markers together. Error 8: the prefix as long
+as the context, or prefix + a group's tokens longer than it. Error 5: flags,
+the reserved field, or a model whose vector does not fit a frame (`dim * 4 +
+16 > 65536`). Errors 7, 8 (prompt buffer) and 12 as for SCORE. Token ids up
+to the vocabulary size are accepted (nothing is sampled).
+
+The engine runs the prefix once from KV position 0, then per group its
+tokens after the prefix, one pass per token: `prefix + all group tokens`
+passes in all. The LM head never runs. A pass at a marked token ends with
+the final RMSNorm (`transformer_forward` with `compute_logits = 2`: the
+normed vector stays in the residual buffer); every other pass stops after
+the last layer. Going back to the end of the prefix is as for SCORE: free
+for attention layers, and one copy of the DeltaNet state and conv history,
+taken after the prefix and copied back before every group but the first.
+The vector at a token depends only on the tokens before it in its row, so
+it is the same whether or not earlier tokens carry a MARK, and whether the
+group stands alone or among others (`worker_test.py`, group `point`).
+
+**HIDDEN** (16 + 4 * dim bytes, one per MARK, in request order, sent as
+soon as its pass is done): u32 group, u32 mark (within the group), u32 dim,
+u32 position of the token in its row (prefix length + tokens of the group
+before it), then dim float32. A POINT ends with DONE: stop reason 7,
+"prompt tokens" = forward passes run, "generated tokens" = HIDDEN frames,
+prefill time = the prefix, decode time = everything after it, KV position 0;
+the KV cache is left empty, as after a SCORE. CANCEL ends it with stop
+reason 4 and DONE flag bit 1. The exact A64 build and the x86 build send the
+same bytes (`make test-point-cross`).
+
 **DONE** (40 bytes, ends every request that started generating):
 
 | off | type | field |
 |---|---|---|
-| 0 | u32 | stop reason: 1 EOS, 2 max_tokens, 3 context full, 4 cancelled, 5 error, 6 scored (SCORE) |
+| 0 | u32 | stop reason: 1 EOS, 2 max_tokens, 3 context full, 4 cancelled, 5 error, 6 scored (SCORE), 7 vectors sent (POINT) |
 | 4 | u32 | flags: bit 0 KV cache was reset before prefill (context full), bit 1 KV cache discarded (cancel during prefill) |
 | 8 | u32 | prompt tokens processed |
 | 12 | u32 | generated tokens (= number of TOKEN frames) |
@@ -2221,6 +2267,11 @@ exits 0 (`tp_shutdown`, `model_free`). A write error on stdout exits 5.
 - SCORE: the segment loop of GENERATE also records the GROUP / CAND markers
   with the token offset they stand at (`w_marks`); `run_score` checks the
   structure and runs it (`rs_forward`, `rs_prep`, `rs_lp`, `rs_state_copy`).
+  POINT: the same segment loop and marker list (`w_mode` 2, MARK in place
+  of CAND); `run_point` checks the structure, runs the passes through
+  `rs_forward` and writes each HIDDEN frame as two writes (24 bytes of
+  header and fields from `w_tx`, then the vector straight from the
+  residual buffer).
   LOGPROBS: `w_emit_logprobs`, which finds the top ids with `argmax_f32`,
   masking each found id with -inf and putting the logits back afterwards.
   BIAS: applied at the top of `pick_next_token` from the entries where they
@@ -2250,7 +2301,16 @@ exits 0 (`tp_shutdown`, `model_free`). A write error on stdout exits 5.
   the same bytes on a second run, alone or among other groups, at one
   thread, and after a GENERATE; text candidates; bias against a reference
   with the bias added; every error; cancel and EOF during a SCORE; the fuzz
-  pass mutates SCORE frames too. With `--arch qwen35` the same groups run on
+  pass mutates SCORE and POINT frames too. Group `point`: the LM head is
+  applied in Python to every HIDDEN vector (the embedding rows read from the
+  model file, the vector quantized per block of 32 as the engines do) and
+  must give the CLI's `--dump-all-logits` values for the same token row at
+  eight probe ids (tolerance 1e-4 of the logit range); one group, three
+  groups over one prefix, no prefix; positions and pass counts; the same
+  bytes for a group alone or among others, with or without earlier marks, on
+  a second run, at one thread, after a GENERATE and after a SCORE; text
+  segments; every error; the context exactly full; 1023 markers; cancel and
+  EOF during a POINT. With `--arch qwen35` the same groups run on
   the DeltaNet fixtures, which is what tests the state copies.
 
 ## Streaming loader (`aarch64/loader.s`)

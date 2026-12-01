@@ -31,16 +31,18 @@ default rel
 %define WT_GENERATE         0x01        ; front end -> engine
 %define WT_CANCEL           0x02
 %define WT_SCORE            0x03
+%define WT_POINT            0x04
 %define WT_READY            0x81        ; engine -> front end
 %define WT_TOKEN            0x82
 %define WT_DONE             0x83
 %define WT_ERROR            0x84
 %define WT_SCORED           0x85
 %define WT_LOGPROBS         0x86
+%define WT_HIDDEN           0x87
 %define W_MAX_TOP           20          ; top_logprobs of a GENERATE
 %define W_MAX_BIAS          1024        ; logit bias entries of a GENERATE
 %define W_LP_BYTES          255         ; longest token text in a LOGPROBS frame
-%define W_SCORE_FIXED       16          ; fixed part of a SCORE payload
+%define W_SCORE_FIXED       16          ; fixed part of a SCORE or POINT payload
 %define W_MAX_MARKS         1024        ; GROUP + CAND segments of one SCORE
 %define WF_RESET            1           ; GENERATE flags
 %define WF_THINK            2
@@ -52,12 +54,14 @@ default rel
 %define SEG_CHAT            3
 %define SEG_GROUP           4           ; SCORE only: a group starts (no data)
 %define SEG_CAND            5           ; SCORE only: a candidate starts (no data)
+%define SEG_MARK            6           ; POINT only: report the token before it (no data)
 %define WS_EOS              1           ; DONE stop reasons
 %define WS_MAX_TOKENS       2
 %define WS_CTX_FULL         3
 %define WS_CANCELLED        4
 %define WS_ERROR            5
 %define WS_SCORED           6
+%define WS_POINTED          7
 %define WD_CTX_RESET        1           ; DONE flags
 %define WD_KV_DISCARDED     2
 %define WE_FRAME            1           ; ERROR codes (index into w_err_tab)
@@ -837,7 +841,11 @@ worker_main:
     jnz     .err                        ; CANCEL carries no payload
     jmp     .loop                       ; idle: nothing to cancel
 .not_cancel:
+    mov     dword [rel w_mode], 1       ; 1 SCORE, 2 POINT: same fixed part and segment list
     cmp     ecx, WT_SCORE
+    je      .score
+    mov     dword [rel w_mode], 2
+    cmp     ecx, WT_POINT
     je      .score
     mov     edi, WE_TYPE
     cmp     ecx, WT_GENERATE
@@ -986,10 +994,15 @@ worker_main:
     jmp     .seg_next
     ; SCORE: GROUP / CAND markers, kept with the token offset they stand at
 .seg_mark:
-    cmp     dword [rel w_mode], 0
-    je      .err
-    cmp     ecx, SEG_CAND
-    ja      .err
+    mov     eax, [rel w_mode]
+    test    eax, eax
+    jz      .err
+    cmp     ecx, SEG_GROUP              ; GROUP: both; CAND: SCORE; MARK: POINT
+    je      .seg_mark_ok
+    add     eax, SEG_CAND - 1
+    cmp     ecx, eax
+    jne     .err
+.seg_mark_ok:
     test    edx, edx
     jnz     .err
     mov     eax, [rel w_nmarks]
@@ -1141,7 +1154,6 @@ worker_main:
     jz      .err
     cmp     r15d, W_MAX_SEGMENTS
     ja      .err
-    mov     dword [rel w_mode], 1
     mov     dword [rel w_nmarks], 0
     mov     r13d, W_SCORE_FIXED
     xor     r14d, r14d
@@ -1151,7 +1163,13 @@ worker_main:
     mov     dword [rel w_flags], 0
     mov     dword [rel w_exit], 0
     mov     rdi, r14
+    cmp     dword [rel w_mode], 2
+    je      .point_run
     call    run_score
+    jmp     .score_ran
+.point_run:
+    call    run_point
+.score_ran:
     test    eax, eax
     jz      .w_done
     mov     edi, eax
@@ -2178,6 +2196,222 @@ run_score:
     pop     rbx
     ret
 
+
+; ----------------------------------------------------------------------------
+; uint64 run_point(uint64 n_tokens in rdi) -> eax = 0 (ran, DONE fields
+; stored) or a WE_* code (nothing ran).
+; POINT: the shared prefix once from KV position 0, then per GROUP its
+; tokens after the prefix; after every token that a MARK follows, the
+; final-norm hidden vector goes out in a HIDDEN frame. No LM head, no logits.
+; Marks: GROUP (MARK+) (GROUP (MARK+))*; every MARK has at least one token
+; since the marker before it, and a group's last token carries a MARK.
+; Same checks and passes, in the same order, as aarch64/main.s.
+; rbx = mark index, rbp = g_ctx, r12 = n_tokens, r13 = pos, r14 = prompt
+; buffer, r15 = token index
+; ----------------------------------------------------------------------------
+run_point:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 8                      ; 6 pushes + 8 + ret(8) = 64 -> 16B aligned
+    mov     r12, rdi
+    lea     rbp, [rel g_ctx]
+    mov     r14, [rbp + CTX_BUF_PROMPT]
+    lea     r8, [rel w_marks]
+    mov     r9d, [rel w_nmarks]
+
+    mov     eax, WE_FIELD               ; a HIDDEN frame must fit
+    mov     rcx, [rbp + CTX_DIM]
+    lea     rcx, [rcx*4 + 16]
+    cmp     rcx, W_MAX_PAYLOAD
+    ja      .ret
+    mov     eax, WE_SEGMENT
+    cmp     r9, 2
+    jb      .ret
+    cmp     dword [r8], SEG_GROUP
+    jne     .ret
+    mov     r10d, [r8 + 4]              ; prefix length
+    mov     [rel rs_plen], r10
+    mov     eax, WE_PROMPT_LEN          ; the prefix leaves room for a token
+    cmp     r10, [rbp + CTX_MAX_SEQ]
+    jae     .ret
+    xor     ebx, ebx
+    mov     r11, r10                    ; token offset of the marker before
+    mov     r13, r10                    ; token offset of the group
+    mov     edx, SEG_MARK               ; kind of the marker before
+.v:
+    cmp     rbx, r9
+    jae     .v_done
+    mov     ecx, [r8 + rbx*8]           ; kind
+    mov     esi, [r8 + rbx*8 + 4]       ; token offset
+    mov     eax, WE_SEGMENT
+    cmp     ecx, SEG_GROUP
+    jne     .v_mark
+    cmp     edx, SEG_MARK               ; the group before ended with a MARK
+    jne     .ret
+    cmp     rsi, r11                    ; and has no token after it
+    jne     .ret
+    mov     r13, rsi
+    jmp     .v_next
+.v_mark:
+    cmp     rsi, r11                    ; a MARK reports a token of its own
+    jbe     .ret
+    mov     eax, WE_PROMPT_LEN          ; prefix + the group's tokens fit
+    mov     rdi, rsi
+    sub     rdi, r13
+    add     rdi, r10
+    cmp     rdi, [rbp + CTX_MAX_SEQ]
+    ja      .ret
+.v_next:
+    mov     r11, rsi
+    mov     edx, ecx
+    inc     rbx
+    jmp     .v
+.v_done:
+    mov     eax, WE_SEGMENT
+    cmp     edx, SEG_MARK
+    jne     .ret
+    cmp     r11, r12                    ; no token after the last MARK
+    jne     .ret
+%ifdef QWEN35
+    ; DeltaNet layers: room for the copies of the recurrent state
+    mov     rdi, [rbp + CTX_DN_ZERO_BYTES]
+    test    rdi, rdi
+    jz      .snap_ok
+    cmp     qword [rel w_snap], 0
+    jne     .snap_ok
+    shl     rdi, 1
+    call    sys_mmap_anon
+    mov     rcx, rax
+    mov     eax, WE_NOMEM
+    test    rcx, rcx
+    js      .ret
+    mov     [rel w_snap], rcx
+.snap_ok:
+%endif
+    call    sys_clock_ns
+    mov     [rel tm_prefill_start], rax
+    mov     [rel tm_prefill_end], rax
+    mov     [rel tm_decode_start], rax
+    mov     qword [rel w_n_prompt], 0
+    mov     qword [rel w_n_gen], 0
+    mov     dword [rel rs_gidx], -1
+
+    xor     r15d, r15d                  ; ---- shared prefix ----
+.pfx:
+    cmp     r15, [rel rs_plen]
+    jae     .pfx_done
+    mov     edi, [r14 + r15*4]
+    mov     rsi, r15
+    xor     edx, edx
+    call    rs_forward
+    test    eax, eax
+    jnz     .cancel
+    inc     r15
+    jmp     .pfx
+.pfx_done:
+    call    sys_clock_ns
+    mov     [rel tm_prefill_end], rax
+    mov     [rel tm_decode_start], rax
+    xor     edi, edi
+    xor     esi, esi
+    call    rs_state_copy
+
+    xor     ebx, ebx
+.m:
+    cmp     ebx, [rel w_nmarks]
+    jae     .finish_ok
+    lea     r8, [rel w_marks]
+    mov     ecx, [r8 + rbx*8]           ; kind
+    mov     eax, [r8 + rbx*8 + 4]       ; token offset
+    mov     [rel rs_end], rax
+    cmp     ecx, SEG_GROUP
+    jne     .mark
+    ; ---- group: back to the end of the prefix ----
+    inc     dword [rel rs_gidx]
+    mov     dword [rel rs_cidx], 0
+    cmp     dword [rel rs_gidx], 0
+    je      .g_first
+    xor     edi, edi
+    mov     esi, 1
+    call    rs_state_copy
+.g_first:
+    mov     r13, [rel rs_plen]
+    mov     r15, [rel rs_end]
+    jmp     .m_next
+    ; ---- mark: the tokens up to it; the last one through the final norm ----
+.mark:
+    cmp     r15, [rel rs_end]
+    jae     .send
+    lea     rax, [r15 + 1]
+    xor     edx, edx
+    cmp     rax, [rel rs_end]
+    sete    dl
+    shl     edx, 1
+    mov     edi, [r14 + r15*4]
+    mov     rsi, r13
+    call    rs_forward
+    test    eax, eax
+    jnz     .cancel
+    inc     r15
+    inc     r13
+    jmp     .mark
+.send:
+    ; HIDDEN {u32 group, u32 mark, u32 dim, u32 position, dim x f32}
+    lea     rsi, [rel w_tx]
+    mov     rcx, [rbp + CTX_DIM]
+    lea     eax, [rcx*4 + 16]
+    mov     [rsi], eax
+    mov     dword [rsi + 4], W_VERSION | (WT_HIDDEN << 8)
+    mov     eax, [rel rs_gidx]
+    mov     [rsi + 8], eax
+    mov     eax, [rel rs_cidx]
+    mov     [rsi + 12], eax
+    inc     dword [rel rs_cidx]
+    mov     [rsi + 16], ecx
+    lea     rax, [r13 - 1]
+    mov     [rsi + 20], eax
+    mov     edi, 1
+    mov     edx, 24
+    call    sys_write_all
+    test    rax, rax
+    jnz     w_write_failed
+    mov     edi, 1
+    mov     rsi, [rbp + CTX_BUF_X]
+    mov     rdx, [rbp + CTX_DIM]
+    shl     rdx, 2
+    call    sys_write_all
+    test    rax, rax
+    jnz     w_write_failed
+    inc     qword [rel w_n_gen]
+.m_next:
+    inc     ebx
+    jmp     .m
+
+.cancel:                                ; w_stop is set
+    or      dword [rel w_flags], WD_KV_DISCARDED
+    jmp     .finish
+.finish_ok:
+    mov     dword [rel w_stop], WS_POINTED
+.finish:
+    call    sys_clock_ns
+    mov     [rel tm_decode_end], rax
+    mov     qword [rel w_pos], 0
+    mov     qword [rel g_chat_pos], 0
+    xor     eax, eax
+.ret:
+    add     rsp, 8
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
 ; uint64 rs_forward(token in edi, pos in rsi, compute_logits in edx) -> eax = 1
 ; when a CANCEL (or the end of stdin) arrived instead; counts the pass.
 rs_forward:
@@ -2508,7 +2742,7 @@ w_pos:            resq 1
 w_stop:           resd 1
 w_flags:          resd 1
 w_exit:           resd 1
-w_mode:           resd 1                ; 0 GENERATE, 1 SCORE
+w_mode:           resd 1                ; 0 GENERATE, 1 SCORE, 2 POINT
 w_nmarks:         resd 1
 w_nbias:          resd 1
 w_lp_on:          resd 1                ; 0, or top_n + 1 of the running GENERATE
