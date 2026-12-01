@@ -1,8 +1,25 @@
 # llm.asm for ARM64 and x86-64
 
-**Qwen3 inference in pure assembly, for AWS Graviton, Apple silicon and x86-64.** No libc, no runtime dependencies, one static binary of about 45 KB on ARM64. With each engine at its best thread count it decodes faster than llama.cpp on Graviton2 to Graviton4 for every model and weight format measured. On Graviton5, against llama.cpp with interleaved memory, it is faster for Qwen3 with 4-bit weights and for Qwen3-0.6B and 1.7B with 8-bit weights, and 7% behind for Qwen3-4B with 8-bit weights.
+**An LLM server with as little underneath it as you choose.** The goal is a trusted inference appliance that serves an OpenAI-compatible API on AWS, Azure or Google Cloud, CPU only, in two forms:
 
-This is the ARM64 home of llm.asm: a pure A64-assembly port of the Qwen3 inference engine from [alesha-pro/llm.asm](https://github.com/alesha-pro/llm.asm), together with the original x86-64 engine, an OpenAI-compatible HTTP server for both, and container images for both architectures under one tag.
+- **A container:** the assembly engine behind a small Go server, one multi-arch image for ARM64 and x86-64. Runs anywhere containers run, with TLS and a bearer token built in.
+- **A bare-metal image:** the same engine with no operating system at all. One ARM64 UEFI image holding the engine, a network driver and an HTTP server, all in assembly.
+
+Either way the engine is one static binary of about 45 KB with no libc and no runtime dependencies, small enough to read end to end.
+
+Why go all the way to no OS:
+
+- **Nothing to patch.** No kernel, no libc, no container runtime, no packages.
+- **Starts fast.** On a c7g.xlarge, launch to first completion took [15.5 s](docs/BAREMETAL.md), against 50.0 s for the same engine on Linux.
+- **Costs nothing in speed.** 98.4 tokens/s on bare metal against 97.0 on Linux, same instance.
+
+What's in the repo:
+
+- The engine: Qwen3 and Qwen3.5 inference in pure A64 assembly, ported from [alesha-pro/llm.asm](https://github.com/alesha-pro/llm.asm), plus the original x86-64 engine. Reads `.asmbin` and stock GGUF files.
+- The bare-metal image: UEFI boot, drivers for the AWS, Azure and Google network cards, its own TCP and HTTP ([docs/BAREMETAL.md](docs/BAREMETAL.md)).
+- For when you do want Linux: an OpenAI-compatible Go server ([server/](server/README.md)) and multi-arch container images.
+
+Status: early. Real models run on all three clouds and match the Linux engine's output. Nothing here has had a security review. The bare-metal image speaks plain HTTP with a bearer token, so keep it on a private network behind a load balancer.
 
 [Quick start](#quick-start) · [Performance](#performance) · [Models](#models) · [Benchmarks](docs/BENCHMARKS.md) · [Usage](docs/USAGE.md) · [Testing](docs/TESTING.md) · [Verification](docs/VERIFICATION.md) · [Design](aarch64/DESIGN.md) · [MIT License](LICENSE)
 
