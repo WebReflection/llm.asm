@@ -30,21 +30,28 @@ default rel
 %define W_REQ_FIXED         32          ; fixed part of a GENERATE payload
 %define WT_GENERATE         0x01        ; front end -> engine
 %define WT_CANCEL           0x02
+%define WT_SCORE            0x03
 %define WT_READY            0x81        ; engine -> front end
 %define WT_TOKEN            0x82
 %define WT_DONE             0x83
 %define WT_ERROR            0x84
+%define WT_SCORED           0x85
+%define W_SCORE_FIXED       16          ; fixed part of a SCORE payload
+%define W_MAX_MARKS         1024        ; GROUP + CAND segments of one SCORE
 %define WF_RESET            1           ; GENERATE flags
 %define WF_THINK            2
 %define WF_SEED             4
 %define SEG_TOKENS          1           ; segment kinds
 %define SEG_TEXT            2
 %define SEG_CHAT            3
+%define SEG_GROUP           4           ; SCORE only: a group starts (no data)
+%define SEG_CAND            5           ; SCORE only: a candidate starts (no data)
 %define WS_EOS              1           ; DONE stop reasons
 %define WS_MAX_TOKENS       2
 %define WS_CTX_FULL         3
 %define WS_CANCELLED        4
 %define WS_ERROR            5
+%define WS_SCORED           6
 %define WD_CTX_RESET        1           ; DONE flags
 %define WD_KV_DISCARDED     2
 %define WE_FRAME            1           ; ERROR codes (index into w_err_tab)
@@ -58,6 +65,12 @@ default rel
 %define WE_EMPTY            9
 %define WE_PROTOCOL         10
 %define WE_TRUNCATED        11
+%define WE_NOMEM            12
+%ifdef QWEN35
+%define CTX_SCORE_N         CTX_SAMPLE_N    ; ids the engine can generate
+%else
+%define CTX_SCORE_N         CTX_VOCAB_SIZE
+%endif
 %define EXIT_WORKER         5           ; exit code after a fatal protocol error
 
 extern g_ctx
@@ -75,6 +88,9 @@ extern write_u64
 extern write_f64_2dp
 
 extern argmax_f32
+extern softmax_avx2
+extern log_f64
+extern sys_mmap_anon
 extern sample_top_p
 extern tp_init
 extern tp_shutdown
@@ -815,9 +831,12 @@ worker_main:
     jnz     .err                        ; CANCEL carries no payload
     jmp     .loop                       ; idle: nothing to cancel
 .not_cancel:
+    cmp     ecx, WT_SCORE
+    je      .score
     mov     edi, WE_TYPE
     cmp     ecx, WT_GENERATE
     jne     .err
+    mov     dword [rel w_mode], 0
 
     ; ---- GENERATE: validate the fixed part ----
     mov     edi, WE_FIELD
@@ -861,6 +880,8 @@ worker_main:
     mov     ecx, [rbx + r13]            ; kind
     mov     edx, [rbx + r13 + 4]        ; count (tokens) or length (bytes)
     mov     r13, rax                    ; -> segment data
+    cmp     ecx, SEG_GROUP
+    jae     .seg_mark
     cmp     rdx, W_MAX_PAYLOAD
     ja      .err
     cmp     ecx, SEG_TOKENS
@@ -949,6 +970,23 @@ worker_main:
     and     r8d, WF_THINK
     call    tok_build_chat_prompt
     add     r14, rax
+    jmp     .seg_next
+    ; SCORE: GROUP / CAND markers, kept with the token offset they stand at
+.seg_mark:
+    cmp     dword [rel w_mode], 0
+    je      .err
+    cmp     ecx, SEG_CAND
+    ja      .err
+    test    edx, edx
+    jnz     .err
+    mov     eax, [rel w_nmarks]
+    cmp     eax, W_MAX_MARKS
+    jae     .err
+    lea     rsi, [rel w_marks]
+    mov     [rsi + rax*8], ecx
+    mov     [rsi + rax*8 + 4], r14d
+    inc     eax
+    mov     [rel w_nmarks], eax
 .seg_next:
     dec     r15
     jmp     .seg
@@ -956,6 +994,8 @@ worker_main:
     mov     edi, WE_SEGMENT
     cmp     r13, r12                    ; no trailing bytes
     jne     .err
+    cmp     dword [rel w_mode], 0
+    jne     .score_run
     mov     edi, WE_EMPTY
     test    r14, r14
     jz      .err
@@ -988,6 +1028,7 @@ worker_main:
     mov     dword [rel w_exit], 0
     mov     rdi, r14
     call    run_tokens
+.w_done:
 
     ; DONE: {u32 stop, flags, n_prompt, n_gen, u64 prefill_ns, decode_ns,
     ;        u32 ctx_pos, max_seq}
@@ -1020,6 +1061,40 @@ worker_main:
     je      _start.shutdown             ; stdin closed during generation
     mov     edi, WE_PROTOCOL
     jmp     .fatal
+
+    ; ---- SCORE: {u32 flags (THINK only), u32 n_segments, u64 0}, then
+    ; segments: the shared prefix, then per group a GROUP marker, the group's
+    ; own prompt tokens, and per candidate a CAND marker and its tokens ----
+.score:
+    mov     edi, WE_FIELD
+    cmp     r12d, W_SCORE_FIXED
+    jb      .err
+    lea     rbx, [rel w_rx]
+    test    dword [rbx], ~WF_THINK
+    jnz     .err
+    cmp     qword [rbx + 8], 0          ; reserved
+    jne     .err
+    mov     edi, WE_SEGMENT
+    mov     r15d, [rbx + 4]             ; n_segments
+    test    r15d, r15d
+    jz      .err
+    cmp     r15d, W_MAX_SEGMENTS
+    ja      .err
+    mov     dword [rel w_mode], 1
+    mov     dword [rel w_nmarks], 0
+    mov     r13d, W_SCORE_FIXED
+    xor     r14d, r14d
+    jmp     .seg
+.score_run:
+    mov     dword [rel w_stop], 0
+    mov     dword [rel w_flags], 0
+    mov     dword [rel w_exit], 0
+    mov     rdi, r14
+    call    run_score
+    test    eax, eax
+    jz      .w_done
+    mov     edi, eax
+    ; fall through: request rejected
 
 .err:                                   ; edi = code; request rejected
     call    w_send_error
@@ -1720,12 +1795,410 @@ w_poll_cancel:
     add     rsp, 40
     ret
 
+; ----------------------------------------------------------------------------
+; uint64 run_score(uint64 n_tokens in rdi) -> eax = 0 (ran, DONE fields
+; stored) or a WE_* code (nothing ran).
+; SCORE: one forward pass per prompt token, no generation. The prompt buffer
+; holds the shared prefix, then per group its own prompt tokens and its
+; candidates' tokens; w_marks says where each starts. Per candidate the
+; log-probabilities of its tokens are summed; a candidate of one token costs
+; no pass of its own. Always starts at KV position 0 and leaves it there.
+; Same arithmetic, in the same order, as aarch64/main.s.
+; rbx = mark index, rbp = g_ctx, r12 = n_tokens, r13 = pos, r14 = prompt
+; buffer, r15 = token index
+; ----------------------------------------------------------------------------
+run_score:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 8                      ; 6 pushes + 8 + ret(8) = 64 -> 16B aligned
+    mov     r12, rdi
+    lea     rbp, [rel g_ctx]
+    mov     r14, [rbp + CTX_BUF_PROMPT]
+    lea     r8, [rel w_marks]
+    mov     r9d, [rel w_nmarks]
+
+    ; ---- validation: GROUP (CAND+) (GROUP (CAND+))* ----
+    mov     eax, WE_SEGMENT
+    cmp     r9, 2
+    jb      .ret
+    cmp     dword [r8], SEG_GROUP
+    jne     .ret
+    mov     r10d, [r8 + 4]              ; prefix length
+    mov     [rel rs_plen], r10
+    xor     ebx, ebx
+    xor     r11d, r11d                  ; prefix + the group's own tokens
+.v:
+    cmp     rbx, r9
+    jae     .v_done
+    mov     ecx, [r8 + rbx*8]           ; kind
+    mov     esi, [r8 + rbx*8 + 4]       ; first token
+    mov     rdx, r12                    ; end of its tokens
+    lea     rdi, [rbx + 1]
+    cmp     rdi, r9
+    jae     .v_end
+    mov     edx, [r8 + rbx*8 + 12]
+.v_end:
+    mov     r15, rdx
+    sub     r15, rsi                    ; token count
+    cmp     ecx, SEG_GROUP
+    jne     .v_cand
+    mov     eax, WE_SEGMENT
+    cmp     rdi, r9                     ; a group needs a candidate
+    jae     .ret
+    cmp     dword [r8 + rbx*8 + 8], SEG_CAND
+    jne     .ret
+    lea     r11, [r10 + r15]
+    test    r15, r15
+    jnz     .v_group_ok
+    test    rbx, rbx                    ; only the first group may add nothing
+    jnz     .ret
+.v_group_ok:
+    mov     eax, WE_EMPTY
+    test    r11, r11
+    jz      .ret
+    mov     eax, WE_PROMPT_LEN
+    cmp     r11, [rbp + CTX_MAX_SEQ]
+    ja      .ret
+    jmp     .v_next
+.v_cand:
+    mov     eax, WE_EMPTY
+    test    r15, r15
+    jz      .ret
+    mov     eax, WE_PROMPT_LEN          ; all but its last token are fed
+    lea     rcx, [r11 + r15 - 1]
+    cmp     rcx, [rbp + CTX_MAX_SEQ]
+    ja      .ret
+    mov     eax, WE_TOKEN               ; ids the engine can generate
+    mov     rcx, [rbp + CTX_SCORE_N]
+.v_tok:
+    cmp     rsi, rdx
+    jae     .v_next
+    mov     edi, [r14 + rsi*4]
+    cmp     rdi, rcx
+    jae     .ret
+    inc     rsi
+    jmp     .v_tok
+.v_next:
+    inc     rbx
+    jmp     .v
+.v_done:
+%ifdef QWEN35
+    ; DeltaNet layers: room for two copies of the recurrent state
+    mov     rdi, [rbp + CTX_DN_ZERO_BYTES]
+    test    rdi, rdi
+    jz      .snap_ok
+    cmp     qword [rel w_snap], 0
+    jne     .snap_ok
+    shl     rdi, 1
+    call    sys_mmap_anon
+    mov     rcx, rax
+    mov     eax, WE_NOMEM
+    test    rcx, rcx
+    js      .ret
+    mov     [rel w_snap], rcx
+.snap_ok:
+%endif
+    call    sys_clock_ns
+    mov     [rel tm_prefill_start], rax
+    mov     [rel tm_prefill_end], rax
+    mov     [rel tm_decode_start], rax
+    mov     qword [rel w_n_prompt], 0
+    mov     qword [rel w_n_gen], 0
+    mov     dword [rel rs_gidx], -1
+
+    ; ---- shared prefix; logits only if the first group adds nothing ----
+    lea     r8, [rel w_marks]
+    mov     eax, [r8 + 4]
+    cmp     eax, [r8 + 12]
+    sete    al
+    movzx   eax, al
+    mov     [rel rs_g0e], eax
+    xor     r15d, r15d
+.pfx:
+    cmp     r15, [rel rs_plen]
+    jae     .pfx_done
+    lea     rax, [r15 + 1]
+    xor     edx, edx
+    cmp     rax, [rel rs_plen]
+    sete    dl
+    and     edx, [rel rs_g0e]
+    mov     edi, [r14 + r15*4]
+    mov     rsi, r15
+    call    rs_forward
+    test    eax, eax
+    jnz     .cancel
+    inc     r15
+    jmp     .pfx
+.pfx_done:
+    call    sys_clock_ns
+    mov     [rel tm_prefill_end], rax
+    mov     [rel tm_decode_start], rax
+    xor     edi, edi
+    xor     esi, esi
+    call    rs_state_copy
+
+    xor     ebx, ebx
+.m:
+    cmp     ebx, [rel w_nmarks]
+    jae     .finish_ok
+    lea     r8, [rel w_marks]
+    mov     ecx, [r8 + rbx*8]           ; kind
+    mov     r15d, [r8 + rbx*8 + 4]      ; first token
+    mov     rdx, r12
+    lea     rax, [rbx + 1]
+    cmp     eax, [rel w_nmarks]
+    jae     .m_end
+    mov     edx, [r8 + rbx*8 + 12]
+.m_end:
+    mov     [rel rs_end], rdx
+    cmp     ecx, SEG_GROUP
+    jne     .cand
+
+    ; ---- group: back to the end of the prefix, then its own tokens ----
+    inc     dword [rel rs_gidx]
+    mov     dword [rel rs_cidx], 0
+    cmp     dword [rel rs_gidx], 0
+    je      .g_tok
+    xor     edi, edi
+    mov     esi, 1
+    call    rs_state_copy
+.g_tok:
+    mov     r13, [rel rs_plen]
+.g_lp:
+    cmp     r15, [rel rs_end]
+    jae     .g_done
+    lea     rax, [r15 + 1]
+    xor     edx, edx
+    cmp     rax, [rel rs_end]
+    sete    dl
+    mov     edi, [r14 + r15*4]
+    mov     rsi, r13
+    call    rs_forward
+    test    eax, eax
+    jnz     .cancel
+    inc     r15
+    inc     r13
+    jmp     .g_lp
+.g_done:
+    mov     [rel rs_gpos], r13
+    call    rs_prep
+    ; first token of every candidate of the group, from these logits
+    lea     r15, [rbx + 1]
+    mov     dword [rel rs_multi], 0     ; candidates of more than one token
+.g_first:
+    cmp     r15d, [rel w_nmarks]
+    jae     .g_first_done
+    lea     r8, [rel w_marks]
+    cmp     dword [r8 + r15*8], SEG_CAND
+    jne     .g_first_done
+    mov     esi, [r8 + r15*8 + 4]
+    mov     rdx, r12
+    lea     rax, [r15 + 1]
+    cmp     eax, [rel w_nmarks]
+    jae     .g_first_end
+    mov     edx, [r8 + r15*8 + 12]
+.g_first_end:
+    sub     rdx, rsi
+    cmp     rdx, 1
+    jbe     .g_first_one
+    inc     dword [rel rs_multi]
+.g_first_one:
+    mov     edi, [r14 + rsi*4]
+    call    rs_lp
+    lea     rax, [rel w_lps]
+    vmovsd  [rax + r15*8], xmm0
+    inc     r15
+    jmp     .g_first
+.g_first_done:
+    cmp     dword [rel rs_multi], 0
+    je      .m_next
+    mov     edi, 1
+    xor     esi, esi
+    call    rs_state_copy
+    jmp     .m_next
+
+    ; ---- candidate: its further tokens, one pass each ----
+.cand:
+    mov     rax, [rel rs_end]
+    sub     rax, r15
+    cmp     rax, 1
+    jbe     .send
+    mov     edi, 1
+    mov     esi, 1
+    call    rs_state_copy
+    mov     r13, [rel rs_gpos]
+.c_lp:
+    lea     rax, [r15 + 1]
+    cmp     rax, [rel rs_end]           ; the last token is not fed
+    jae     .send
+    mov     edi, [r14 + r15*4]
+    mov     rsi, r13
+    mov     edx, 1
+    call    rs_forward
+    test    eax, eax
+    jnz     .cancel
+    inc     r13
+    call    rs_prep
+    inc     r15
+    mov     edi, [r14 + r15*4]
+    call    rs_lp
+    lea     rax, [rel w_lps]
+    vmovsd  xmm1, [rax + rbx*8]
+    vaddsd  xmm1, xmm1, xmm0
+    vmovsd  [rax + rbx*8], xmm1
+    jmp     .c_lp
+.send:
+    ; SCORED {u32 group, u32 candidate, u32 n_tokens, u32 first token, f64 log-probability}
+    lea     r8, [rel w_marks]
+    mov     esi, [r8 + rbx*8 + 4]
+    lea     rcx, [rel w_tx]
+    mov     eax, [rel rs_gidx]
+    mov     [rcx + 8], eax
+    mov     eax, [rel rs_cidx]
+    mov     [rcx + 12], eax
+    inc     dword [rel rs_cidx]
+    mov     rax, [rel rs_end]
+    sub     rax, rsi
+    mov     [rcx + 16], eax
+    mov     eax, [r14 + rsi*4]
+    mov     [rcx + 20], eax
+    lea     rax, [rel w_lps]
+    mov     rax, [rax + rbx*8]
+    mov     [rcx + 24], rax
+    mov     edi, WT_SCORED
+    mov     esi, 24
+    call    w_send_tx
+    inc     qword [rel w_n_gen]
+.m_next:
+    inc     rbx
+    jmp     .m
+
+.cancel:                                ; w_stop is set
+    or      dword [rel w_flags], WD_KV_DISCARDED
+    jmp     .finish
+.finish_ok:
+    mov     dword [rel w_stop], WS_SCORED
+.finish:
+    call    sys_clock_ns
+    mov     [rel tm_decode_end], rax
+    mov     qword [rel w_pos], 0
+    mov     qword [rel g_chat_pos], 0
+    xor     eax, eax
+.ret:
+    add     rsp, 8
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; uint64 rs_forward(token in edi, pos in rsi, compute_logits in edx) -> eax = 1
+; when a CANCEL (or the end of stdin) arrived instead; counts the pass.
+rs_forward:
+    push    rbx
+    push    r12
+    push    r13                         ; 3 pushes + ret(8) = 32 -> 16B aligned
+    mov     ebx, edi
+    mov     r12, rsi
+    mov     r13d, edx
+    call    w_poll_cancel
+    test    eax, eax
+    jnz     .out
+    mov     edi, ebx
+    mov     rsi, r12
+    mov     edx, r13d
+    call    transformer_forward
+    inc     qword [rel w_n_prompt]
+    xor     eax, eax
+.out:
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; void rs_prep(void): from the logits of the last pass, over the ids the
+; engine can generate: rs_lmax = the largest logit, rs_logz = ln of its
+; probability (softmax_avx2 on a copy in the probability buffer), so that
+; ln p(t) = (logit[t] - rs_lmax) + rs_logz.
+rs_prep:
+    push    rbx                         ; 1 push + ret(8) = 16 -> 16B aligned
+    lea     rbx, [rel g_ctx]
+    mov     rsi, [rbx + CTX_BUF_LOGITS]
+    mov     rdi, [rbx + CTX_BUF_PROBS]
+    mov     rcx, [rbx + CTX_SCORE_N]
+    cld
+    rep movsd
+    mov     rdi, [rbx + CTX_BUF_PROBS]
+    mov     rsi, [rbx + CTX_SCORE_N]
+    call    softmax_avx2
+    mov     rdi, [rbx + CTX_BUF_LOGITS]
+    mov     rsi, [rbx + CTX_SCORE_N]
+    call    argmax_f32
+    mov     rcx, [rbx + CTX_BUF_LOGITS]
+    mov     edx, [rcx + rax*4]
+    mov     [rel rs_lmax], edx
+    mov     rcx, [rbx + CTX_BUF_PROBS]
+    vmovss  xmm0, [rcx + rax*4]
+    vcvtss2sd xmm0, xmm0, xmm0
+    call    log_f64
+    vmovsd  [rel rs_logz], xmm0
+    pop     rbx
+    ret
+
+; double rs_lp(token in edi) -> xmm0 = ln p(token), after rs_prep
+rs_lp:
+    lea     rax, [rel g_ctx]
+    mov     rax, [rax + CTX_BUF_LOGITS]
+    mov     edi, edi
+    vmovss  xmm0, [rax + rdi*4]
+    vcvtss2sd xmm0, xmm0, xmm0
+    vmovss  xmm1, [rel rs_lmax]
+    vcvtss2sd xmm1, xmm1, xmm1
+    vsubsd  xmm0, xmm0, xmm1
+    vaddsd  xmm0, xmm0, [rel rs_logz]
+    ret
+
+; void rs_state_copy(slot in edi, restore in esi): the DeltaNet state and conv
+; history to (0) or from (1) copy `slot` of w_snap. Nothing to do for a model
+; without DeltaNet layers: its only state is the KV cache, indexed by position.
+rs_state_copy:
+%ifdef QWEN35
+    lea     rax, [rel g_ctx]
+    mov     rcx, [rax + CTX_DN_ZERO_BYTES]  ; multiple of 64
+    test    rcx, rcx
+    jz      .out
+    mov     rdx, [rax + CTX_BUF_DN_STATE]
+    mov     eax, edi
+    imul    rax, rcx
+    add     rax, [rel w_snap]
+    test    esi, esi
+    jnz     .restore
+    mov     rsi, rdx
+    mov     rdi, rax
+    jmp     .copy
+.restore:
+    mov     rsi, rax
+    mov     rdi, rdx
+.copy:
+    shr     rcx, 3
+    cld
+    rep movsq
+.out:
+%endif
+    ret
+
 section .rodata
 align 8
 d_1e6:          dq 1000000.0
 d_1e9:          dq 1000000000.0
 w_err_tab:
-    dq      w_e0, w_e1, w_e2, w_e3, w_e4, w_e5, w_e6, w_e7, w_e8, w_e9, w_e10, w_e11
+    dq      w_e0, w_e1, w_e2, w_e3, w_e4, w_e5, w_e6, w_e7, w_e8, w_e9, w_e10, w_e11, w_e12
 w_temp_max:     dd 100.0                ; max temperature
 w_one:          dd 1.0
 w_e0:           db "ok", 0
@@ -1740,6 +2213,7 @@ w_e8:           db "prompt too long", 0
 w_e9:           db "empty prompt", 0
 w_e10:          db "unexpected frame during generation", 0
 w_e11:          db "truncated frame", 0
+w_e12:          db "out of memory", 0
 
 
 flg_m:          db "-m", 0
@@ -1857,6 +2331,21 @@ w_pos:            resq 1
 w_stop:           resd 1
 w_flags:          resd 1
 w_exit:           resd 1
+w_mode:           resd 1                ; 0 GENERATE, 1 SCORE
+w_nmarks:         resd 1
+rs_gidx:          resd 1
+rs_cidx:          resd 1
+rs_lmax:          resd 1
+rs_g0e:           resd 1
+rs_multi:         resd 1
+alignb 8
+w_snap:           resq 1                ; 2 x CTX_DN_ZERO_BYTES, mapped at the first SCORE
+rs_plen:          resq 1
+rs_end:           resq 1
+rs_gpos:          resq 1
+rs_logz:          resq 1
+w_marks:          resb W_MAX_MARKS * 8  ; {u32 kind, u32 token offset}
+w_lps:            resb W_MAX_MARKS * 8  ; f64 log-probability per CAND mark
 alignb 16
 w_rx_hdr:         resb 16
 w_tx:             resb 256
