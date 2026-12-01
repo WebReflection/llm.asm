@@ -4,7 +4,7 @@
   quality.py run --gguf M.gguf --text wiki.test.raw --llama-perplexity BIN
                  --fast build/a64/fast/asm-llm [--exact build/a64/exact/asm-llm]
                  --work DIR --out M.json [--ctx 512] [--tokens 20480] [--exact-chunks 8]
-                 [--budget SECONDS] [--threads N] [--run "qemu-aarch64 -cpu max"] [--no-cross-check]
+                 [--budget SECONDS] [--threads N] [--run "qemu-aarch64 -cpu max"] [--cross-chunks 8]
   quality.py report --json results.json --md results.md M1.json M2.json ...
   quality.py score --bin ENGINE --gguf M.gguf --ids 1,2,3,... [--ctx 512]     ln p of every scored token
 
@@ -28,11 +28,11 @@ What `run` does for one model file:
    top-1 agreement, |difference| of ln p of the reference token (mean, 99th
    percentile, largest), KL divergence over the whole vocabulary (mean,
    99th percentile, largest), in both directions.
-4. Unless --no-cross-check: the fast build's logits are written in
-   llama.cpp's format and `llama-perplexity --kl-divergence` compares the
+4. For the first --cross-chunks chunks the fast build's logits are written
+   in llama.cpp's format and `llama-perplexity --kl-divergence` compares the
    llama.cpp model with them; its "Mean KLD" and "Same top p" must agree
-   with the numbers of step 3 (KL(ours || llama.cpp)), which checks this
-   script's arithmetic against llama.cpp's own tool.
+   with this script's numbers for the same chunks (KL(fast || llama.cpp)),
+   which checks this script's arithmetic against llama.cpp's own tool.
 
 The 16-bit steps of F: per position llama.cpp keeps ln p between the largest
 and (largest - 16) in 65535 steps, so a decoded ln p is within 1.3e-4 of the
@@ -271,6 +271,12 @@ def parse_kld_log(text):
         m = re.search(pat, text)
         if m:
             out[key] = float(m.group(1))
+    if "kld_mean" not in out:
+        # under 100 scored tokens the tool prints no summary: the last line of its running table
+        rows = re.findall(r"^\s*\d+\s+[0-9.]+ ±\s*[0-9.]+\s+[-0-9.]+ ±\s*[0-9.]+\s+([-0-9.]+) ±\s*[0-9.]+"
+                          r"\s+[0-9.]+ ±\s*[0-9.]+ %\s+([0-9.]+) ±", text, re.M)
+        if rows:
+            out["kld_mean"], out["same_top"] = float(rows[-1][0]), float(rows[-1][1])
     if "same_top" in out:
         out["same_top"] /= 100.0
     return out
@@ -320,10 +326,12 @@ def cmd_run(a):
 
     # 2. this engine on the same ids; 3. statistics
     sides = {"llama": Side(), "fast": Side(), "exact": Side()}
-    pairs = {"llama/fast": Pair(), "llama/exact": Pair(), "exact/fast": Pair(), "llama/fast@exact": Pair()}
+    pairs = {"llama/fast": Pair(), "llama/exact": Pair(), "exact/fast": Pair(), "llama/fast@exact": Pair(),
+             "llama/fast@cross": Pair()}
     n_exact = min(a.exact_chunks, n) if a.exact else 0
     ours_kld = stem + ".fast.kld"
-    cross = not a.no_cross_check
+    cross = a.cross_chunks > 0
+    n_cross = 0
     done = {"fast": 0, "exact": 0}
     secs_eng = {"fast": 0.0, "exact": 0.0}
     kf = None
@@ -341,7 +349,7 @@ def cmd_run(a):
             secs_eng["fast"] += time.time() - t0
             res["vocab_engine"] = int(raw_f.shape[1])
             rows = raw_f[kld.first:a.ctx - 1]
-            if kf is not None:
+            if kf is not None and i < a.cross_chunks:
                 if raw_f.shape[1] != kld.n_vocab:
                     kf.close()
                     kf, cross = None, False
@@ -351,11 +359,14 @@ def cmd_run(a):
                     if i == 0:
                         write_kld_header(kf, a.ctx, kld.n_vocab, kld.tokens[:n * a.ctx])
                     kf.write(kld_rows(rows).tobytes())
+                    n_cross += 1
             lp_f = log_softmax(rows)
             del raw_f
             sides["fast"].add(lp_f, tgt)
             sides["llama"].add(lp_l, tgt)
             pairs["llama/fast"].add(lp_l, lp_f, tgt, floor_a=fl_l)
+            if i < a.cross_chunks:
+                pairs["llama/fast@cross"].add(lp_l, lp_f, tgt, floor_a=fl_l)
             done["fast"] += 1
             if i < n_exact and used() < 0.75:
                 t0 = time.time()
@@ -387,15 +398,15 @@ def cmd_run(a):
     res["pairs"] = {k: p.result() for k, p in pairs.items()}
 
     # 4. llama.cpp's own comparison, base = the fast build's logits
-    if cross and done["fast"] >= 1 and left() > 0:
+    if cross and n_cross >= 1 and left() > 0:
         cmd = [a.llama_perplexity, "-m", a.gguf, "-c", str(a.ctx), "--kl-divergence-base", ours_kld,
-               "--kl-divergence", "--chunks", str(done["fast"])] + (["-t", str(a.threads)] if a.threads else []) + a.llama_arg
+               "--kl-divergence", "--chunks", str(n_cross)] + (["-t", str(a.threads)] if a.threads else []) + a.llama_arg
         rc, secs = run_llama(cmd, stem + ".cross.log", None if budget == float("inf") else max(left(), 60))
         got = parse_kld_log(open(stem + ".cross.log", errors="replace").read())
-        mine = res["pairs"]["llama/fast"]
-        res["cross_check"] = {"seconds": round(secs, 1), "llama_tool": got, "command": " ".join(cmd[1:]),
-                              "this_script": {"kld_mean": mine.get("kl_ba_mean"), "same_top": mine.get("top1_same"),
-                                              "ppl_base": res["fast"].get("ppl")}}
+        mine = res["pairs"]["llama/fast@cross"]
+        res["cross_check"] = {"chunks": n_cross, "seconds": round(secs, 1), "llama_tool": got,
+                              "command": " ".join(cmd[1:]),
+                              "this_script": {"kld_mean": mine.get("kl_ba_mean"), "same_top": mine.get("top1_same")}}
         if rc != 0 or "kld_mean" not in got:
             res["errors"].append("cross-check: llama-perplexity --kl-divergence %s"
                                  % ("was cut" if rc is None else "failed (%s)" % rc))
@@ -443,13 +454,13 @@ def table(results):
                 fmt(p.get("dlp_abs_max"), ".4f"), fmt(p.get("kl_ab_mean"), ".6f"), fmt(p.get("kl_ab_p99"), ".5f"),
                 fmt(p.get("kl_ab_max"), ".4f")))
     L.append("")
-    L.append("| file | llama.cpp's own comparison: mean KLD, same top | this script: KL(fast, llama.cpp), top-1 same | agree | s llama.cpp / fast / exact | notes |")
-    L.append("|---|---|---|---|---|---|")
+    L.append("| file | chunks | llama.cpp's own comparison: mean KLD, same top | this script, same chunks: KL(fast, llama.cpp), top-1 same | agree | s llama.cpp / fast / exact | notes |")
+    L.append("|---|---|---|---|---|---|---|")
     for r in results:
         c = r.get("cross_check", {})
         g, m = c.get("llama_tool", {}), c.get("this_script", {})
-        L.append("| %s | %s, %s%% | %s, %s%% | %s | %s / %s / %s | %s |" % (
-            r["model"], fmt(g.get("kld_mean"), ".6f"), fmt(100 * g["same_top"] if "same_top" in g else None, ".3f"),
+        L.append("| %s | %s | %s, %s%% | %s, %s%% | %s | %s / %s / %s | %s |" % (
+            r["model"], c.get("chunks", "-"), fmt(g.get("kld_mean"), ".6f"), fmt(100 * g["same_top"] if "same_top" in g else None, ".3f"),
             fmt(m.get("kld_mean"), ".6f"), fmt(100 * m["same_top"] if m.get("same_top") is not None else None, ".3f"),
             {True: "yes", False: "NO"}.get(c.get("agree"), "-"),
             fmt(r.get("llama", {}).get("seconds"), ".0f"), fmt(r.get("fast", {}).get("seconds"), ".0f"),
@@ -500,7 +511,7 @@ def main():
     r.add_argument("--budget", type=float, default=0, help="seconds for this model; 0: no limit")
     r.add_argument("--threads", type=int, default=0, help="-t of both programs; 0: each one's default")
     r.add_argument("--run", default="", help="prefix of the engine's command line (an emulator)")
-    r.add_argument("--no-cross-check", action="store_true")
+    r.add_argument("--cross-chunks", type=int, default=8, help="chunks of llama.cpp's own comparison; 0: none")
     r.add_argument("--keep", action="store_true", help="keep the logits files")
     r.add_argument("--llama-arg", action="append", default=[], help="one more llama-perplexity argument")
     r.add_argument("--engine-arg", action="append", default=[], help="one more engine argument")
