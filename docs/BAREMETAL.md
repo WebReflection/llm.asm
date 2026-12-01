@@ -78,7 +78,7 @@ exists even if the platform's own console does not come up.
 | `threads` | engine's choice | the engine picks usable cores minus one, at most 32 |
 | `ctx` | engine's choice | context length |
 | `port` | 8080 | HTTP listen port |
-| `token` | none | require `Authorization: Bearer <token>` on `/v1/*` |
+| `token` | none | require `Authorization: Bearer <token>` on `/v1/*`. `token=` with nothing after it refuses every `/v1/` request (the console says so): a secret that failed to arrive does not open the API |
 | `name` | engine's id | model id reported by the API |
 | `max_tokens` | 512 (console: 128) | completion length when the request has none |
 | `prompt` | | console mode: answer this prompt once, then exit |

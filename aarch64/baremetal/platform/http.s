@@ -70,6 +70,10 @@ http_serve:
         ldr     x9, [x19, #CFG_TOKEN]
         cbz     x9, 1f
         KPUTS   " (bearer token required)"
+        ldr     x9, [x19, #CFG_TOKEN]
+        ldrb    w9, [x9]
+        cbnz    w9, 1f
+        KPUTS   "\nhttp: token= is empty: every /v1/ request is refused"
 1:      KPUTS   "\n"
         mov     w0, #BOOT_LISTEN
         bl      boot_mark
@@ -552,14 +556,15 @@ is_get: stp     x29, x30, [sp, #-16]!
 
 // check_token() -> 1 if no token is configured or the Authorization header
 // (x24) carries it. The comparison does not stop at the first difference.
+// An empty token= value matches no request.
 check_token:
         ADRL    x9, g_cfg
         ldr     x9, [x9, #CFG_TOKEN]
         mov     x0, #1
         cbz     x9, 9f
-        ldrb    w10, [x9]
-        cbz     w10, 9f
         mov     x0, #0
+        ldrb    w10, [x9]                       // "token=" with nothing after it: nobody
+        cbz     w10, 9f                         // holds that token
         cbz     x24, 9f
         ldr     w10, [x24]
         ldr     w11, =0x72616542                // "Bear"

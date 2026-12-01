@@ -4,6 +4,9 @@
 Same wire as tcp_test.py (the image's virtio-net card on a UDP socket, this
 script is the whole network). Cases:
 
+  token_empty  `token=` with nothing after it: the image must not say a token
+               is required while serving everyone, and the power routes must
+               stay closed (own boot)
   malformed    truncated and inconsistent Ethernet / ARP / IPv4 / TCP headers,
                options that run past the header, fragments, bad lengths
   http         malformed request lines, headers, lengths and JSON bodies
@@ -387,6 +390,28 @@ def case_fuzz(t, m):
         t.healthy("fuzz", limit=1.0)
 
 
+def token_empty(args):
+    """Own boot: LLM.CFG with `token=` and nothing after it."""
+    net = Net()
+    m = bm_test.Machine(args, CFG + "token=\n", 1, None, "virt",
+                        netdev="socket,id=n0,udp=127.0.0.1:%d,localaddr=127.0.0.1:%d" % (net.port, net.qemu_port))
+    t = T(net)
+    try:
+        s = m.wait_for(b"http: listening")
+        if net.arp() is None:
+            sys.exit("FAIL: no ARP answer from the image")
+        line = s[s.find(b"http: listening"):].split(b"\n")[0]
+        d = exchange(net, t.port(), tcp_test.request("/v1/models"))
+        open_api = status(d) == 200
+        t.check(open_api == (b"token required" not in line),
+                "`token=` empty: the console line and the API agree (models -> %d, %r)" % (status(d), line.decode("latin1").strip()))
+        d = exchange(net, t.port(), b"POST /v1/internal/reboot HTTP/1.1\r\nHost: t\r\n\r\n")
+        time.sleep(1.0)
+        t.check(status(d) in (401, 403) and b"reboot requested" not in m.serial(),
+                "`token=` empty: POST /v1/internal/reboot is refused (%d)" % status(d))
+    finally:
+        m.close()
+    return t.fails
 
 
 CASES = [("malformed", case_malformed), ("http", case_http), ("fuzz", case_fuzz)]
@@ -402,9 +427,12 @@ def main():
     ap.add_argument("--seconds", type=int, default=20, help="length of the fuzz case")
     ap.add_argument("--save", help="file for the last input of a fuzz run that ends in a fault")
     ap.add_argument("--keep-going", action="store_true")
-    ap.add_argument("cases", nargs="*", help="default: all (%s)" % " ".join(n for n, _ in CASES))
+    ap.add_argument("cases", nargs="*", help="default: all (token_empty %s)" % " ".join(n for n, _ in CASES))
     args = ap.parse_args()
     fails = 0
+    if not args.cases or "token_empty" in args.cases:
+        print("-- token_empty", flush=True)
+        fails += token_empty(args)
     rest = [c for c in CASES if not args.cases or c[0] in args.cases]
     if rest and not (fails and not args.keep_going):
         net = Net()
