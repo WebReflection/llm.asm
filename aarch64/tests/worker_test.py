@@ -583,7 +583,7 @@ def g_errors(cfg):
         ("reserved header bits", frame(T_GENERATE, good, reserved=1), E_FRAME),
         ("cancel with payload", frame(T_CANCEL, b"x"), E_FRAME),
         ("short payload", frame(T_GENERATE, good[:31]), E_FIELD),
-        ("unknown flags", frame(T_GENERATE, generate_payload([seg_chat(b"x")], flags=8)), E_FIELD),
+        ("unknown flags", frame(T_GENERATE, generate_payload([seg_chat(b"x")], flags=32)), E_FIELD),
         ("reserved field", frame(T_GENERATE, generate_payload([seg_chat(b"x")], reserved=1)), E_FIELD),
         ("zero segments", frame(T_GENERATE, generate_payload([], nseg=0)), E_SEGMENT),
         ("too many segments", frame(T_GENERATE, generate_payload([seg_chat(b"x")], nseg=4097)), E_SEGMENT),
@@ -965,7 +965,7 @@ def g_logprobs(cfg):
     bad = [
         ("top_n 21", generate_payload(c, top_n=21), E_FIELD),
         ("top_n without LOGPROBS", generate_payload(c, reserved=3), E_FIELD),
-        ("unknown flag 32", generate_payload(c, flags=32), E_FIELD),
+        ("unknown flag 64", generate_payload(c, flags=64), E_FIELD),
         ("bias: no block", generate_payload(c, flags=F_RESET | F_BIAS), E_SEGMENT),
         ("bias: zero entries", blk(0, b""), E_FIELD),
         ("bias: 1025 entries", blk(1025, struct.pack("<If", 1, 1.0) * 1025), E_FIELD),
