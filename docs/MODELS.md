@@ -107,11 +107,11 @@ The ARM64 engine (Linux binary and bare-metal image) loads a GGUF file as it is 
 |---|---|
 | Container | GGUF version 3: header, key / value table, tensor table. Another version is refused as any file that is no model (`error: failed to load .asmbin model`) |
 | Architecture | `general.architecture` = `qwen3` or `qwen35`; dimensions from `<architecture>.block_count`, `embedding_length`, `feed_forward_length`, `attention.head_count`, `head_count_kv`, `key_length`, `layer_norm_rms_epsilon`, `rope.freq_base`, `context_length`; a Qwen3.5 file also needs the keys listed [below](#qwen35-files). A key under the other architecture's prefix is refused |
-| Tensors | Q8_0, Q4_K and Q6_K matrices, F32 norm vectors; the types may change from tensor to tensor and from layer to layer, as in a Q4_K_M file ([below](#q4_k_m-files)). Any other type (F16, F32 matrices, the other K formats), and Q4_K or Q6_K on rows that are not a multiple of 256 weights, is refused with one line naming the tensor and the type (`error: GGUF tensor blk.1.ffn_up.weight has type Q4_K, which is not supported`) |
+| Tensors | matrices of type Q8_0, Q4_K, Q6_K, Q5_K, Q3_K, Q2_K, F32, F16 or BF16; F32 norm vectors. The types may change from tensor to tensor and from layer to layer, as in a Q4_K_M file. Q8_0 and Q4_K run as they are, every other type becomes Q8_0 at load ([tensor types](#tensor-types)). Any other type (Q4_0, Q5_0, the IQ formats, ...), and a K type on rows that are not a multiple of 256 weights, is refused with one line naming the tensor and the type (`error: GGUF tensor blk.1.ffn_up.weight has type Q4_K, which is not supported`) |
 | Tokenizer | built at load from `tokenizer.ggml.tokens`, `token_type` and `merges` (`tokenizer.ggml.model` must be `gpt2`): the same tables an export has. Qwen3: the nine tokens of the chat template must be at the ids the engine has built in. Qwen3.5: their ids are taken from the vocabulary (the first token with each text) |
 | Chat template | not interpreted. The engine's built-in Qwen template is used, and a file whose `tokenizer.chat_template` is not a known Qwen template (by its hash) is refused. Known: for `qwen3`, Qwen3 as Qwen publishes it and the variant in Unsloth's Qwen3 files; for `qwen35`, the template in Unsloth's Qwen3.5-2B file. A template known for one architecture is refused in a file of the other |
 | Context | the smaller of `context_length` and 4096 (the exporter's default), then `-c` |
-| Exact mode | allowed: Q8_0 and Q4_K values are moved, not recomputed; the Q6_K conversion is integer arithmetic and one correctly rounded float32 product and quotient per block, the same on any machine |
+| Exact mode | allowed: Q8_0 and Q4_K values are moved, not recomputed; every conversion is integer arithmetic and single IEEE float32 operations in a fixed order (no fused multiply-add), the same on any machine |
 
 What a stock file holds, recorded from `Qwen3-0.6B-Q8_0.gguf` (Qwen/Qwen3-0.6B-GGUF, 639,446,688 bytes): 28 metadata keys (`general.architecture`, `type`, `name`, `finetune`, `basename`, `size_label`, `quantization_version`, `file_type`; the ten `qwen3.*` keys above and `attention.value_length`; `tokenizer.ggml.model`, `pre` = `qwen2`, `tokens` (151,936), `token_type`, `merges` (151,387), `eos_token_id`, `padding_token_id`, `bos_token_id`, `add_bos_token`; `tokenizer.chat_template`, 4100 bytes), 310 tensors: 197 Q8_0, 113 F32; tensor data from byte 5,951,136.
 
@@ -150,19 +150,34 @@ Checked with that file (2026-11-30):
 
 Not compared: the project's own export of the Hugging Face checkpoint (not at hand: the weights of the two differ in any case, a stock file's `ssm_alpha` / `ssm_beta` are Q8_0 where the export has float32). Not run: this file on hardware, other Qwen3.5 sizes, the bare-metal image with a Qwen3.5 GGUF.
 
-### Q4_K_M files
+### Tensor types
 
-What the loader does with each type:
+What the loader does with each matrix type:
 
 | GGUF type | In the engine | Changed? |
 |---|---|---|
 | Q8_0 | Q8_0 rows | no: the int8 values and fp16 scales are moved |
-| Q4_K | the engine's Q4_K rows | no: the same 4-bit codes, 6-bit scales and minimums, `d` and `dmin`, in another byte order |
-| Q6_K | Q8_0 rows | yes: requantized at load, the engine has no 6-bit kernel |
+| Q4_K | the engine's Q4_K rows (Qwen3) | no: the same 4-bit codes, 6-bit scales and minimums, `d` and `dmin`, in another byte order |
+| Q4_K in a Qwen3.5 file | Q8_0 rows | yes: as Q5_K. The Qwen3.5 layers have no Q4_K kernel |
+| Q6_K, Q3_K | Q8_0 rows | yes: requantized in integers |
+| Q5_K, Q2_K | Q8_0 rows | yes: decoded to float32, then quantized |
+| F32, F16, BF16 | Q8_0 rows | yes: quantized, by the exporter's rule. An F32 matrix gets the bytes `scripts/export_weights.py` writes for the same weights |
 
-Q6_K to Q8_0: a Q6_K weight is `d * v` with the integer `v = scale * (q - 32)` (`scale` an int8 per 16 weights, `q` 6 bits) and an fp16 `d` per 256 weights. Per 32 weights, with `m` the largest `|v|`: `q8 = sign(v) * floor((2 * |v| * 127 + m) / (2 * m))` and the block's scale is `d * m / 127` computed in float32 and rounded to fp16; a block of zeros stays zeros. The step of a block becomes `m / 127` of `d` where the file had `scale`, so most weights move by a fraction of a step.
+The engine has kernels for Q8_0 and Q4_K only, so a file of another type costs Q8_0's memory and speed whatever its size on disk: 272 bytes per 256 weights, where Q5_K has 176, Q6_K 210, Q3_K 110, Q2_K 84, F16 512.
 
-Types per layer: the engine runs q, k and v as one matrix and gate and up as one. In a file where attn_v has another type than attn_q and attn_k in some layer, that layer's v projection is a matrix of its own with its own kernel. attn_q and attn_k of a layer must have one type, and so must ffn_gate and ffn_up; a Q4_K embedding is refused. Each with one line.
+Integer route (Q6_K, Q3_K): a weight is `d * v` with an integer `v` and an fp16 `d` per 256 weights. Q6_K: `v = scale * (q - 32)`, `scale` an int8 per 16 weights, `q` 6 bits. Q3_K: `v = (scale - 32) * q`, `scale` 6 bits per 16 weights, `q` in -4..3. Per 32 weights, with `m` the largest `|v|`: `q8 = sign(v) * floor((2 * |v| * 127 + m) / (2 * m))` and the block's scale is `d * m / 127` computed in float32 and rounded to fp16; a block of zeros stays zeros. Most weights move by a fraction of a step.
+
+Float route (Q5_K, Q2_K, Q4_K of a Qwen3.5 file): a weight is `(d * sc) * q - (dmin * m)`, each product and the subtraction one float32 operation, as llama.cpp dequantizes. Then, as for F32, F16 and BF16 weights, per 32 weights: scale = fp16(max |w| / 127), `q8 = round(w * (1 / scale))` to nearest even with the rounded scale, kept in -127..127; a scale that rounds to zero gives zeros. The error is at most half a step of the block.
+
+`ssm_alpha` and `ssm_beta` of a Qwen3.5 file, which the engine keeps in float32, are taken from any of these types as the file's values (not through Q8_0).
+
+`scripts/gguf_to_asmbin.py` is the reference of all of it, and `make test-gguf-quant` compares its decoded weights with the `gguf` Python package's dequantizers: bit for bit for every type.
+
+Only Q8_0, Q4_K and Q6_K were run on real files. Q5_K, Q3_K, Q2_K, F32, F16, BF16, and Q4_K in a Qwen3.5 file, were run on generated files only (random codes and scales, dim 256): a real Q5_K_M, Q4_K_S, Q3_K_M or F16 file has not been loaded, so whether such a file carries a tensor layout, a type or a chat template this loader refuses is not known, nor what the conversion costs in output quality.
+
+### Q4_K_M files
+
+Types per layer: the engine runs q, k and v as one matrix and gate and up as one. In a file where attn_v has another type than attn_q and attn_k in some layer, that layer's v projection is a matrix of its own with its own kernel. This is decided by the type in the engine, not in the file: tensors that all become Q8_0 (Q5_K with Q6_K, as in a Q5_K_M file) are one matrix. attn_q and attn_k of a layer must have one type in the engine (both Q4_K, or neither), and so must ffn_gate and ffn_up; a Q4_K embedding is refused. Each with one line.
 
 Such a file has no `.asmbin` form (an `.asmbin` has one type per projection for all layers), so `scripts/gguf_to_asmbin.py` refuses it, and the check is `scripts/gguf_ref.py`: a numpy forward pass on the weights the loader makes, compared with the engine's logits.
 
@@ -178,7 +193,7 @@ Checked with that file under emulation (2026-11-30, fast build, `r2pf512` and `q
 
 On hardware (2026-11-30, c7g.xlarge, bare-metal image at commit ae525e5, [BAREMETAL.md](BAREMETAL.md#load-step)): the stock `Qwen3-0.6B-Q8_0.gguf` and `Qwen3-1.7B-Q4_K_M.gguf` each boot as the image's model file, and the served completion equals the Linux binary's answer on the same file; 103.8 and 40.6 tokens/s; the Q4_K_M file is 1197 MiB in memory against 1056 MiB on disk, because its Q6_K tensors become 8-bit.
 
-Not done: F16 and F32 matrices and the other K formats (Q3_K, Q5_K, Q2_K), a 6-bit kernel, perplexity of a Q4_K_M file, a comparison with llama.cpp on the same file, a Qwen3.5 GGUF on hardware, GGUF on other instance types or under the Linux binary's native suites, GGUF versions 1 and 2, big-endian files. `tokenizer.ggml.pre` is not read: the pre-tokenizer is the build's default or `--pretok` / `--no-pretok`, for any model file, and its expression is Qwen3's. A Qwen3.5 file names another one (`qwen35`; llama.cpp's implementation of it takes combining marks, `\p{M}`, together with letters), which neither engine here has, for `.asmbin` or GGUF: text with combining marks can get other token ids than the reference tokenizer gives.
+Not done: real files of the types converted at load other than Q6_K (see [tensor types](#tensor-types)), kernels for 5-, 6-, 3- or 2-bit weights, the legacy and IQ formats, perplexity of a Q4_K_M file, a comparison with llama.cpp on the same file, a Qwen3.5 GGUF on hardware, GGUF on other instance types or under the Linux binary's native suites, GGUF versions 1 and 2, big-endian files. `tokenizer.ggml.pre` is not read: the pre-tokenizer is the build's default or `--pretok` / `--no-pretok`, for any model file, and its expression is Qwen3's. A Qwen3.5 file names another one (`qwen35`; llama.cpp's implementation of it takes combining marks, `\p{M}`, together with letters), which neither engine here has, for `.asmbin` or GGUF: text with combining marks can get other token ids than the reference tokenizer gives.
 
 ## Format versions
 

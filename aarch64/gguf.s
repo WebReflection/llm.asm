@@ -1,30 +1,33 @@
 // ============================================================================
 // gguf.s -- GGUF container (version 3) for the streaming loader (loader.s).
 //
-// A stock Qwen3 GGUF file is read without an intermediate file:
+// A stock Qwen3 or Qwen3.5 GGUF file is read without an intermediate file:
 //
 //   gg_parse      header (any version but 3 is "not a model file", result 1),
 //                 metadata key / value table, tensor table. The
-//                 dimensions come from the qwen3.* keys. The copy of the
-//                 file header is then rewritten as the .asmbin v2 header of
-//                 the same model, so loader.s runs its usual checks.
+//                 dimensions come from the qwen3.* / qwen35.* keys. The copy
+//                 of the file header is then rewritten as the .asmbin header
+//                 of the same model (v2; Qwen3.5: v3 and the layer types),
+//                 so loader.s runs its usual checks.
 //   gg_plan       every tensor the engine needs, by name, with its type and
-//                 shape checked: the matmul matrices (the fused q|k|v and
-//                 gate|up matrices are runs of rows from several tensors)
-//                 and the F32 norm vectors (read as they are).
+//                 shape checked: the matmul matrices (a fused matrix is runs
+//                 of rows from several tensors) and the small tensors
+//                 (items: read as they are, or made by gg_item).
 //   gg_tokenizer  the tokenizer tables of an .asmbin, built from
 //                 tokenizer.ggml.tokens / token_type / merges the way
 //                 scripts/export_weights.py builds them from tokenizer.json.
-//   gg_q8_rows    rows of GGUF Q8_0 blocks (fp16 scale + 32 int8, 34 bytes)
-//                 into .asmbin rows (K int8, then K/32 fp16 scales): the
-//                 same values moved, no arithmetic.
+//   gg_conv       per format of a run, the function that turns its rows
+//                 into the engine's rows.
 //
-// Tensor types: Q8_0 matrices and F32 vectors. Anything else is refused with
-// one line naming the tensor and its type. The chat template is not
-// interpreted: the engine has the Qwen template built in, and a file whose
-// tokenizer.chat_template is not a known Qwen one (by its FNV-1a hash) is
-// refused. scripts/gguf_to_asmbin.py is the reference: the engine must print
-// the same bytes for the GGUF as for the .asmbin that script writes.
+// Matrix types: Q8_0 and Q4_K are moved (no arithmetic); Q6_K, Q3_K, Q5_K,
+// Q2_K, F32, F16 and BF16 (and Q4_K in a Qwen3.5 file) become Q8_0 at load
+// (gg_conv_rows). Vectors are F32. Anything else is refused with one line
+// naming the tensor and its type. The chat template is not interpreted: the
+// engine has the Qwen template built in, and a file whose
+// tokenizer.chat_template is not a known Qwen one for its architecture (by
+// its FNV-1a hash) is refused. scripts/gguf_to_asmbin.py is the reference:
+// the engine must print the same bytes for the GGUF as for the .asmbin that
+// script writes.
 //
 // Every length and offset read from the file is checked against the file
 // size, the read window or the destination before it is used. A failure

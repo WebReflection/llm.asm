@@ -2285,37 +2285,67 @@ allocation, the matrix loop, the checks of `model_check`) is the loader's
 own code.
 
 - `gg_parse`: a cursor over the file with a 4 MiB read window (the first
-  half of the scratch buffer). Key / value table: sixteen keys are acted on
-  (`gg_keys`), each with one accepted type; the three tokenizer arrays are
-  only walked and their file positions kept; other keys are skipped by
-  type. Tensor table: a name is `token_embd.weight`, `output_norm.weight` or
-  `blk.N.<one of eleven suffixes>`, anything else is ignored;
-  `output.weight` is the untied-head refusal. Then the header copy is
-  rewritten as the `.asmbin` v2 header of the model (section offsets are
-  placeholders, and `model_check` is given a file size that lets its range
-  checks pass), so dimensions are checked and stored by the same code.
+  half of the scratch buffer). Key / value table: the keys of `gg_keys` are
+  acted on, each with one accepted type: sixteen for Qwen3, the same nine
+  dimension keys under the `qwen35.` prefix and seven more for Qwen3.5 (a
+  key index past 22 is an alias of index - 22; a key under the prefix of
+  the other architecture fails). The tokens array is walked, noting the
+  first token with each of the nine template texts; the token types are
+  scanned for the last entry that is not UNUSED; of the merges only the
+  position is kept; other keys are skipped by type. The template's hash is
+  checked against the list of the file's architecture once all keys are
+  read. Tensor table: a name is `token_embd.weight`, `output_norm.weight` or
+  `blk.N.<one of 21 suffixes>`, anything else is ignored; `output.weight`
+  is the untied-head refusal. Then the header copy is rewritten as the
+  `.asmbin` header of the model: v2 for Qwen3; for Qwen3.5 the v3 header
+  with layer stride 0, the template ids and the sampling limit found in
+  the vocabulary, the Gated DeltaNet dimensions, and the layer types
+  written to the loader's copy of the layer table (`ld_desc`; the loader
+  reads no table from a GGUF file). Section offsets are placeholders, and
+  the checks are given a file size that lets their range checks pass, so
+  dimensions are checked and stored by the same code.
 - `gg_plan`: per layer the four norm vectors become items and the four
   matrices entries of the matrix list, each tensor checked for type, shape
-  and place in the file (`gg_tensor`). A fused matrix is a list of runs:
-  q | k | v are three tensors, gate | up two (`ME_NSEG`, `ME_SEG`).
-- Matrix loop: an entry of the matrix list has a format (`ME_FMT`: `.asmbin`
-  rows, GGUF Q8_0, Q4_K or Q6_K) and the bytes of a row in the file
-  (`ME_SRS`); `ld_conv` gives the function that turns file rows into the
-  engine's rows: for a plain kernel straight into place, for an interleaved
-  one into the second half of the scratch buffer, from where the kernel's
-  repack function takes them. Same bytes per row in both layouts.
+  and place in the file (`gg_tensor`). A fused matrix is a list of up to
+  four runs, each with its file offset, rows, format and file row bytes
+  (`ME_NSEG`, `ME_SEG`, `SEG_*`): q | k | v are three tensors, gate | up
+  two. Qwen3.5: a Gated DeltaNet layer's W_proj is attn_qkv | attn_gate;
+  a full-attention layer's is q | k | v | gate, where q and gate are both
+  in attn_q, per head head_dim rows of one and then of the other: runs 0
+  and 3 take every other block of `ME_GRP` rows (`ME_GMASK`), which the
+  matrix loop turns into file rows. Items that are not the file's bytes
+  (`ld_add_citem`, `gg_item`): ssm_conv1d transposed to tap-major, and
+  ssm_alpha / ssm_beta decoded to float32 from whatever type they have.
+- Matrix loop: a run has a format (`SEG_FMT`: `.asmbin` rows or an `MF_GG_*`)
+  and the bytes of a row in the file (`SEG_SRS`); `gg_conv` gives the
+  function that turns file rows into the engine's rows: for a plain kernel
+  straight into place, for an interleaved one into the second half of the
+  scratch buffer, from where the kernel's repack function takes them. Same
+  bytes per row in both layouts. Runs of different formats may share a
+  matrix when their type in the engine is one.
   - `gg_q8_rows`: Q8_0 blocks (fp16 scale, 32 int8) to K int8, K/32 scales.
   - `gg_q4k_rows`: a Q4_K super-block (d, dmin, 12 bytes of packed 6-bit
     scales and minimums, 128 code bytes) to the engine's row: the code
     bytes of the row, then per super-block d, dmin, eight bytes
     `sc | m << 4` (low four bits) and a word of the high two bits. No
     arithmetic on the values.
-  - `gg_q6k_rows`: Q6_K to Q8_0. Per super-block the 256 integers
-    `scale * (q - 32)` (int16), then per 32 of them the largest magnitude
-    m, `q8 = sign(v) * ((2 |v| 127 + m) / (2 m))` in integers, and the
-    scale `fp16(float32(d) * float32(m) / 127)`. Integer steps and three
-    correctly rounded float operations: the same bytes on any machine, and
-    the bytes `scripts/gguf_to_asmbin.py` computes.
+  - `gg_conv_rows`, every other type, to Q8_0, block by block through
+    `gg_fmt_tab` (decoder, block bytes, weights per block):
+    - Q6_K, Q3_K: the decoder (`gg_v_q6k`, `gg_v_q3k`) gives the 256
+      integers v of a super-block (int16; weight = d * v), then
+      `gg_int_q8` per 32 of them: the largest magnitude m,
+      `q8 = sign(v) * ((2 |v| 127 + m) / (2 m))` in integers, and the
+      scale `fp16(float32(d) * float32(m) / 127)`.
+    - Q5_K, Q2_K, Q4_K of a Qwen3.5 file, F16, BF16: the decoder gives
+      float32 weights (`gg_d_q5k`, `gg_d_q4k`, `gg_d_q2k`: `(d * sc) * q -
+      (dmin * m)`, fmul, fmul, fmul, fsub); F32 needs none. Then
+      `gg_f32_q8` per 32 weights: the largest magnitude, `/ 127`, to fp16
+      and back, `1 / scale`, `fcvtns(w * that)` kept in -127..127: the
+      steps of `export_weights.py`'s Q8_0 quantizer.
+    Integer steps and single correctly rounded float operations: the same
+    bytes on any machine, and the bytes `scripts/gguf_to_asmbin.py`
+    computes. The decoders are scalar code; what they add to the load
+    time on hardware was not measured.
 - Weight types per layer: the layer table has a type byte per projection
   group (`LT_WT_PROJ`, `LT_WT_OUT`, `LT_WT_GU`, `LT_WT_DOWN`) that the
   forward pass sets before each matmul (`SET_WT`); an `.asmbin` fills all
@@ -2333,18 +2363,20 @@ own code.
   strings; the merge table is filled in rank order with the exporter's
   Fibonacci hash and linear probing, so it is the same table. The ids the
   engine has built in (the nine of the chat template) must have their
-  texts. Working memory (the tokens array, a pointer per token, the types,
+  texts (Qwen3; a Qwen3.5 file's ids were found by their texts in
+  `gg_parse`). Working memory (the tokens array, a pointer per token, the types,
   the hash: about 12 MB for Qwen3) is given back.
 - Errors unwind to the entry point (`gg_fail`) with one line; the messages
   are in `gg_e_*` / `gg_m_*`.
 
 `scripts/gguf_to_asmbin.py` does the same conversion in Python and writes
 the `.asmbin`; the tests require the engine to print the same bytes for
-both (`make test-gguf-a64`: generated files, every kernel, sixteen files
+both (`make test-gguf-a64`: generated files, every kernel, 24 files
 that must be refused; `make test-gguf-real-a64`: a real file). A file whose
 types change by layer has no `.asmbin`; `scripts/gguf_ref.py` runs a numpy
 forward pass on the same converted weights and compares logits. Results
-with the stock Qwen3-0.6B file and a Qwen3-1.7B Q4_K_M file:
+with the stock Qwen3-0.6B file, a Qwen3-1.7B Q4_K_M file and the stock
+Qwen3.5-2B Q8_0 file:
 docs/MODELS.md, "GGUF".
 
 ## Pre-tokenizer (`aarch64/pretok.s`, `--pretok` / `--no-pretok`)
