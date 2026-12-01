@@ -1781,6 +1781,14 @@ test-gguf-a64: $(A64_EXACT_TARGET) $(A64_FAST_TARGET) $(GGUF_DIR)/gguf.json test
 	$(PYTHON) $(A64_DIR)/tests/gguf_test.py --dir $(GGUF_DIR) --run "$(A64_RUN)" \
 		--bin exact=$(A64_EXACT_TARGET) --bin fast=$(A64_FAST_TARGET)
 
+# quality.py (perplexity and per-token agreement with llama.cpp, scripts/quality/) on the generated
+# files against the numpy reference; LLAMA_PERPLEXITY=<built llama-perplexity> adds a run with the real one.
+.PHONY: test-quality
+test-quality: $(A64_EXACT_TARGET) $(A64_FAST_TARGET) $(GGUF_DIR)/gguf.json
+	$(PYTHON) scripts/quality/test_quality.py --dir $(GGUF_DIR) --run "$(A64_RUN)" \
+		--fast $(A64_FAST_TARGET) --exact $(A64_EXACT_TARGET) \
+		$(if $(LLAMA_PERPLEXITY),--llama-perplexity "$(LLAMA_PERPLEXITY)")
+
 test-gguf-real-a64: $(A64_EXACT_TARGET) $(A64_FAST_TARGET)
 	$(PYTHON) $(A64_DIR)/tests/gguf_test.py --real "$(GGUF)" $(if $(GGUF_ASMBIN),--real-asmbin "$(GGUF_ASMBIN)") \
 		--run "$(A64_RUN)" --bin exact=$(A64_EXACT_TARGET) --bin fast=$(A64_FAST_TARGET)

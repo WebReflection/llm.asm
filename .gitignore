@@ -18,3 +18,5 @@ __pycache__/
 *.log
 config.local.sh
 /server/server
+scripts/quality/.state/
+scripts/quality/out/
