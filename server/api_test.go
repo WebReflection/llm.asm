@@ -33,6 +33,9 @@ type fakeEngine struct {
 	// (default -(candidate + 1)); lastScore is the request.
 	scores    func(g, c int) float64
 	lastScore *ScoreRequest
+	hidden    func(g, m int) []float32
+	lastPoint *PointRequest
+	dim       int
 	started   chan struct{} // closed on first Generate, if set
 	once      sync.Once
 }
@@ -99,6 +102,36 @@ func (f *fakeEngine) Generate(ctx context.Context, req *GenRequest, onToken func
 		}
 	}
 	return d, nil
+}
+
+// Point: every part gets the vector hidden(group, mark) (default: zeros with
+// a one at index group*8 + mark) and the position of its last token when all
+// segments are token ids.
+func (f *fakeEngine) Point(ctx context.Context, req *PointRequest) ([]Hidden, *Done, error) {
+	f.mu.Lock()
+	cp := *req
+	f.lastPoint = &cp
+	f.calls++
+	f.mu.Unlock()
+	if f.err != nil {
+		return nil, nil, f.err
+	}
+	d := &Done{Stop: stopPointed, NPrompt: 33, PrefillNS: 4e6, DecodeNS: 2e6}
+	var out []Hidden
+	for g, grp := range req.Groups {
+		for m := range grp {
+			var v []float32
+			if f.hidden != nil {
+				v = f.hidden(g, m)
+			} else {
+				v = make([]float32, f.dim)
+				v[(g*8+m)%len(v)] = 1
+			}
+			out = append(out, Hidden{Group: uint32(g), Mark: uint32(m), Vec: v})
+		}
+	}
+	d.NGen = uint32(len(out))
+	return out, d, nil
 }
 
 func (f *fakeEngine) Score(ctx context.Context, req *ScoreRequest) ([]Scored, *Done, error) {

@@ -98,12 +98,12 @@ func (m *Metrics) Generation(d *Done) {
 	}
 }
 
-// Decision records one finished /v1/decide engine request.
+// Decision records one finished /v1/decide or /v1/systemone engine request.
 func (m *Metrics) Decision(d *Done, questions int) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.promptTokens += uint64(d.NPrompt)
-	if d.Stop != stopScored {
+	if d.Stop != stopScored && d.Stop != stopPointed {
 		m.cancelled++
 		return
 	}
@@ -145,6 +145,6 @@ func (m *Metrics) Write(w io.Writer) {
 	m.prefill.write(w, "asmllm_prefill_seconds", "Prefill time per request.")
 	m.decode.write(w, "asmllm_decode_seconds", "Decode time per request.")
 	m.tps.write(w, "asmllm_decode_tokens_per_second", "Decode throughput per request (requests with at least 2 tokens).")
-	counter("asmllm_decisions_total", "Questions answered by /v1/decide.", m.decisions)
-	m.decide.write(w, "asmllm_decide_seconds", "Engine time per /v1/decide request (all its questions).")
+	counter("asmllm_decisions_total", "Questions answered by /v1/decide and /v1/systemone.", m.decisions)
+	m.decide.write(w, "asmllm_decide_seconds", "Engine time per /v1/decide or /v1/systemone request (all its questions).")
 }

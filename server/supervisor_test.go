@@ -91,6 +91,41 @@ func fakeWorker(mode string) {
 			send(frameDone, done)
 			continue
 		}
+		if f.typ == framePoint { // one HIDDEN per MARK: {group, mark, tokens so far}
+			var g, m, n, toks uint32
+			started := false
+			for o := 16; o+8 <= len(f.payload); {
+				kind, ln := le.Uint32(f.payload[o:]), le.Uint32(f.payload[o+4:])
+				o += 8
+				switch kind {
+				case segTokens:
+					o += 4 * int(ln)
+					toks += ln
+				case segText, segChat:
+					o += int(ln)
+					toks += ln
+				case segGroup:
+					if started {
+						g++
+					}
+					started, m = true, 0
+				case segMark:
+					h := le.AppendUint32(le.AppendUint32(le.AppendUint32(le.AppendUint32(nil, g), m), 3), toks-1)
+					for _, v := range []float32{float32(g), float32(m), float32(toks)} {
+						h = le.AppendUint32(h, math.Float32bits(v))
+					}
+					send(frameHidden, h)
+					m++
+					n++
+				}
+			}
+			done := make([]byte, 40)
+			le.PutUint32(done[0:], stopPointed)
+			le.PutUint32(done[8:], toks)
+			le.PutUint32(done[12:], n)
+			send(frameDone, done)
+			continue
+		}
 		if f.typ != frameGenerate {
 			continue // idle CANCEL
 		}

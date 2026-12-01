@@ -388,6 +388,9 @@ def main():
     ap.add_argument("--limit", type=int, default=0, help="stop after this many new rows (resume later)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--hidden")
+    ap.add_argument("--perturb", type=float, default=0.0,
+                    help="multiply the token embeddings by 1 + this (e.g. 1e-7): how far a rounding-level change moves "
+                         "the result of a model with quantized activations")
     a = ap.parse_args()
 
     done = set()
@@ -444,6 +447,9 @@ def main():
         head = kevfiles.read_head(os.path.join(a.kev, "head.pt"))
         print(f"merged {w.n_lora} LoRA matrices; temperature {head['temperature']:.6f}", flush=True)
     m = Model(w)
+    if a.perturb:
+        embed = w.embed
+        w.embed = lambda ids: (embed(ids) * f32(1.0 + a.perturb)).astype(f32)
     print(f"loaded in {time.time() - t0:.1f} s; {len(work)} rows to run", flush=True)
     if a.hidden:
         os.makedirs(a.hidden, exist_ok=True)

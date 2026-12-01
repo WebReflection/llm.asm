@@ -19,12 +19,14 @@ const (
 	frameGenerate = 0x01
 	frameCancel   = 0x02
 	frameScore    = 0x03
+	framePoint    = 0x04
 	frameReady    = 0x81
 	frameToken    = 0x82
 	frameDone     = 0x83
 	frameError    = 0x84
 	frameScored   = 0x85
 	frameLogprobs = 0x86
+	frameHidden   = 0x87
 
 	flagReset    = 1
 	flagThink    = 2
@@ -37,11 +39,12 @@ const (
 	segChat   = 3
 	segGroup  = 4 // SCORE: a group starts
 	segCand   = 5 // SCORE: a candidate starts
+	segMark   = 6 // POINT: report the hidden vector of the token before it
 
 	// Engine limits of the scoring and log-probability requests.
 	maxTopLogprobs = 20
 	maxBias        = 1024
-	maxMarks       = 1024 // groups + candidates of one SCORE
+	maxMarks       = 1024 // groups + candidates of one SCORE; groups + marks of one POINT
 
 	// Engine limits for frames it accepts (DESIGN.md).
 	maxRequestPayload = 65536
@@ -55,6 +58,7 @@ const (
 	stopCancelled = 4
 	stopError     = 5
 	stopScored    = 6
+	stopPointed   = 7
 
 	doneCtxReset    = 1
 	doneKVDiscarded = 2
@@ -141,6 +145,23 @@ type Scored struct {
 	Group, Cand, NTokens, First uint32
 	LogProb                     float64
 	At                          time.Duration
+}
+
+// PointRequest is one POINT frame: no generation and no LM head. The prefix
+// runs once; every group continues from its end. A group is a list of
+// parts; after the last token of each part the engine sends the final-norm
+// hidden vector of that token.
+type PointRequest struct {
+	Prefix []Segment
+	Groups [][][]Segment
+}
+
+// Hidden is one HIDDEN frame: the vector at the end of part Mark of group
+// Group, the token's position in its row, and when the frame arrived.
+type Hidden struct {
+	Group, Mark, Pos uint32
+	Vec              []float32
+	At               time.Duration
 }
 
 // ReadyInfo is the engine's READY frame. Tmpl is set when the engine loaded an
@@ -301,6 +322,54 @@ func (r *ScoreRequest) Encode() ([]byte, error) {
 		b = appendSegment(b, s)
 	}
 	return b, nil
+}
+
+// Encode returns the complete POINT frame: {u32 flags, u32 n_segments,
+// u64 0}, the prefix segments, then per group a GROUP marker and per part its
+// segments and a MARK marker.
+func (r *PointRequest) Encode() ([]byte, error) {
+	var segs []Segment
+	marks := 0
+	segs = append(segs, r.Prefix...)
+	for _, g := range r.Groups {
+		segs = append(segs, Segment{Kind: segGroup})
+		marks += 1 + len(g)
+		for _, part := range g {
+			segs = append(segs, part...)
+			segs = append(segs, Segment{Kind: segMark})
+		}
+	}
+	if len(r.Groups) == 0 || marks > maxMarks || len(segs) > maxSegments {
+		return nil, fmt.Errorf("%d groups, %d markers, %d segments out of range", len(r.Groups), marks, len(segs))
+	}
+	n := 16
+	for _, s := range segs {
+		if n += segmentSize(s); n > maxRequestPayload {
+			return nil, errPayloadTooLarge
+		}
+	}
+	b := make([]byte, 0, 8+n)
+	b = appendFrameHeader(b, framePoint, n)
+	b = binary.LittleEndian.AppendUint32(b, 0)
+	b = binary.LittleEndian.AppendUint32(b, uint32(len(segs)))
+	b = binary.LittleEndian.AppendUint64(b, 0)
+	for _, s := range segs {
+		b = appendSegment(b, s)
+	}
+	return b, nil
+}
+
+func parseHidden(p []byte) (Hidden, error) {
+	le := binary.LittleEndian
+	if len(p) < 16 || uint64(len(p)) != 16+4*uint64(le.Uint32(p[8:])) {
+		return Hidden{}, fmt.Errorf("malformed HIDDEN frame (%d bytes)", len(p))
+	}
+	h := Hidden{Group: le.Uint32(p[0:]), Mark: le.Uint32(p[4:]), Pos: le.Uint32(p[12:]),
+		Vec: make([]float32, le.Uint32(p[8:]))}
+	for i := range h.Vec {
+		h.Vec[i] = math.Float32frombits(le.Uint32(p[16+4*i:]))
+	}
+	return h, nil
 }
 
 func cancelFrame() []byte { return appendFrameHeader(nil, frameCancel, 0) }

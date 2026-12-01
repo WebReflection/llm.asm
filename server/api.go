@@ -31,6 +31,7 @@ type Server struct {
 	log      *slog.Logger
 	started  time.Time
 	draining atomic.Bool
+	kev      *KevHead // pointer head of a Kev model (-kev-head); nil: no /v1/systemone
 }
 
 func NewServer(cfg Config, eng Engine, log *slog.Logger) *Server {
@@ -64,6 +65,14 @@ func (s *Server) Handler() http.Handler {
 			return
 		}
 		s.handleDecide(w, r)
+	})
+	mux.HandleFunc("/v1/systemone", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", "POST")
+			writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "", "use POST")
+			return
+		}
+		s.handleSystemOne(w, r)
 	})
 	mux.HandleFunc("GET /v1/models", s.handleModels)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -103,12 +112,23 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{
+	out := map[string]any{
 		"object": "list",
 		"data": []map[string]any{{
 			"id": s.cfg.ModelName, "object": "model", "created": s.started.Unix(), "owned_by": "llm.asm",
 		}},
-	})
+	}
+	if h := s.kev; h != nil { // the list in the shape of Kev's server: both names answer /v1/systemone
+		var cards []map[string]any
+		for _, name := range []string{"kev-latest", "jev-latest"} {
+			cards = append(cards, map[string]any{"name": name,
+				"description":  fmt.Sprintf("Kev pointer head on %s, Q8_0 on llm.asm, temperature %.2f", h.Base, h.Temperature),
+				"release_date": "", "base": h.Base, "base_revision": h.BaseRevision, "backend": "llm.asm",
+				"dtype": "q8_0", "temperature": h.Temperature, "adapter_sha256": h.AdapterSHA, "head_sha256": h.HeadSHA})
+		}
+		out["models"] = cards
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 // ------------------------------------------------------------ request log --

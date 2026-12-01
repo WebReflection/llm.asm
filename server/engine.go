@@ -29,6 +29,9 @@ type Engine interface {
 	// Score runs one SCORE request: no generation; one Scored per candidate,
 	// in request order. Cancellation as for Generate.
 	Score(ctx context.Context, req *ScoreRequest) ([]Scored, *Done, error)
+	// Point runs one POINT request: no generation; one Hidden per part, in
+	// request order. Cancellation as for Generate.
+	Point(ctx context.Context, req *PointRequest) ([]Hidden, *Done, error)
 	Ready() bool
 	Info() ReadyInfo
 }
@@ -371,7 +374,7 @@ func (s *Supervisor) Generate(ctx context.Context, req *GenRequest, onToken func
 	if err != nil {
 		return nil, err
 	}
-	return s.run(ctx, data, onToken, req.OnLogprobs, nil)
+	return s.run(ctx, data, onToken, req.OnLogprobs, nil, nil)
 }
 
 func (s *Supervisor) Score(ctx context.Context, req *ScoreRequest) ([]Scored, *Done, error) {
@@ -384,6 +387,20 @@ func (s *Supervisor) Score(ctx context.Context, req *ScoreRequest) ([]Scored, *D
 	d, err := s.run(ctx, data, nil, nil, func(sc Scored) {
 		sc.At = time.Since(t0)
 		out = append(out, sc)
+	}, nil)
+	return out, d, err
+}
+
+func (s *Supervisor) Point(ctx context.Context, req *PointRequest) ([]Hidden, *Done, error) {
+	data, err := req.Encode()
+	if err != nil {
+		return nil, nil, err
+	}
+	var out []Hidden
+	t0 := time.Now()
+	d, err := s.run(ctx, data, nil, nil, nil, func(h Hidden) {
+		h.At = time.Since(t0)
+		out = append(out, h)
 	})
 	return out, d, err
 }
@@ -391,7 +408,7 @@ func (s *Supervisor) Score(ctx context.Context, req *ScoreRequest) ([]Scored, *D
 // run sends one request frame and reads the engine's frames up to its DONE
 // or ERROR.
 func (s *Supervisor) run(ctx context.Context, data []byte, onToken func(uint32, []byte) error,
-	onLogprobs func(*TokenLogprob), onScored func(Scored)) (*Done, error) {
+	onLogprobs func(*TokenLogprob), onScored func(Scored), onHidden func(Hidden)) (*Done, error) {
 	s.gen.Lock()
 	defer s.gen.Unlock()
 	s.mu.Lock()
@@ -456,6 +473,13 @@ func (s *Supervisor) run(ctx context.Context, data []byte, onToken func(uint32, 
 					return nil, fmt.Errorf("unexpected or malformed SCORED frame (%d bytes)", len(f.payload))
 				}
 				onScored(sc)
+			case frameHidden:
+				h, err := parseHidden(f.payload)
+				if err != nil || onHidden == nil {
+					s.fail(p)
+					return nil, fmt.Errorf("unexpected or malformed HIDDEN frame (%d bytes)", len(f.payload))
+				}
+				onHidden(h)
 			case frameDone:
 				d, err := parseDone(f.payload)
 				if err != nil {
