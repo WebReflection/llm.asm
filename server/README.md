@@ -345,7 +345,7 @@ Differences from Kev's server:
 - `GET /v1/models` keeps the OpenAI list and adds Kev's `models` list with
   `name`, `description`, `release_date` (empty) and the checkpoint's hashes.
 - Text is tokenized by the engine, not by Hugging Face's tokenizer. On the
-  110 questions and the example run for this document every token count was
+  764 questions and the example run for this document every token count was
   the one Hugging Face's tokenizer gives. Known differences, not met in those: the engine
   does not apply Unicode NFC normalization, counts combining marks as
   separate from letters when it splits words, and reads the literal strings
@@ -650,8 +650,10 @@ release asset `kev-0.8b.tar.gz` (adapter SHA-256 `9b908623...885a`, head
 Kev's repository holds, for this very checkpoint, the raw logits its author
 recorded for the 764 questions of its `transfer-v4` development suite
 (sources the model was not trained on; float32 weights on an H200). They are
-the yardstick below. The sample is every seventh record: 110 questions
-(63 choice, 41 noul, 6 score), 37 to 356 tokens each, 10,841 tokens.
+the yardstick below. Points 1 to 5 use a sample, every seventh record: 110
+questions (63 choice, 41 noul, 6 score), 37 to 356 tokens each. Point 6
+uses all 764 (444 choice, 280 noul, 40 score; 34 to 380 tokens, 75,400 in
+all; one question per record).
 
 1. **Format.** A float32 numpy reference written for this purpose
    (`scripts/kev/ref_kev.py`: base weights, adapter merged, Kev's packing,
@@ -690,31 +692,36 @@ the yardstick below. The sample is every seventh record: 110 questions
    logits and answers from both engines, and the README example the same
    response bytes apart from the time.
 6. **Cost of Q8_0 against Kev's recorded float32 logits**, through
-   `/v1/systemone` on the exact x86-64 engine, the 110 questions:
+   `/v1/systemone` on the exact x86-64 engine, all 764 questions:
 
    | | |
    |---|---|
-   | same top option as Kev's recording | 107 of 110; in the other three Kev's own top two logits are 0.02 to 0.05 apart |
-   | largest logit difference per question | median 0.083, mean 0.100, 90th percentile 0.178, maximum 0.380 |
-   | largest probability difference per question, at the model's temperature | median 0.0042, mean 0.0057, 90th percentile 0.0129, maximum 0.027 |
-   | accuracy on the 110 | 0.627 here, 0.618 from Kev's recorded logits |
-   | accuracy on the 95 of them that are unmodified items | 0.611 here, 0.611 from Kev's recorded logits (Kev's published figure for all 656 such items: 0.648) |
-   | Brier score, those 95, at the model's temperature | 0.464 here, 0.463 from Kev's recorded logits |
-   | token counts | all 110 equal to Hugging Face's tokenizer |
+   | same top option as Kev's recording | 753 of 764 (98.6%); in the other eleven Kev's own top two logits are 0.013 to 0.115 apart |
+   | largest logit difference per question | median 0.087, mean 0.104, 90th percentile 0.190, 99th 0.363, maximum 0.820 |
+   | largest probability difference per question, at the model's temperature | median 0.0051, mean 0.0064, 90th percentile 0.0130, 99th 0.0263, maximum 0.042 |
+   | accuracy on the 656 unmodified items (the set behind Kev's published 0.648) | 0.652 here; 0.648 from Kev's recorded logits |
+   | accuracy on all 764 (with the suite's permuted and none-of-these variants) | 0.657 here; 0.653 from Kev's recorded logits |
+   | Brier score on the 656, at the model's temperature | 0.430 here; 0.430 from Kev's recorded logits (Kev publishes 0.430) |
+   | token counts | all 764 equal to Hugging Face's tokenizer (87 of the records have non-ASCII text; none has combining marks or text that NFC would change) |
 
-   For scale: Kev's author measures its own bf16 serving path at up to 0.017
-   to 0.05 in probability from float32, with about one changed answer in 300.
-   Accuracy on 110 questions has a standard error of about 0.046; the
-   published 0.648 was not re-measured on the full suite here.
+   So on this suite the Q8_0 engine answers as Kev's float32 model does,
+   except on near ties, and the accuracy is the published one within noise
+   (three more items right out of 656 is not a gain; the eleven changed
+   answers fell that way). For scale: Kev's author measures its own bf16
+   serving path at up to 0.017 to 0.05 in probability from float32, with
+   about one changed answer in 300; here it is one in 70, at up to 0.042.
+   This is one suite of short states. Kev's other suites, its test split
+   and its calibration error were not run.
 7. **Fast ARM64 build** (the default build; other summation order), under
    qemu, 5 questions: logits within 0.042 to 0.088 of exact mode, the same
    top option in all; the README example: the same choices, probabilities
    within 0.007.
 
 Times, two threads: the x86-64 engine natively 34 to 36 ms per pass (one pass
-per token; 52 ms in a run that shared the host with another job), a median
-of 2.9 s per request for these questions (median 86 tokens), 3.3 s for the
-README example (101 tokens). Under qemu the exact ARM64 build took 660 ms
+per token; 33.9 ms over the 75,400 passes of point 6, 52 ms in a run that
+shared the host with another job), a median of 2.8 s per request for the
+764 questions (median 84 tokens), 3.3 s for the README example (101
+tokens). Under qemu the exact ARM64 build took 660 ms
 per pass and the fast build about 350 ms: emulation, not a statement about
 ARM hardware. No batching and no state cache: a 2,000-token state costs
 2,000 passes in every request.
@@ -735,8 +742,9 @@ after, a state longer than the context. The engine's side is the `point`
 group of the worker test (`make test-worker-*`, `test-q35-worker-*`,
 `test-point-cross`).
 
-Not tested: ARM or server hardware; states longer than 356 tokens on the
-real model (the suite's limit is 384) and anything near Kev's 8,192 tokens;
+Not tested: ARM or server hardware; states longer than those of this suite on the
+real model (380 tokens was the longest row) and anything near Kev's 8,192
+tokens;
 requests with several questions on the real model beyond the README example
 (the suite has one question per record); the other Kev suites, the locked
 test split, calibration (expected calibration error) and Kev's published

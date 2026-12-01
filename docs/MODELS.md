@@ -105,7 +105,7 @@ Implementation notes: [aarch64/DESIGN.md](../aarch64/DESIGN.md), "Qwen3.5 (`.asm
 
 | Model | Base | Shape | `.asmbin` v3 + head file | Status |
 |---|---|---|---:|---|
-| [Kev-0.8B](https://huggingface.co/jaredpalmer/kev-0.8b) (Kev 1.0) | [Qwen3.5-0.8B-Base](https://huggingface.co/Qwen/Qwen3.5-0.8B-Base) | dim 1024, hidden 3584, 24 layers: 6 x (3 Gated DeltaNet + 1 gated attention); DeltaNet 16 heads of 128, attention 8 heads / 2 KV heads of 256, rotary 64; vocabulary 248,320 | 813,844,608 B + 2,099,456 B | real weights run on the x86-64 engine natively and on the ARM64 engine under qemu on the development host: on 110 questions of Kev's `transfer-v4` development suite the same top option as Kev's recorded float32 logits in 107, probabilities within 0.027; exact ARM64 and x86-64 the same bytes. Not run on ARM or server hardware |
+| [Kev-0.8B](https://huggingface.co/jaredpalmer/kev-0.8b) (Kev 1.0) | [Qwen3.5-0.8B-Base](https://huggingface.co/Qwen/Qwen3.5-0.8B-Base) | dim 1024, hidden 3584, 24 layers: 6 x (3 Gated DeltaNet + 1 gated attention); DeltaNet 16 heads of 128, attention 8 heads / 2 KV heads of 256, rotary 64; vocabulary 248,320 | 813,844,608 B + 2,099,456 B | real weights run on the x86-64 engine natively and on the ARM64 engine under qemu on the development host: on the 764 questions of Kev's `transfer-v4` development suite the same top option as Kev's recorded float32 logits in 753, probabilities within 0.042, accuracy 0.652 against Kev's 0.648 on the 656 unmodified items; exact ARM64 and x86-64 the same bytes on the questions compared. Not run on ARM or server hardware |
 | Kev-4B, Kev-9B | Qwen3.5-4B-Base, -9B-Base | - | - | not examined |
 | Kev-27B | Qwen3.8-27B, full weights, untied LM head | - | - | not supported |
 
