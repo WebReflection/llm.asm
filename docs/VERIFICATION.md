@@ -234,19 +234,24 @@ On hardware: the bare-metal load step at commits a6fd4fb and ae525e5, c7g.xlarge
 Not run after the sync: `test-kernels-a64`, `test-fast-a64`, `test-rt-a64`, `test-numa-a64`, `test-rss-a64`, `test-tune-a64`, `test-repack-e2e-a64`, `test-tp-stress-a64-all`, `test-worker-a64`, `test-q4-a64` apart from `test-q4-v4-a64`, the other Qwen3.5 targets, the native suites, anything on hardware; upstream's bare-metal OS in QEMU in any build (no `qemu-system-x86_64` on the host), upstream's CI, phases 04 to 06. A golden tarball for the native suites has to be made again: the load-check fixtures and messages changed.
 ## Qwen3.5 GGUF files, tensor types converted at load
 
-2026-11-30, commit 1455a20, x86-64 host, A64 binaries under `qemu-aarch64 -cpu max`, the image under `qemu-system-aarch64`. Recordings as in the section above (the x86 engine is unchanged).
+2026-11-30, x86-64 host (2 CPUs), A64 binaries under `qemu-aarch64 -cpu max`, the image under `qemu-system-aarch64`. Two rounds: at commit 1455a20 of the branch before it was moved onto the sync with upstream 31ec3af, and again on the moved branch (its commit 30879dd; recordings made again by that tree's x86 engine).
 
-| | result |
-|---|---|
-| `test-gguf-a64` with `test-gguf-quant` (292 engine checks: Qwen3 and Qwen3.5 files against the reference conversion, ten files of the types converted at load, two mixed files against the numpy forward pass, 24 refusals; 18 checks of the reference conversions against the `gguf` package and the exporter) | pass |
-| `test-e2e-a64`, `test-q35-e2e-a64` | byte-identical with the x86 recordings |
-| `test-fast-e2e-a64`, `test-q35-fast-a64`, `test-kernels-a64`, `test-pretok-a64`, `test-rss-a64`, `test-bigfile`, `test-q4-a64`, `test-cpus-a64`, `test-v3-cross`, `test-tune-a64`, `check-a64-clang`, `test-baremetal-load-a64` | pass |
-| `test-repack-e2e-a64`, `test-fast-a64`, `test-worker-a64`, `test-q35-worker-a64` | pass |
-| Stock `Qwen3.5-2B-Q8_0.gguf`: `test-gguf-real-a64` (exact build; fast build with `il16sdot`; two prompts each) and four more prompts in exact mode | same stdout, token ids and logits as the `.asmbin` made from it by `scripts/gguf_to_asmbin.py` ([MODELS.md](MODELS.md#qwen35-files)) |
-| That `.asmbin` on the x86 engine (`build/asm-llm-qwen35`), `scripts/verify_qwen35_real.sh -S` | the six golden checks against the Hugging Face reference pass |
-| Exact and fast binaries against the binaries of commit 36203e6 on generated Q4_K, Q6_K and mixed GGUF files | same logits |
+| | before the sync | on the sync |
+|---|---|---|
+| `test-gguf-quant` (18 checks of the reference conversions against the `gguf` package and the exporter) | pass | pass |
+| `test-gguf-a64` (292 engine checks: Qwen3 and Qwen3.5 files against the reference conversion, ten files of the types converted at load, two mixed files against the numpy forward pass, 24 refusals) | pass | pass, run as eight parts of the same script (as one target it was cut off by the host after 124 checks, none failed) |
+| `test-e2e-a64`, `test-q35-e2e-a64` | byte-identical with the x86 recordings | byte-identical |
+| `test-fast-e2e-a64`, `check-a64-clang`, `test-baremetal-load-a64` | pass | pass |
+| `test-q4-a64` (with `test-q4-v4-a64`) | pass | `test-q4-v4-a64` pass |
+| `test-compat` (120 checks) | not run | pass |
+| `test-q35-fast-a64`, `test-kernels-a64`, `test-pretok-a64`, `test-rss-a64`, `test-bigfile`, `test-cpus-a64`, `test-v3-cross`, `test-tune-a64`, `test-repack-e2e-a64`, `test-fast-a64`, `test-worker-a64`, `test-q35-worker-a64` | pass | not run again |
+| Stock `Qwen3.5-2B-Q8_0.gguf` against the `.asmbin` made from it by `scripts/gguf_to_asmbin.py`: stdout, token ids, logits | the same: exact build on six prompts, fast build with `il16sdot` on two ([MODELS.md](MODELS.md#qwen35-files)) | the same: exact build on two prompts |
+| That `.asmbin` on the x86 engine (`build/asm-llm-qwen35`), `scripts/verify_qwen35_real.sh -S` | the six golden checks against the Hugging Face reference pass | not run again |
+| Stock `Qwen3-0.6B-Q8_0.gguf`, `test-gguf-real-a64` with the project's export | not run | pass: same output as the `.asmbin` made from it (exact; fast with `il16sdot`), header and tokenizer section equal the export's, prompt ids equal |
+| `Qwen3-1.7B-Q4_K_M.gguf`, fast build, `scripts/gguf_ref.py --act-quant`, 12 positions | not run | logits within 1.4% of the spread of the numpy reference, same most likely token at all 12, KL 0.0007 |
+| Exact and fast binaries against the binaries of commit 36203e6 on generated Q4_K, Q6_K and mixed GGUF files | same logits | not run again |
 
-Not run at this commit: `test-rt-a64`, `test-q35-rt-a64`, `test-numa-a64`, `test-server`, `test-q35-server`, the x86 targets, `test-export`, `test-compat`, `test-power-scan-a64`, and of `test-baremetal-a64` everything but the load step. Not on hardware: anything of this section. Real files of the converted types other than Q6_K: none loaded ([MODELS.md](MODELS.md#tensor-types)).
+Never run on this work: `test-rt-a64`, `test-q35-rt-a64`, `test-numa-a64`, `test-server`, `test-q35-server`, the x86 targets, `test-export`, `test-power-scan-a64`, and of `test-baremetal-a64` everything but the load step. Not on hardware: anything of this section. Real files of the converted types other than Q6_K: none loaded ([MODELS.md](MODELS.md#tensor-types)).
 
 ## Not tested
 

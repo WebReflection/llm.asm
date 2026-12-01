@@ -21,7 +21,8 @@ unless --act-quant is given, which makes it round the same way. Without it
 single positions of a random-weight model can differ by a few percent of
 the spread; with it what is left is float summation order, the engine's
 own exp and a rounding that falls the other way here and there (the two
-generated test files: 3e-5 and 2e-3 of the spread; the test uses --tol 5e-3).
+generated test files: 3e-5 and 2e-3 of the spread; the test uses --tol 5e-3;
+a real Qwen3-1.7B Q4_K_M file: 1.4e-2 with it as without).
 
 With --also-file the same forward pass runs on the file's own values of the
 converted tensors (not requantized) as well, and the report says how far
