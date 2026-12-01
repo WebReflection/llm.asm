@@ -333,9 +333,8 @@ tcp_input:
         // Every record is in use. One that the application is not working on
         // gives way: the oldest handshake whose SYN-ACK has gone unanswered
         // once already (a SYN nobody followed up), then the answered connection
-        // whose close has waited
-        // longest, if the peer has acknowledged everything or been silent for
-        // LINGER_NS. That one is reset.
+        // whose close has waited longest, if the peer has acknowledged
+        // everything or been silent for LINGER_NS. That one is reset.
         bl      plat_clock_ns
         str     x0, [x29, #104]
         mov     x13, #0                         // candidate
