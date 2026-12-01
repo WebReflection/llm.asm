@@ -1,6 +1,6 @@
 # Models and weight files
 
-The engines read `.asmbin` files written by `scripts/export_weights.py`. Every dimension comes from the file header. The ARM64 engine also reads a stock Qwen3 GGUF file with Q8_0 weights directly ([GGUF](#gguf)).
+The engines read `.asmbin` files written by `scripts/export_weights.py`. Every dimension comes from the file header. The ARM64 engine also reads stock Qwen3 and Qwen3.5 GGUF files directly ([GGUF](#gguf)).
 
 ## Qwen3
 
@@ -106,11 +106,11 @@ The ARM64 engine (Linux binary and bare-metal image) loads a GGUF file as it is 
 | | |
 |---|---|
 | Container | GGUF version 3: header, key / value table, tensor table. Another version is refused as any file that is no model (`error: failed to load .asmbin model`) |
-| Architecture | `general.architecture` = `qwen3`; dimensions from `qwen3.block_count`, `embedding_length`, `feed_forward_length`, `attention.head_count`, `head_count_kv`, `key_length`, `layer_norm_rms_epsilon`, `rope.freq_base`, `context_length` |
+| Architecture | `general.architecture` = `qwen3` or `qwen35`; dimensions from `<architecture>.block_count`, `embedding_length`, `feed_forward_length`, `attention.head_count`, `head_count_kv`, `key_length`, `layer_norm_rms_epsilon`, `rope.freq_base`, `context_length`; a Qwen3.5 file also needs the keys listed [below](#qwen35-files). A key under the other architecture's prefix is refused |
 | Tensors | Q8_0, Q4_K and Q6_K matrices, F32 norm vectors; the types may change from tensor to tensor and from layer to layer, as in a Q4_K_M file ([below](#q4_k_m-files)). Any other type (F16, F32 matrices, the other K formats), and Q4_K or Q6_K on rows that are not a multiple of 256 weights, is refused with one line naming the tensor and the type (`error: GGUF tensor blk.1.ffn_up.weight has type Q4_K, which is not supported`) |
-| Tokenizer | built at load from `tokenizer.ggml.tokens`, `token_type` and `merges` (`tokenizer.ggml.model` must be `gpt2`): the same tables an export has |
-| Chat template | not interpreted. The engine's built-in Qwen template is used, and a file whose `tokenizer.chat_template` is not a known Qwen template (by its hash; two entries: Qwen3 as Qwen publishes it, and the variant in Unsloth's Qwen3 files) is refused |
-| Context | the smaller of `qwen3.context_length` and 4096 (the exporter's default), then `-c` |
+| Tokenizer | built at load from `tokenizer.ggml.tokens`, `token_type` and `merges` (`tokenizer.ggml.model` must be `gpt2`): the same tables an export has. Qwen3: the nine tokens of the chat template must be at the ids the engine has built in. Qwen3.5: their ids are taken from the vocabulary (the first token with each text) |
+| Chat template | not interpreted. The engine's built-in Qwen template is used, and a file whose `tokenizer.chat_template` is not a known Qwen template (by its hash) is refused. Known: for `qwen3`, Qwen3 as Qwen publishes it and the variant in Unsloth's Qwen3 files; for `qwen35`, the template in Unsloth's Qwen3.5-2B file. A template known for one architecture is refused in a file of the other |
+| Context | the smaller of `context_length` and 4096 (the exporter's default), then `-c` |
 | Exact mode | allowed: Q8_0 and Q4_K values are moved, not recomputed; the Q6_K conversion is integer arithmetic and one correctly rounded float32 product and quotient per block, the same on any machine |
 
 What a stock file holds, recorded from `Qwen3-0.6B-Q8_0.gguf` (Qwen/Qwen3-0.6B-GGUF, 639,446,688 bytes): 28 metadata keys (`general.architecture`, `type`, `name`, `finetune`, `basename`, `size_label`, `quantization_version`, `file_type`; the ten `qwen3.*` keys above and `attention.value_length`; `tokenizer.ggml.model`, `pre` = `qwen2`, `tokens` (151,936), `token_type`, `merges` (151,387), `eos_token_id`, `padding_token_id`, `bos_token_id`, `add_bos_token`; `tokenizer.chat_template`, 4100 bytes), 310 tensors: 197 Q8_0, 113 F32; tensor data from byte 5,951,136.
@@ -120,6 +120,35 @@ Checked with that file under emulation (2026-11-30, `make test-gguf-real-a64`):
 - The engine prints the same text and token ids and writes the same logits for the GGUF as for the `.asmbin` that `scripts/gguf_to_asmbin.py` (the Python reference of the conversion) makes from it, in exact mode and in fast mode with `il16sdot`.
 - The header and the whole tokenizer section built from the GGUF are byte-identical with those of the project's own export of Qwen3-0.6B, so prompts get the same token ids.
 - The weights are not the same numbers as the project's export: the two files were quantized separately (0.8% of the embedding's int8 values differ by one; in the layer matrices a third of the values and half of the block scales differ). The two prompts tried gave the same generated ids and text from both files, with different logits. Byte-identical output between a stock GGUF and an export is not to be expected in general.
+
+### Qwen3.5 files
+
+A Qwen3.5 file (`general.architecture` = `qwen35`) is loaded into the layout of the `.asmbin` v3 ([scripts/ASMBIN_V3.md](../scripts/ASMBIN_V3.md)); the forward pass is the one an exported Qwen3.5 file runs.
+
+| In the file | In the engine |
+|---|---|
+| `qwen35.full_attention_interval` n | layer l is full attention when l + 1 is a multiple of n, else Gated DeltaNet |
+| `qwen35.ssm.time_step_rank`, `ssm.group_count`, `ssm.state_size`, `ssm.inner_size`, `ssm.conv_kernel` | key heads, value heads, key head dim, value heads x value head dim, conv taps; the shapes the kernels have are checked as for an `.asmbin` |
+| `qwen35.rope.dimension_count` | rotary dims per head |
+| norm vectors (`attn_norm`, `post_attention_norm`, `attn_q_norm`, `attn_k_norm`, `output_norm`), `ssm_norm`, `ssm_dt.bias` | as they are: the file's norm weights already hold 1 + w |
+| `ssm_a` | as it is: the file holds -exp(A_log) |
+| `ssm_conv1d.weight`, F32 [channel][tap] | transposed to [tap][channel] |
+| `ssm_alpha.weight`, `ssm_beta.weight` (Q8_0 in a Q8_0 file) | float32, scale x value: exact. The engine keeps these two small matrices in float32 |
+| `attn_qkv.weight`, `attn_gate.weight` | one matrix, qkv rows then gate rows |
+| `attn_q.weight` of a full-attention layer: per head, head_dim rows of q, then head_dim rows of the output gate | the q rows of all heads, attn_k, attn_v, then the gate rows of all heads, as one matrix |
+| `ssm_out.weight`, `attn_output.weight`, `ffn_gate` with `ffn_up`, `ffn_down`, `token_embd.weight` | as for Qwen3 |
+| token ids of the chat template, sampling limit | the first token with each text; ids from the last entry that is not UNUSED on are never picked (248077 for Qwen3.5-2B) |
+
+Recorded from `Qwen3.5-2B-Q8_0.gguf` (Unsloth's quantization, 2,012,012,800 bytes): 46 metadata keys, 320 tensors (187 Q8_0, 133 F32), no vision tensors; `tokenizer.ggml.pre` = `qwen35`; 248,320 tokens (243 UNUSED entries from 248077 on), 247,587 merges; chat template 7816 bytes (without `enable_thinking` it renders the empty think block, as the engine does without `--think`); tensor data from byte 10,961,920.
+
+Checked with that file (2026-11-30):
+
+- `scripts/gguf_to_asmbin.py` makes an `.asmbin` v3 of it: 2,015,746,176 bytes, and every header field (section offsets, token ids, sampling limit, layer type mask) equals the value [scripts/ASMBIN_V3.md](../scripts/ASMBIN_V3.md) lists for the project's export of the Hugging Face checkpoint. On that file the x86 engine (`build/asm-llm-qwen35`, native) passes the six golden checks of `scripts/verify_qwen35_real.sh -S` against the Hugging Face float32 reference: prompt token ids, generated ids ("Hello there!"), top five of the first position, the sixteen forced ids, same output at 1 and 2 threads.
+- Under emulation the ARM engine prints the same text and token ids and writes the same logits for the GGUF as for that `.asmbin`: exact mode on six prompts (two of `make test-gguf-real-a64`; the golden prompt; one with `--think`, 24 tokens; one of code; one with `--raw` at one thread), fast mode with `il16sdot` on two. The compared logits files are 7.9 to 24.8 MB each.
+- The built-in chat template gives the text the file's template renders (jinja2) for a user turn with `enable_thinking` true, false and absent, on a small model with the file's vocabulary.
+- Memory: the peak resident size of the emulator process was 2,000,012 to 2,000,444 kB with the GGUF (the file is 1,964,856 kB) and 1,991,020 to 1,994,044 kB with the `.asmbin`, exact build, 2 threads, context 2048. The GGUF's tokenizer tables are built in memory (the merge table alone is 8 MB) where an `.asmbin`'s merge table is mapped from the file.
+
+Not compared: the project's own export of the Hugging Face checkpoint (not at hand: the weights of the two differ in any case, a stock file's `ssm_alpha` / `ssm_beta` are Q8_0 where the export has float32). Not run: this file on hardware, other Qwen3.5 sizes, the bare-metal image with a Qwen3.5 GGUF.
 
 ### Q4_K_M files
 
@@ -149,7 +178,7 @@ Checked with that file under emulation (2026-11-30, fast build, `r2pf512` and `q
 
 On hardware (2026-11-30, c7g.xlarge, bare-metal image at commit ae525e5, [BAREMETAL.md](BAREMETAL.md#load-step)): the stock `Qwen3-0.6B-Q8_0.gguf` and `Qwen3-1.7B-Q4_K_M.gguf` each boot as the image's model file, and the served completion equals the Linux binary's answer on the same file; 103.8 and 40.6 tokens/s; the Q4_K_M file is 1197 MiB in memory against 1056 MiB on disk, because its Q6_K tensors become 8-bit.
 
-Not done: F16 and F32 matrices and the other K formats (Q3_K, Q5_K, Q2_K), a 6-bit kernel, perplexity of a Q4_K_M file, a comparison with llama.cpp on the same file, Qwen3.5, GGUF on other instance types or under the Linux binary's native suites, GGUF versions 1 and 2, big-endian files. `tokenizer.ggml.pre` is not read: the pre-tokenizer is the build's default or `--pretok` / `--no-pretok`, for any model file.
+Not done: F16 and F32 matrices and the other K formats (Q3_K, Q5_K, Q2_K), a 6-bit kernel, perplexity of a Q4_K_M file, a comparison with llama.cpp on the same file, a Qwen3.5 GGUF on hardware, GGUF on other instance types or under the Linux binary's native suites, GGUF versions 1 and 2, big-endian files. `tokenizer.ggml.pre` is not read: the pre-tokenizer is the build's default or `--pretok` / `--no-pretok`, for any model file, and its expression is Qwen3's. A Qwen3.5 file names another one (`qwen35`; llama.cpp's implementation of it takes combining marks, `\p{M}`, together with letters), which neither engine here has, for `.asmbin` or GGUF: text with combining marks can get other token ids than the reference tokenizer gives.
 
 ## Format versions
 

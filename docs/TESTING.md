@@ -56,7 +56,7 @@ Needs `qemu-system-aarch64`, AArch64 UEFI firmware (`qemu-efi-aarch64`), `mtools
 | `test-gguf-real-a64 GGUF=file [GGUF_ASMBIN=export]` | the same on a real file, one kernel per build; with the project's export of the same model, that the tokenizer tables built from the GGUF are byte-identical with the export's and the prompts get the same ids |
 | `scripts/gguf_ref.py --gguf file --bin engine [--run ...] [--also-file]` | not a make target: the engine's logits for a GGUF file against a numpy forward pass on the weights the loader makes from it (needed for a Q4_K_M file, which has no `.asmbin` form); `--also-file` adds the distance between the file's own Q6_K values and the requantized ones |
 
-The chat template the generated files carry is `aarch64/tests/qwen3_chat_template.jinja`: Qwen's template, copied unchanged from the stock Qwen3-0.6B GGUF (Qwen/Qwen3-0.6B-GGUF, Apache License 2.0). The engine holds only its hash; the test files need the text to be accepted.
+The chat template the generated files carry is `aarch64/tests/qwen3_chat_template.jinja`: Qwen's template, copied unchanged from the stock Qwen3-0.6B GGUF (Qwen/Qwen3-0.6B-GGUF, Apache License 2.0). The Qwen3.5-shaped files carry `aarch64/tests/qwen35_chat_template.jinja`, copied unchanged from Unsloth's Qwen3.5-2B GGUF (Apache License 2.0). The engine holds only its hash; the test files need the text to be accepted.
 
 | Target | Covers |
 |---|---|
