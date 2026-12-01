@@ -448,6 +448,9 @@ ifeq ($(Q8_VARIANT),rt)
 $(warning A64_PORTABLE=1: run-time kernel selection needs SDOT; using Q8_VARIANT=15)
 Q8_VARIANT := 15
 endif
+ifneq ($(filter 1 2 15,$(Q8_VARIANT)),$(Q8_VARIANT))
+$(error A64_PORTABLE=1 supports Q8_VARIANT 1, 2 and 15 only: variants 16/19 (Q8_R=4) use v30/v31 as accumulators, which the portable SDOT emulation needs as scratch)
+endif
 endif
 Q8_VARIANTS := 1 2 15 16 19
 A64_MODE    := $(if $(filter 1,$(A64_EXACT)),exact,fast)
