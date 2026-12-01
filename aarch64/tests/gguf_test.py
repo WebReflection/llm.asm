@@ -134,10 +134,11 @@ def main():
                 if exp:
                     binary = dict(bins)[name]
                     e = run(runner, binary, exp, prompt, 12, 2, k, tmp, "e")
-                    same_p = g[1].split(b"PROMPT_TOKENS:")[1].split(b"\n")[0] == e[1].split(b"PROMPT_TOKENS:")[1].split(b"\n")[0]
+                    ids = [x[2].split(b"PROMPT_TOKENS:")[1].split(b"\n")[0] for x in (g, e)]   # (on stderr)
+                    same_p = ids[0] == ids[1]
                     check("%s %r: prompt token ids equal the export's" % (name, prompt[:24]), same_p)
                     print("INFO  %s %r: generated text and ids %s the export's; logits %s"
-                          % (name, prompt[:24], "equal" if g[1] == e[1] else "differ from",
+                          % (name, prompt[:24], "equal" if g[1:3] == e[1:3] else "differ from",
                              "equal" if g[3] == e[3] else "differ (other quantized weights)"))
     print("gguf_test: %d failure(s)" % len(fails))
     return 1 if fails else 0
