@@ -25,7 +25,7 @@ set -eu
 : "${HTTP_PORT:=8080}"
 : "${PROMPT:=Explain how a CPU cache works in 3 concise sentences.}"
 : "${MAX_TOKENS:=48}"
-: "${VOLUME_GIB:=2}"                            # must hold the disk image (0.6B model: 0.7 GiB)
+: "${VOLUME_GIB:=}"                             # volume for the disk image; empty: the model's size plus 1 GiB, rounded up
 export AWS_PROFILE AWS_REGION AWS_DEFAULT_REGION="$AWS_REGION"
 
 HERE=$(cd "$(dirname "$0")" && pwd)

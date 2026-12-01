@@ -21,6 +21,9 @@ aws ec2 wait instance-running --instance-ids "$HELPER"
 AZ=$(aws ec2 describe-instances --instance-ids "$HELPER" \
      --query 'Reservations[0].Instances[0].Placement.AvailabilityZone' --output text)
 
+if [ -z "$VOLUME_GIB" ]; then
+	VOLUME_GIB=$(( $(aws s3api head-object --bucket "$BUCKET" --key "$MODEL_KEY" --query ContentLength --output text) / 1073741824 + 2 ))
+fi
 VOL=$(aws ec2 create-volume --availability-zone "$AZ" --size "$VOLUME_GIB" --volume-type gp3 \
       --tag-specifications "ResourceType=volume,Tags=[{Key=Name,Value=llm-asm-baremetal-$RUN}]" \
       --query VolumeId --output text)

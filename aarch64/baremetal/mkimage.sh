@@ -16,7 +16,9 @@ if [ -n "$model" ] && [ "$(stat -c %s "$model")" -ge 4294967296 ]; then
 fi
 mib=$(( (bytes + (bytes >> 6)) / 1048576 + 8 ))
 [ "$mib" -lt 40 ] && mib=40
-part=$(mktemp)
+# beside the output: /tmp is often a small tmpfs and the partition is as large as the model
+mkdir -p "$(dirname "$out")"
+part=$(mktemp "$out.part.XXXXXX")
 trap 'rm -f "$part"' EXIT
 truncate -s "${mib}M" "$part"
 mkfs.fat -F 32 -n LLMASM "$part" >/dev/null
