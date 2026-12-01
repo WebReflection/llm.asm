@@ -3,6 +3,8 @@
 #   \EFI\BOOT\BOOTAA64.EFI   the bare-metal image
 #   \LLM.CFG                 configuration (see platform/cfg.s)
 #   \<model file>            payload named by model= in LLM.CFG (optional)
+#   \LICENSES\*              the files of $LICENSES_DIR, if that is set: licence
+#                            texts and the notice (scripts/dist/licenses.sh)
 # Usage: mkimage.sh OUT.img BOOTAA64.EFI LLM.CFG [MODEL [NAME_ON_DISK]]
 # Needs dosfstools (mkfs.fat), mtools (mmd, mcopy) and gdisk (sgdisk).
 set -eu
@@ -26,6 +28,10 @@ mmd -i "$part" ::/EFI ::/EFI/BOOT
 mcopy -i "$part" "$efi" ::/EFI/BOOT/BOOTAA64.EFI
 mcopy -i "$part" "$cfg" ::/LLM.CFG
 [ -n "$model" ] && mcopy -i "$part" "$model" "::/$name"
+if [ -n "${LICENSES_DIR:-}" ]; then
+	mmd -i "$part" ::/LICENSES
+	mcopy -i "$part" "$LICENSES_DIR"/* ::/LICENSES/
+fi
 rm -f "$out"
 truncate -s "$((mib + 2))M" "$out"
 sgdisk -o -n 1:2048:+${mib}M -t 1:ef00 -c 1:"EFI system" "$out" >/dev/null

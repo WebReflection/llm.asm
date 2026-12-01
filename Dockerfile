@@ -29,6 +29,12 @@ ARG DEBIAN_IMAGE=debian:bookworm-slim
 # Replaced by --build-context hf-weights=DIR. Empty by default.
 FROM scratch AS hf-weights
 
+# Replaced by --build-context licenses=DIR: the licence texts and the notice
+# for this image's contents (scripts/dist/licenses.sh), copied to /licenses.
+# Empty by default: an image built without it carries no notices and is not
+# for redistribution (docs/DISTRIBUTION.md).
+FROM scratch AS licenses
+
 # ---- tools (build platform): nasm + binutils for both engines, python3 + numpy for the export ----
 FROM --platform=$BUILDPLATFORM ${DEBIAN_IMAGE} AS tools
 RUN apt-get update \
@@ -47,7 +53,7 @@ COPY scripts/export_weights.py /src/scripts/export_weights.py
 COPY docker/export_weights.sh /src/docker/export_weights.sh
 COPY --from=hf-weights / /weights/
 RUN SCALE_DTYPE="$SCALE_DTYPE" HF_DOWNLOAD="$HF_DOWNLOAD" HF_REPO="$HF_REPO" HF_REVISION="$HF_REVISION" \
-    WEIGHTS_IN=/weights OUT=/out/model.asmbin EXPORT_PY=/src/scripts/export_weights.py \
+    WEIGHTS_IN=/weights OUT=/out/model.asmbin EXTRA_OUT=/out/extra EXPORT_PY=/src/scripts/export_weights.py \
     sh /src/docker/export_weights.sh
 
 # ---- (b) engine for TARGETARCH, built with the top-level Makefile ----
@@ -56,13 +62,21 @@ ARG TARGETARCH
 ARG FAST_Q8=1
 ARG A64_EXACT=0
 ARG Q8_VARIANT=rt
+# x86-64 only: qwen3 (default build) or qwen35 (the Qwen3.5 build, which reads
+# Qwen3.5 files only). The ARM engine is one binary for both.
+ARG MODEL_ARCH=qwen3
 COPY Makefile /src/Makefile
 COPY shared/ /src/shared/
 COPY 01-qwen3-inference/ /src/01-qwen3-inference/
 COPY aarch64/ /src/aarch64/
 RUN mkdir -p /out && case "$TARGETARCH" in \
-      amd64) make inference HOST_ARCH=x86_64 LD=x86_64-linux-gnu-ld FAST_Q8="$FAST_Q8" \
-             && cp build/asm-llm /out/asm-llm ;; \
+      amd64) case "$MODEL_ARCH" in \
+               qwen3)  make inference HOST_ARCH=x86_64 LD=x86_64-linux-gnu-ld FAST_Q8="$FAST_Q8" \
+                       && cp build/asm-llm /out/asm-llm ;; \
+               qwen35) make inference MODEL_ARCH=qwen35 HOST_ARCH=x86_64 LD=x86_64-linux-gnu-ld FAST_Q8="$FAST_Q8" \
+                       && cp build/asm-llm-qwen35 /out/asm-llm ;; \
+               *) echo "unsupported MODEL_ARCH '$MODEL_ARCH' (qwen3 or qwen35)" >&2; exit 1 ;; \
+             esac ;; \
       arm64) make inference-a64 A64_PREFIX=aarch64-linux-gnu- A64_EXACT="$A64_EXACT" Q8_VARIANT="$Q8_VARIANT" \
              && cp build/a64/asm-llm /out/asm-llm ;; \
       *) echo "unsupported TARGETARCH '$TARGETARCH' (amd64 or arm64)" >&2; exit 1 ;; \
@@ -104,6 +118,7 @@ LABEL org.opencontainers.image.source="https://github.com/jpr5/llm.asm" \
       org.opencontainers.image.licenses="MIT"
 COPY --from=engine /out/asm-llm /asm-llm
 COPY --from=weights /out/model.asmbin /model/model.asmbin
+COPY --from=licenses / /licenses/
 USER 65532:65532
 ENTRYPOINT ["/asm-llm", "-m", "/model/model.asmbin"]
 CMD ["--chat"]
@@ -111,12 +126,17 @@ CMD ["--chat"]
 # ---- (e) server: engine + model + HTTP front end (PID 1), non-root ----
 FROM scratch AS server
 ARG MODEL_NAME=qwen3-0.6b
+# /model/model.asmbin.kev for an image of a Kev decision model (the head file
+# beside the pre-exported .asmbin in hf-weights); empty: no /v1/systemone
+ARG KEV_HEAD=""
 LABEL org.opencontainers.image.source="https://github.com/jpr5/llm.asm" \
       org.opencontainers.image.licenses="MIT"
 COPY --from=engine /out/asm-llm /asm-llm
 COPY --from=weights /out/model.asmbin /model/model.asmbin
+COPY --from=weights /out/extra/ /model/
 COPY --from=frontend /out/server /server
-ENV LISTEN=:8080 ENGINE_PATH=/asm-llm MODEL_PATH=/model/model.asmbin MODEL_NAME=${MODEL_NAME}
+COPY --from=licenses / /licenses/
+ENV LISTEN=:8080 ENGINE_PATH=/asm-llm MODEL_PATH=/model/model.asmbin MODEL_NAME=${MODEL_NAME} KEV_HEAD=${KEV_HEAD}
 USER 65532:65532
 EXPOSE 8080
 HEALTHCHECK --interval=15s --timeout=5s --start-period=120s --retries=3 CMD ["/server", "-healthcheck"]
