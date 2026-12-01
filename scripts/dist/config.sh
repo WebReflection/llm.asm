@@ -149,3 +149,56 @@ cert_identity() {
 	fi
 	: "${ATTEST_TYPE:=$SOURCE_URL/attestations/model/v1}"
 }
+
+# --- cloud publication (publish-aws.sh, publish-azure.sh, publish-gcp.sh) ---
+# cap VAR CMD...: VAR=$(CMD); under --dry-run print CMD and set VAR to <VAR>
+cap() {
+	_var=$1; shift
+	if [ -n "$DRY_RUN" ]; then
+		printf '+ %s=$(%s)\n' "$_var" "$(q "$@")"
+		eval "$_var='<$_var>'"
+	else
+		_val=$("$@") || die "failed: $(q "$@")"
+		eval "$_var=\$_val"
+	fi
+}
+# a name a cloud accepts: lower-case letters, digits and hyphens
+safe() { printf '%s' "$1" | tr 'A-Z._' 'a-z--' | tr -cd 'a-z0-9-'; }
+
+# raw_image: IMG (default: what raw-image.sh built for the row), checked
+# against its .sha256; GIB its size rounded up. A public image must not hold
+# a token.
+raw_image() {
+	: "${VISIBILITY:=public}"
+	case $VISIBILITY in public|private) ;; *) die "VISIBILITY is public or private" ;; esac
+	RAWNAME="$PROJECT-$ROW-v$VERSION-arm64.img"
+	: "${IMG:=$WORK/raw/$RAWNAME}"
+	if [ ! -f "$IMG" ]; then
+		[ -n "$DRY_RUN" ] || die "no $IMG: run raw-image.sh $ROW first (or IMG=file)"
+		say "# note: $IMG does not exist yet; sizes below are unknown"
+		GIB="?"
+		return 0
+	fi
+	sh "$DIST/verify.sh" --raw "$IMG" >/dev/null || die "$IMG does not match its checksum or signature"
+	GIB=$(( ($(wc -c < "$IMG") + 1073741823) / 1073741824 ))
+	_cfg=$(MTOOLS_SKIP_CHECK=1 mtype -i "$IMG@@1048576" ::/LLM.CFG 2>/dev/null | tr -d '\r') || die "$IMG: cannot read LLM.CFG (mtools)"
+	if printf '%s\n' "$_cfg" | grep -q '^token='; then
+		[ "$VISIBILITY" = private ] || die "$IMG has a token= line in LLM.CFG: an image with a secret is never made public (VISIBILITY=private for your own account)"
+	elif [ "$VISIBILITY" = private ]; then
+		say "# note: LLM.CFG has no token: the API of this image is open to whoever reaches its port"
+	fi
+	if printf '%s\n' "$_cfg" | grep -q '^trace=1'; then say "# note: LLM.CFG has trace=1 (verbose console)"; fi
+	return 0
+}
+
+# publish_gate: after the plan was printed. Under --dry-run the commands are
+# printed; otherwise nothing runs without PUBLISH=yes.
+publish_gate() {
+	if [ -n "$DRY_RUN" ]; then say "# dry run: the commands that would run:"; return 0; fi
+	if [ "${PUBLISH:-}" != yes ]; then
+		say ""
+		say "Nothing was done. To create the resources above, run again with PUBLISH=yes"
+		say "(--dry-run prints the commands)."
+		exit 2
+	fi
+}
