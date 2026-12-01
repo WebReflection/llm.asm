@@ -38,7 +38,9 @@ Q4_K_S files), and Qwen3.5-shaped files (synth-q*.gguf, bad35-*.gguf, with
 qwen35_chat_template.jinja); the comments in main() list them.
 
 synth-p1.gguf and synth-p35.gguf are synth-g1 and synth-q1 with a vocabulary
-made for the pre-tokenizer test (PIECE_TEXTS below).
+made for the pre-tokenizer test (PIECE_TEXTS below). synth-ta.gguf and
+synth-tb.gguf are synth-g1 with the chat templates of Unsloth's Qwen3 GGUF
+files (qwen3_chat_template_unsloth_a.jinja: Qwen3-1.7B; _b: Qwen3-0.6B).
 
 DIR/gguf.json lists them. The container is written by this script (python3 +
 numpy), in the layout of GGUF version 3: header, key / value table, tensor
@@ -535,6 +537,14 @@ def main():
         tpl = kw.pop("template", template35)
         open(os.path.join(a.out, name + ".gguf"), "wb").write(build35(np.random.default_rng(a.seed + 2), tpl, **kw))
         files["bad"][name + ".gguf"] = line
+    # g1 with the two chat templates of Unsloth's Qwen3 files (other text than Qwen's, the same output for
+    # what the engine renders): accepted, and the same bytes as g1
+    files["template"] = []
+    for n in "ab":
+        tpl = open(os.path.join(HERE, "qwen3_chat_template_unsloth_%s.jinja" % n), "rb").read()
+        blob, _ = build(np.random.default_rng(a.seed), tpl)
+        open(os.path.join(a.out, "synth-t%s.gguf" % n), "wb").write(blob)
+        files["template"].append("synth-t%s.gguf" % n)
     # The pre-tokenizer test's files: g1 and q1 with the vocabulary of PIECE_TEXTS
     files["pretok"] = ["synth-p1.gguf", "synth-p35.gguf"]
     blob, _ = build(np.random.default_rng(a.seed), template,
@@ -549,7 +559,7 @@ def main():
     open(os.path.join(a.out, "bad-cut-data.gguf"), "wb").write(good[:len(good) - 4096])
     files["bad"]["bad-cut-data.gguf"] = "error: a tensor in the model header lies outside the file"
     json.dump(files, open(os.path.join(a.out, "gguf.json"), "w"), indent=1)
-    print("wrote %d files to %s (synth-g1.gguf: %d bytes)" % (2 + len(bad) + 21, a.out, len(good)))
+    print("wrote %d files to %s (synth-g1.gguf: %d bytes)" % (2 + len(bad) + 23, a.out, len(good)))
 
 
 if __name__ == "__main__":

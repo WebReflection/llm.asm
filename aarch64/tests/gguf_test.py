@@ -127,6 +127,13 @@ def main():
                             capture_output=True, timeout=3600)
                         check("%s %s %s: logits agree with the numpy reference on the weights the loader makes"
                               % (f, name, " ".join(k)), p.returncode == 0, (p.stdout + p.stderr).decode(errors="replace"))
+            # other known chat templates: the file is accepted and gives what synth-g1 gives
+            for f in files.get("template", []):
+                for name, binary in bins:
+                    g = run(runner, binary, os.path.join(a.dir, f), PROMPTS[0], a.n, 2, [], tmp, "t")
+                    r = run(runner, binary, os.path.join(a.dir, "synth-g1.gguf"), PROMPTS[0], a.n, 2, [], tmp, "s")
+                    check("%s %s: accepted, the output of synth-g1.gguf" % (f, name),
+                          g[0] == 0 and g == r and len(g[3]) > 0, g[2].decode(errors="replace"))
             for f, line in sorted(files["bad"].items()):
                 for name, binary in bins:
                     p = subprocess.run(runner + [binary, "-m", os.path.join(a.dir, f), "-p", "hello", "-n", "2"],

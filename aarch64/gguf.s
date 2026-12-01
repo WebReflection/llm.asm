@@ -3082,6 +3082,9 @@ gg_templates:
         .quad   0x25c53352722a3ce6              // Qwen3 (Qwen/Qwen3-0.6B-GGUF, 4100 bytes)
         .quad   0x16df8fc8bc7d0164              // Qwen3 as Unsloth's GGUF files carry it (4761 bytes):
                                                 // the same output, tool-call loop and splits reworded
+        .quad   0xb54ff7c6019392bd              // and as Unsloth's Qwen3-0.6B files carry it (4905 bytes):
+                                                // that one with an assistant message's content allowed
+                                                // to be absent and blank reasoning text left out
         .quad   0
 gg_templates35:
         .quad   0xec78de75eacfb478              // Qwen3.5 as Unsloth's GGUF files carry it (7816 bytes)
