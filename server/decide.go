@@ -286,7 +286,8 @@ func (s *Server) handleDecide(w http.ResponseWriter, r *http.Request) {
 
 	// Per question: the time from the previous question's last score (the
 	// end of the shared prefill for the first) to its own last score, as
-	// the server saw the frames arrive. One question: the engine's own time.
+	// the server saw the frames arrive. One question: the engine's time for
+	// the whole request, since nothing is shared.
 	decisions := make([]map[string]any, 0, len(p.questions))
 	o := 0
 	prev := time.Duration(done.PrefillNS)
@@ -295,7 +296,9 @@ func (s *Server) handleDecide(w http.ResponseWriter, r *http.Request) {
 		o += len(q.Options)
 		at := sc[len(sc)-1].At
 		ms := float64(at-prev) / 1e6
-		if len(p.questions) == 1 || at == 0 {
+		if len(p.questions) == 1 {
+			ms = float64(done.PrefillNS+done.DecodeNS) / 1e6
+		} else if at == 0 {
 			ms = float64(done.DecodeNS) / 1e6 / float64(len(p.questions))
 		}
 		prev = at

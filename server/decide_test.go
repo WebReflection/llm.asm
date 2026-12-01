@@ -217,7 +217,7 @@ func TestDecideResponse(t *testing.T) {
 	resp, m = postDecide(t, ts, `{"input":"x","questions":[{"options":["a","b","c"]}]}`)
 	d := m["decisions"].([]any)[0].(map[string]any)
 	if resp.StatusCode != 200 || d["choice"] != "b" || d["logprobs"].(map[string]any)["a"] != minLogprob ||
-		d["probabilities"].(map[string]any)["a"] != 0.0 || d["ms"] != 2.0 {
+		d["probabilities"].(map[string]any)["a"] != 0.0 || d["ms"] != 6.0 {
 		t.Fatalf("%d %v", resp.StatusCode, d)
 	}
 	var mb strings.Builder
