@@ -1,0 +1,304 @@
+// ============================================================================
+// tokenizer.s -- AArch64 port of shared/tokenizer.asm.
+// Byte-level BPE encoder, raw token-byte writer and Qwen3 chat template.
+//
+// Uses the pre-built Fibonacci-hashed open-addressing merge table directly
+// from the loaded model (zero heap allocations, zero libc).
+//
+//   tok_encode_bpe        (x0 text, x1 len, x2 uint32 *out, x3 max_toks) -> x0 n
+//   tok_build_chat_prompt (x0 prompt, x1 out, x2 max_toks, x3 raw, x4 think) -> x0 n
+//   tok_write_stdout      (x0 token_id)
+// AAPCS64; never touches x18.
+// ============================================================================
+
+        .arch   armv8.2-a+dotprod
+        .include "constants.inc"
+
+        .text
+        .global tok_encode_bpe
+        .global tok_build_chat_prompt
+        .global tok_write_stdout
+
+.macro  ADDR reg, sym
+        adrp    \reg, \sym
+        add     \reg, \reg, :lo12:\sym
+.endm
+
+.macro  MOVW reg, imm
+        movz    \reg, #((\imm) & 0xFFFF)
+        movk    \reg, #(((\imm) >> 16) & 0xFFFF), lsl #16
+.endm
+
+// ----------------------------------------------------------------------------
+// uint64 tok_encode_bpe(const uint8 *text, uint64 len, uint32 *out_toks, uint64 max_toks)
+// Leaf function: x9 = b2t, x10 = ht, x11 = ht_mask, x2 = toks, x12 = n,
+// x13 = best_rank, x14 = best_idx, x15 = best_merged, x16 = FIB_MULT_64.
+// ----------------------------------------------------------------------------
+        .type tok_bpe_piece, %function
+tok_bpe_piece:
+        cmp     x1, x3
+        csel    x1, x1, x3, ls                  // len = min(len, max_toks)
+        cbz     x1, .Lbpe_ret_zero
+
+        ADDR    x8, g_ctx
+        ldr     x9, [x8, #CTX_B2T_PTR]          // uint32 byte_to_tok[256]
+        ldr     x10, [x8, #CTX_HT_PTR]          // MergeEntry[524288]
+        ldr     x11, [x8, #CTX_HT_MASK]
+        mov     x12, x1                         // n = len
+
+        // Step 1: raw UTF-8 byte -> single-byte base token ID
+        mov     x3, #0
+1:
+        cmp     x3, x12
+        b.hs    2f
+        ldrb    w4, [x0, x3]
+        ldr     w4, [x9, x4, lsl #2]
+        str     w4, [x2, x3, lsl #2]
+        add     x3, x3, #1
+        b       1b
+2:
+        movz    x16, #0x7C15
+        movk    x16, #0x7F4A, lsl #16
+        movk    x16, #0x79B9, lsl #32
+        movk    x16, #0x9E37, lsl #48           // FIB_MULT_64
+
+        // Step 2: greedy lowest-rank BPE merge loop
+.Lbpe_loop:
+        cmp     x12, #2
+        b.lo    .Lbpe_done
+        mov     w13, #HT_EMPTY_RANK             // best_rank
+        mov     x14, #-1                        // best_idx
+        mov     w15, #0                         // best_merged
+        sub     x5, x12, #1                     // limit = n - 1
+        mov     x3, #0                          // i
+.Lbpe_scan:
+        cmp     x3, x5
+        b.hs    .Lbpe_scan_done
+        add     x6, x2, x3, lsl #2
+        ldp     w7, w8, [x6]
+        orr     x7, x8, x7, lsl #32             // key = (toks[i] << 32) | toks[i+1]
+        mul     x4, x7, x16
+        lsr     x4, x4, #HT_SHIFT               // slot
+.Lbpe_probe:
+        add     x6, x10, x4, lsl #4             // &ht[slot]
+        ldr     w8, [x6, #HT_RANK]
+        cmn     w8, #1                          // == HT_EMPTY_RANK ?
+        b.eq    .Lbpe_next
+        ldr     x1, [x6, #HT_KEY]
+        cmp     x1, x7
+        b.eq    .Lbpe_found
+        add     x4, x4, #1
+        and     x4, x4, x11
+        b       .Lbpe_probe
+.Lbpe_found:
+        cmp     w8, w13                         // rank < best_rank ?
+        b.hs    .Lbpe_next
+        mov     w13, w8
+        mov     x14, x3
+        ldr     w15, [x6, #HT_MERGED]
+.Lbpe_next:
+        add     x3, x3, #1
+        b       .Lbpe_scan
+
+.Lbpe_scan_done:
+        tbnz    x14, #63, .Lbpe_done            // no mergeable pair
+
+        // toks[best_idx] = best_merged, shift tail left by one
+        str     w15, [x2, x14, lsl #2]
+        add     x3, x14, #1
+        sub     x5, x12, #1
+3:
+        cmp     x3, x5
+        b.hs    4f
+        add     x6, x2, x3, lsl #2
+        ldr     w7, [x6, #4]
+        str     w7, [x6]
+        add     x3, x3, #1
+        b       3b
+4:
+        sub     x12, x12, #1
+        b       .Lbpe_loop
+
+.Lbpe_ret_zero:
+        mov     x0, #0
+        ret
+.Lbpe_done:
+        mov     x0, x12
+        ret
+        .size tok_bpe_piece, . - tok_bpe_piece
+
+// ----------------------------------------------------------------------------
+// uint64 tok_encode_bpe(const uint8 *text, uint64 len, uint32 *out_toks, uint64 max_toks)
+// The text cut into the pieces of the reference tokenizer's pre-tokenizer
+// (pretok.s), each encoded by itself: merges do not cross a piece. With
+// --no-pretok (g_tok_pretok = 0) the text is one piece, as upstream's
+// tokenizer has it. Same on x86 (shared/tokenizer.asm).
+// ----------------------------------------------------------------------------
+        .type tok_encode_bpe, %function
+tok_encode_bpe:
+        ADDR    x9, g_tok_pretok
+        ldr     x9, [x9]
+        cbz     x9, tok_bpe_piece
+        stp     x29, x30, [sp, #-64]!
+        mov     x29, sp
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        mov     x19, x0
+        mov     x20, x1
+        mov     x21, x2
+        mov     x22, x3
+        mov     x23, #0                         // tokens so far
+1:
+        cbz     x20, 2f
+        cmp     x23, x22
+        b.hs    2f
+        mov     x0, x19
+        mov     x1, x20
+        bl      pretok_next
+        mov     x24, x0
+        mov     x0, x19
+        mov     x1, x24
+        add     x2, x21, x23, lsl #2
+        sub     x3, x22, x23
+        bl      tok_bpe_piece
+        add     x23, x23, x0
+        add     x19, x19, x24
+        sub     x20, x20, x24
+        b       1b
+2:
+        mov     x0, x23
+        ldp     x19, x20, [sp, #16]
+        ldp     x21, x22, [sp, #32]
+        ldp     x23, x24, [sp, #48]
+        ldp     x29, x30, [sp], #64
+        ret
+        .size tok_encode_bpe, . - tok_encode_bpe
+
+// ----------------------------------------------------------------------------
+// uint64 tok_build_chat_prompt(const char *prompt, uint32 *out_toks,
+//                              uint64 max_toks, int raw_mode, int think_mode)
+// x0 = prompt, x1 = out_toks, x2 = max_toks, x3 = raw_mode, x4 = think_mode
+// (raw / think tested as full 64-bit values, as x86 `test r15, r15`).
+// ----------------------------------------------------------------------------
+        .type tok_build_chat_prompt, %function
+tok_build_chat_prompt:
+        stp     x29, x30, [sp, #-64]!
+        mov     x29, sp
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        str     x23, [sp, #48]
+
+        mov     x19, x0                         // prompt
+        mov     x20, x1                         // out_toks
+        mov     x21, x2                         // max_toks
+        mov     x22, x3                         // raw_mode
+        mov     x23, x4                         // think_mode
+
+        bl      str_len                         // x0 = prompt byte length
+
+        cbz     x22, 1f
+        // Raw mode: encode prompt directly without chat tags
+        mov     x1, x0
+        mov     x0, x19
+        mov     x2, x20
+        mov     x3, x21
+        bl      tok_encode_bpe
+        b       .Lcp_ret
+
+1:
+        // Template ids from g_ctx: the v3 header's, or the Qwen3 ids (model_init)
+        // Prefix: <|im_start|> user \n
+        ADDR    x12, g_ctx
+        ldr     w9, [x12, #CTX_TOK_IM_START]
+        str     w9, [x20, #0]
+        ldr     w9, [x12, #CTX_TOK_USER]
+        str     w9, [x20, #4]
+        ldr     w9, [x12, #CTX_TOK_NL]
+        str     w9, [x20, #8]
+
+        // Encode user message into out_toks + 3 (max_toks - 16)
+        mov     x1, x0
+        mov     x0, x19
+        add     x2, x20, #12
+        sub     x3, x21, #16
+        bl      tok_encode_bpe
+        add     x9, x0, #3                      // current count
+        ADDR    x12, g_ctx
+
+        // Suffix: <|im_end|> \n <|im_start|> assistant \n
+        add     x10, x20, x9, lsl #2
+        ldr     w11, [x12, #CTX_TOK_IM_END]
+        str     w11, [x10, #0]
+        ldr     w11, [x12, #CTX_TOK_NL]
+        str     w11, [x10, #4]
+        ldr     w11, [x12, #CTX_TOK_IM_START]
+        str     w11, [x10, #8]
+        ldr     w11, [x12, #CTX_TOK_ASSISTANT]
+        str     w11, [x10, #12]
+        ldr     w11, [x12, #CTX_TOK_NL]
+        str     w11, [x10, #16]
+        add     x9, x9, #5
+
+        // think_mode == 0: append the empty think block <think>\n\n</think>\n\n.
+        // think_mode != 0: Qwen3.5 appends "<think>\n", Qwen3 nothing.
+        add     x10, x20, x9, lsl #2
+        cbnz    x23, 3f
+        ldr     w11, [x12, #CTX_TOK_THINK_START]
+        str     w11, [x10, #0]
+        ldr     w11, [x12, #CTX_TOK_NL2]
+        str     w11, [x10, #4]
+        ldr     w11, [x12, #CTX_TOK_THINK_END]
+        str     w11, [x10, #8]
+        ldr     w11, [x12, #CTX_TOK_NL2]
+        str     w11, [x10, #12]
+        add     x9, x9, #4
+        b       2f
+3:
+        ldr     x11, [x12, #CTX_TPL_THINK_NL]
+        cbz     x11, 2f
+        ldr     w11, [x12, #CTX_TOK_THINK_START]
+        str     w11, [x10, #0]
+        ldr     w11, [x12, #CTX_TOK_NL]
+        str     w11, [x10, #4]
+        add     x9, x9, #2
+2:
+        mov     x0, x9
+.Lcp_ret:
+        ldp     x19, x20, [sp, #16]
+        ldp     x21, x22, [sp, #32]
+        ldr     x23, [sp, #48]
+        ldp     x29, x30, [sp], #64
+        ret
+        .size tok_build_chat_prompt, . - tok_build_chat_prompt
+
+// ----------------------------------------------------------------------------
+// void tok_write_stdout(uint32 token_id)
+// x0 = token_id (compared as 64-bit, as x86) -> raw UTF-8 token bytes to fd 1.
+// ----------------------------------------------------------------------------
+        .type tok_write_stdout, %function
+tok_write_stdout:
+        ADDR    x9, g_ctx
+        ldr     x10, [x9, #CTX_VOCAB_SIZE]
+        cmp     x0, x10
+        b.hs    1f
+        ldr     x10, [x9, #CTX_TOK_OFFS_PTR]
+        add     x10, x10, x0, lsl #2
+        ldp     w11, w12, [x10]                 // start, end offsets (zero-extended)
+        subs    x2, x12, x11                    // byte length
+        b.eq    1f
+        ldr     x1, [x9, #CTX_TOK_BYTES_PTR]
+        add     x1, x1, x11
+        mov     x0, #1                          // stdout
+        b       sys_write_all                   // tail call
+1:
+        ret
+        .size tok_write_stdout, . - tok_write_stdout
+
+        .data
+        .balign 8
+        .global g_tok_pretok
+g_tok_pretok:                                   // 1 = pre-tokenize as the reference does (the default;
+        .quad   1                               // --no-pretok / --pretok), as shared/tokenizer.asm
+        .bss
+        .balign 8

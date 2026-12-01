@@ -1,0 +1,373 @@
+// ============================================================================
+// pretok.s -- the pre-tokenizer of the Qwen tokenizers (--pretok).
+//
+// The reference tokenizer cuts the text into pieces before byte-level BPE,
+// with the regular expression (tokenizer.json, "pre_tokenizer")
+//
+//   (?i:'s|'t|'re|'ve|'m|'ll|'d) | [^\r\n\p{L}\p{N}]?\p{L}+ | \p{N}
+//   | ?[^\s\p{L}\p{N}]+[\r\n]* | \s*[\r\n]+ | \s+(?!\S) | \s+
+//
+// and merges never cross a piece. Without this step (the engine's default,
+// as upstream) code, indentation and digits can get other token ids than
+// the reference gives.
+//
+//   pretok_next(x0 text, x1 length > 0) -> x0 = bytes of the first piece
+//
+// is that expression matched at the start of the text: the alternatives in
+// order, each as far as a backtracking matcher takes it (derivation in
+// DESIGN.md, "Pre-tokenizer"). Every position matches some alternative, so
+// the pieces tile the text. Character classes are the tables of unicode.inc
+// (the reference's own). Text is UTF-8; a byte that starts no valid sequence
+// is a character of its own, in no class. The reference also normalizes to
+// NFC and takes special tokens out of the text first; this does neither.
+// ============================================================================
+
+        .arch   armv8.2-a
+        .include "constants.inc"
+
+        .text
+        .global pretok_next
+
+        .equ    C_OTHER,  0
+        .equ    C_LETTER, 1
+        .equ    C_NUMBER, 2
+        .equ    C_SPACE,  3                     // whitespace other than CR, LF
+        .equ    C_NL,     4                     // CR, LF
+
+.macro  ADDR reg, sym
+        adrp    \reg, \sym
+        add     \reg, \reg, :lo12:\sym
+.endm
+
+// ----------------------------------------------------------------------------
+// pt_class(x0 p, x1 end; p < end) -> x0 = class of the character at p, x1 =
+// its bytes. Leaf; clobbers x9-x15.
+// ----------------------------------------------------------------------------
+pt_class:
+        ldrb    w9, [x0]
+        mov     x10, #1                         // bytes
+        cmp     w9, #0x80
+        b.lo    .Lpc_ascii
+        sub     x11, x1, x0                     // bytes available
+        and     w12, w9, #0xE0
+        cmp     w12, #0xC0
+        b.ne    1f
+        cmp     x11, #2
+        b.lo    .Lpc_other
+        ldrb    w13, [x0, #1]
+        and     w14, w13, #0xC0
+        cmp     w14, #0x80
+        b.ne    .Lpc_other
+        and     w9, w9, #0x1F
+        and     w13, w13, #0x3F
+        orr     w9, w13, w9, lsl #6
+        cmp     w9, #0x80                       // overlong
+        b.lo    .Lpc_other1
+        mov     x10, #2
+        b       .Lpc_tables
+1:
+        and     w12, w9, #0xF0
+        cmp     w12, #0xE0
+        b.ne    2f
+        cmp     x11, #3
+        b.lo    .Lpc_other
+        ldrb    w13, [x0, #1]
+        ldrb    w15, [x0, #2]
+        and     w14, w13, #0xC0
+        cmp     w14, #0x80
+        b.ne    .Lpc_other
+        and     w14, w15, #0xC0
+        cmp     w14, #0x80
+        b.ne    .Lpc_other
+        and     w9, w9, #0x0F
+        and     w13, w13, #0x3F
+        and     w15, w15, #0x3F
+        orr     w9, w13, w9, lsl #6
+        orr     w9, w15, w9, lsl #6
+        cmp     w9, #0x800
+        b.lo    .Lpc_other1
+        mov     x10, #3
+        b       .Lpc_tables
+2:
+        and     w12, w9, #0xF8
+        cmp     w12, #0xF0
+        b.ne    .Lpc_other
+        cmp     x11, #4
+        b.lo    .Lpc_other
+        ldrb    w13, [x0, #1]
+        ldrb    w15, [x0, #2]
+        ldrb    w12, [x0, #3]
+        and     w14, w13, #0xC0
+        cmp     w14, #0x80
+        b.ne    .Lpc_other
+        and     w14, w15, #0xC0
+        cmp     w14, #0x80
+        b.ne    .Lpc_other
+        and     w14, w12, #0xC0
+        cmp     w14, #0x80
+        b.ne    .Lpc_other
+        and     w9, w9, #0x07
+        and     w13, w13, #0x3F
+        and     w15, w15, #0x3F
+        and     w12, w12, #0x3F
+        orr     w9, w13, w9, lsl #6
+        orr     w9, w15, w9, lsl #6
+        orr     w9, w12, w9, lsl #6
+        cmp     w9, #0x10000
+        b.lo    .Lpc_other1
+        mov     x10, #4
+        b       .Lpc_tables
+.Lpc_ascii:
+        cmp     w9, #'\n'
+        ccmp    w9, #'\r', #4, ne
+        b.eq    .Lpc_nl
+        sub     w11, w9, #'\t'                  // \t \v \f (\n, \r are gone) and the space
+        cmp     w11, #'\r' - '\t'
+        b.ls    .Lpc_space
+        cmp     w9, #' '
+        b.eq    .Lpc_space
+        orr     w11, w9, #0x20
+        sub     w11, w11, #'a'
+        cmp     w11, #25
+        b.ls    .Lpc_letter
+        sub     w11, w9, #'0'
+        cmp     w11, #9
+        b.ls    .Lpc_number
+.Lpc_other1:
+        mov     x10, #1
+.Lpc_other:
+        mov     x0, #C_OTHER
+        mov     x1, x10
+        ret
+.Lpc_nl:
+        mov     x0, #C_NL
+        mov     x1, x10
+        ret
+.Lpc_space:
+        mov     x0, #C_SPACE
+        mov     x1, x10
+        ret
+.Lpc_letter:
+        mov     x0, #C_LETTER
+        mov     x1, x10
+        ret
+.Lpc_number:
+        mov     x0, #C_NUMBER
+        mov     x1, x10
+        ret
+.Lpc_tables:                                    // w9 = code point >= 0x80, x10 = bytes
+        ADDR    x11, uc_letter
+        ADDR    x12, uc_letter_end
+        mov     x15, x30
+        bl      pt_in
+        mov     x30, x15
+        cbnz    x13, .Lpc_letter
+        ADDR    x11, uc_number
+        ADDR    x12, uc_number_end
+        bl      pt_in
+        mov     x30, x15
+        cbnz    x13, .Lpc_number
+        ADDR    x11, uc_space
+        ADDR    x12, uc_space_end
+        bl      pt_in
+        mov     x30, x15
+        cbnz    x13, .Lpc_space
+        b       .Lpc_other
+
+// pt_in(w9 code point, x11 table, x12 its end) -> x13 = 1 if a range holds it.
+// Binary search over {first, last} pairs. Clobbers x11-x14.
+pt_in:
+        sub     x12, x12, x11
+        lsr     x12, x12, #3                    // ranges: [0, x12)
+        mov     x13, #0                         // lo
+1:
+        cmp     x13, x12
+        b.hs    3f
+        add     x14, x13, x12
+        lsr     x14, x14, #1
+        add     x0, x11, x14, lsl #3
+        ldp     w1, w0, [x0]                    // first, last
+        cmp     w9, w1
+        b.lo    2f
+        cmp     w9, w0
+        b.ls    4f
+        add     x13, x14, #1
+        b       1b
+2:
+        mov     x12, x14
+        b       1b
+3:
+        mov     x13, #0
+        ret
+4:
+        mov     x13, #1
+        ret
+
+// ----------------------------------------------------------------------------
+// uint64 pretok_next(x0 text, x1 length)
+// x19 = text, x20 = end, x21 = class of the first character, x22 = its bytes,
+// x23 = cursor.
+// ----------------------------------------------------------------------------
+        .type pretok_next, %function
+pretok_next:
+        stp     x29, x30, [sp, #-64]!
+        mov     x29, sp
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        mov     x19, x0
+        add     x20, x0, x1
+
+        // (?i:'s|'t|'re|'ve|'m|'ll|'d)
+        ldrb    w9, [x19]
+        cmp     w9, #'\''
+        b.ne    .Lpt_word
+        cmp     x1, #2
+        b.lo    .Lpt_word
+        ldrb    w10, [x19, #1]
+        orr     w10, w10, #0x20
+        mov     x0, #2
+        cmp     w10, #'s'
+        b.eq    .Lpt_ret
+        cmp     w10, #'t'
+        b.eq    .Lpt_ret
+        cmp     x1, #3
+        b.lo    1f
+        ldrb    w11, [x19, #2]
+        orr     w11, w11, #0x20
+        mov     x0, #3
+        mov     w12, #'e'
+        cmp     w10, #'r'
+        ccmp    w11, w12, #0, eq
+        b.eq    .Lpt_ret
+        cmp     w10, #'v'
+        ccmp    w11, w12, #0, eq
+        b.eq    .Lpt_ret
+1:
+        mov     x0, #2
+        cmp     w10, #'m'
+        b.eq    .Lpt_ret
+        cmp     x1, #3
+        b.lo    2f
+        mov     x0, #3
+        mov     w12, #'l'
+        cmp     w10, w12
+        ccmp    w11, w12, #0, eq
+        b.eq    .Lpt_ret
+2:
+        mov     x0, #2
+        cmp     w10, #'d'
+        b.eq    .Lpt_ret
+
+.Lpt_word:
+        mov     x0, x19
+        mov     x1, x20
+        bl      pt_class
+        mov     x21, x0
+        mov     x22, x1
+        // [^\r\n\p{L}\p{N}]?\p{L}+
+        mov     x23, x19
+        cmp     x21, #C_LETTER
+        b.eq    3f
+        cmp     x21, #C_OTHER
+        ccmp    x21, #C_SPACE, #4, ne
+        b.ne    .Lpt_number
+        add     x23, x19, x22                   // one character that is no letter, number, CR or LF
+        cmp     x23, x20
+        b.hs    .Lpt_number
+        mov     x0, x23
+        mov     x1, x20
+        bl      pt_class
+        cmp     x0, #C_LETTER
+        b.ne    .Lpt_number
+3:
+        cmp     x23, x20                        // the letters
+        b.hs    4f
+        mov     x0, x23
+        mov     x1, x20
+        bl      pt_class
+        cmp     x0, #C_LETTER
+        b.ne    4f
+        add     x23, x23, x1
+        b       3b
+4:
+        sub     x0, x23, x19
+        b       .Lpt_ret
+
+.Lpt_number:                                    // \p{N}
+        mov     x0, x22
+        cmp     x21, #C_NUMBER
+        b.eq    .Lpt_ret
+
+        //  ?[^\s\p{L}\p{N}]+[\r\n]*
+        mov     x23, x19
+        ldrb    w9, [x19]
+        cmp     w9, #' '
+        cinc    x23, x23, eq
+        mov     x24, x23                        // start of the run
+5:
+        cmp     x23, x20
+        b.hs    6f
+        mov     x0, x23
+        mov     x1, x20
+        bl      pt_class
+        cbnz    x0, 6f
+        add     x23, x23, x1
+        b       5b
+6:
+        cmp     x23, x24
+        b.eq    .Lpt_space                      // no such character: not this alternative
+7:
+        cmp     x23, x20
+        b.hs    8f
+        ldrb    w9, [x23]
+        cmp     w9, #'\n'
+        ccmp    w9, #'\r', #4, ne
+        b.ne    8f
+        add     x23, x23, #1
+        b       7b
+8:
+        sub     x0, x23, x19
+        b       .Lpt_ret
+
+.Lpt_space:
+        // The first character is whitespace. Over the whole run of it:
+        //   \s*[\r\n]+   up to the last CR / LF of the run, if it has one
+        //   \s+(?!\S)    else all of it at the end of the text, or all but
+        //                its last character when two or more
+        //   \s+          else the one character
+        mov     x23, x19
+        mov     x24, #0                         // end of the last CR / LF
+        mov     x21, #0                         // start of the last character
+9:
+        cmp     x23, x20
+        b.hs    11f
+        mov     x0, x23
+        mov     x1, x20
+        bl      pt_class
+        cmp     x0, #C_SPACE
+        b.lo    11f
+        mov     x21, x23
+        add     x23, x23, x1
+        cmp     x0, #C_NL
+        csel    x24, x23, x24, eq
+        b       9b
+11:
+        sub     x0, x24, x19
+        cbnz    x24, .Lpt_ret
+        sub     x0, x23, x19
+        cmp     x23, x20
+        b.hs    .Lpt_ret
+        cmp     x21, x19
+        b.eq    .Lpt_ret
+        sub     x0, x21, x19
+.Lpt_ret:
+        ldp     x19, x20, [sp, #16]
+        ldp     x21, x22, [sp, #32]
+        ldp     x23, x24, [sp, #48]
+        ldp     x29, x30, [sp], #64
+        ret
+        .size pretok_next, . - pretok_next
+
+        .section .rodata
+        .include "unicode.inc"
