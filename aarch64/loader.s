@@ -715,7 +715,7 @@ model_load:
         // ---- the matrices, in file order. A matrix in the .asmbin layout
         // whose kernel reads that layout is read straight into place. The
         // others come through the scratch buffer a piece at a time: GGUF
-        // blocks are turned into engine rows (ld_conv: gg_q8_rows ...), in place for a
+        // blocks are turned into engine rows (gg_conv: gg_q8_rows ...), in place for a
         // plain kernel; an interleaved kernel's repack function writes its
         // layout. x24 = row of the matrix, x28 = row stride, x20 = rows per
         // piece, x27 = destination. ----
@@ -743,9 +743,6 @@ model_load:
         mov     x20, #LD_SCRATCH_BYTES
         ldr     x9, [x25, #ME_FMT]
         ldr     x11, [x25, #ME_RP]
-        ADDR    x12, ld_conv
-        ldr     x12, [x12, x9, lsl #3]
-        str     x12, [sp, #L_CONV]
         cbz     x9, 151f
         cbz     x11, 151f
         lsr     x20, x20, #1                    // converted, then repacked: half the buffer each
@@ -776,7 +773,7 @@ model_load:
         str     xzr, [sp, #L_SROW]
 17:
         ldr     x9, [sp, #L_SEG]
-        add     x11, x25, x9, lsl #4
+        add     x11, x25, x9, lsl #5            // SEG_SIZE
         ldp     x12, x13, [x11, #ME_SEG]        // file offset, rows of this run
         ldr     x14, [sp, #L_SROW]
         subs    x15, x13, x14
@@ -796,15 +793,22 @@ model_load:
         madd    x14, x9, x10, x14               // its row in the file
 170:
         str     x15, [sp, #L_CNT]
-        ldr     x9, [x25, #ME_SRS]
+        ldr     x9, [sp, #L_SEG]
+        add     x9, x25, x9, lsl #5
+        ldr     x9, [x9, #ME_SEG + SEG_SRS]
         madd    x0, x14, x9, x12
         mul     x1, x15, x9
         ldr     x2, [x21, #LD_SCR]
         bl      ld_read
         cbnz    x0, .Lml_err_read
         ldr     x0, [x21, #LD_SCR]
-        ldr     x9, [x25, #ME_FMT]
+        ldr     x9, [sp, #L_SEG]
+        add     x9, x25, x9, lsl #5
+        ldr     x9, [x9, #ME_SEG + SEG_FMT]
         cbz     x9, 172f
+        ADDR    x10, gg_conv                    // the run's rows into engine rows
+        ldr     x10, [x10, x9, lsl #3]
+        str     x10, [sp, #L_CONV]
         ldr     x10, [x25, #ME_RP]
         cbnz    x10, 171f
         madd    x1, x24, x28, x27               // plain kernel: rows straight into place
@@ -992,6 +996,8 @@ ld_add_mat:
         ldr     x9, [x19, #ME_OFF]
         ldr     x10, [x19, #ME_M]
         stp     x9, x10, [x19, #ME_SEG]
+        ldr     x9, [x19, #ME_SRS]
+        stp     xzr, x9, [x19, #ME_SEG + SEG_FMT]
         ldr     x19, [sp, #16]
         ldp     x29, x30, [sp], #32
         ret
@@ -1380,8 +1386,6 @@ ld_e_read:      .asciz "error: cannot read the model file\n"
         .balign 8
 ld_linux_ops:
         .quad   ld_linux_read, ld_linux_alloc, ld_linux_free
-ld_conv:                                        // by ME_FMT: (x0 src, x1 dst, x2 rows, x3 K)
-        .quad   0, gg_q8_rows, gg_q4k_rows, gg_q6k_rows
 
         .bss
         .balign 64

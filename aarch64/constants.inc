@@ -203,18 +203,30 @@
 .equ ME_RP,                 56          // repack function, 0: file layout
 .equ ME_DST,                64          // offset in the weights block
 .equ ME_THP,                72
-.equ ME_FMT,                80          // rows in the file: MF_*
+.equ ME_FMT,                80          // 0: rows as the engine has them (.asmbin); 1: a GGUF file, see the runs
 .equ ME_NSEG,               88          // 1 to 4 runs of rows (a fused matrix is several GGUF tensors)
-.equ ME_SEG,                96          // per run: file offset, rows
-.equ ME_XROWS,              160         // rows read behind the matrix's own (embedding only)
-.equ ME_SRS,                168         // bytes of a row in the file (a Q6_K row is shorter than its Q8_0 form)
-.equ ME_GRP,                176         // a run in ME_GMASK takes ME_GRP rows, leaves ME_GRP out, and so on
-.equ ME_GMASK,              184         //   (Qwen3.5 attn_q: per head the q rows, then the output gate rows)
-.equ ME_SIZE,               192
-.equ MF_ASMBIN,             0           // ME_FMT: rows as the engine has them
+.equ ME_SEG,                96          // per run SEG_SIZE bytes:
+.equ SEG_OFF,               0           //   file offset
+.equ SEG_ROWS,              8
+.equ SEG_FMT,               16          //   MF_*: what the rows are in the file
+.equ SEG_SRS,               24          //   bytes of a row in the file
+.equ SEG_SIZE,              32
+.equ ME_XROWS,              224         // rows read behind the matrix's own (embedding only)
+.equ ME_SRS,                232         // the longest file row of the runs
+.equ ME_GRP,                240         // a run in ME_GMASK takes ME_GRP rows, leaves ME_GRP out, and so on
+.equ ME_GMASK,              248         //   (Qwen3.5 attn_q: per head the q rows, then the output gate rows)
+.equ ME_SIZE,               256
+.equ MF_ASMBIN,             0           // SEG_FMT: rows as the engine has them
 .equ MF_GG_Q8_0,            1           //   GGUF Q8_0 blocks
 .equ MF_GG_Q4_K,            2           //   GGUF Q4_K super-blocks -> Q4_K rows (the same values)
-.equ MF_GG_Q6_K,            3           //   GGUF Q6_K super-blocks -> Q8_0 rows (requantized)
+.equ MF_GG_Q6_K,            3           //   Q6_K -> Q8_0 rows (requantized in integers)
+.equ MF_GG_Q3_K,            4           //   Q3_K -> Q8_0 rows (requantized in integers)
+.equ MF_GG_Q5_K,            5           //   Q5_K -> float32 -> Q8_0 rows
+.equ MF_GG_Q2_K,            6           //   Q2_K -> float32 -> Q8_0 rows
+.equ MF_GG_Q4K_Q8,          7           //   Q4_K -> float32 -> Q8_0 rows (Qwen3.5 files)
+.equ MF_GG_F32,             8           //   F32 -> Q8_0 rows (the exporter's rule)
+.equ MF_GG_F16,             9           //   F16 -> float32 -> Q8_0 rows
+.equ MF_GG_BF16,            10          //   BF16 -> float32 -> Q8_0 rows
 .equ LD_MAX_MATS,           4 * MODEL_MAX_LAYERS + 1
 
 // --- Limits ---
