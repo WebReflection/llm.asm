@@ -8,14 +8,16 @@ package main
 // Prompt, with the model's chat template and thinking off:
 //
 //   ... earlier messages, if the request has any ...
-//   <|im_start|>user\n{input}                              shared by every question
-//   \n\n{prompt} Answer with exactly one word: a, b or c.<|im_end|>\n
+//   <|im_start|>user\n"{input}                             shared by every question
+//   "\n\n{prompt} Answer with exactly one word: a, b or c.<|im_end|>\n
 //   <|im_start|>assistant\n<think>\n\n</think>\n\n         per question
 //   {option}                                               scored, never generated
 //
 // ("one of these" in place of "one word" when an option has a blank in it.)
-// No system message is added: on Qwen3-0.6B an instruction there changed no
-// answer of the prompts tried and cost its tokens in every request.
+// The input stands in quotation marks so that an input which is itself a
+// question or an instruction reads as the thing asked about. No system
+// message is added: on Qwen3-0.6B an instruction there changed no answer for
+// the better on the prompts tried and cost its tokens in every request.
 //
 // Several questions share the passes over everything up to the end of the
 // input. With one question the whole prompt is the shared part, so options
@@ -40,27 +42,22 @@ const (
 	maxOptionBytes     = 256
 )
 
-// questionText is what a question adds to the user turn after the input.
+// questionText is what a question adds to the user turn after the input:
+// the closing quotation mark, the question and the options.
 func questionText(q decideQuestion) string {
 	var b strings.Builder
-	b.WriteString("\n\n")
+	b.WriteString("\"\n\n")
 	if q.Prompt != "" {
 		b.WriteString(q.Prompt)
 		b.WriteString(" ")
 	}
-	b.WriteString("Answer with exactly one word: ")
+	how := "Answer with exactly one word: "
 	for _, o := range q.Options {
 		if strings.ContainsAny(o, " \t\n") {
-			b.Reset()
-			b.WriteString("\n\n")
-			if q.Prompt != "" {
-				b.WriteString(q.Prompt)
-				b.WriteString(" ")
-			}
-			b.WriteString("Answer with exactly one of these: ")
-			break
+			how = "Answer with exactly one of these: "
 		}
 	}
+	b.WriteString(how)
 	n := len(q.Options)
 	b.WriteString(strings.Join(q.Options[:n-1], ", "))
 	b.WriteString(" or ")
@@ -153,6 +150,9 @@ func (s *Server) parseDecide(req *decideRequest) (*parsedDecide, *apiError) {
 		return nil, badRequest("questions", "invalid_value", "questions and options together must not exceed %d", maxMarks)
 	}
 
+	// the input opens a quotation that every question closes
+	msgs = append([]Message(nil), msgs...)
+	msgs[len(msgs)-1].Content = `"` + msgs[len(msgs)-1].Content
 	ids, system := templateFor(s.eng.Info())
 	prefix, toks := renderMessages(ids, system, msgs, true)
 	if len(toks) > 0 {
