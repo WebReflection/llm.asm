@@ -5,8 +5,8 @@
 // quantize_x_q8_0, matmul_q8_0_range) against scripts/test_math.py.
 // Identical stdin/stdout protocol to the x86 binary:
 //   stdin : [64 f32 exp] [64 f32 sincos] [128 f32 x + 128 f32 w rmsnorm]
-//           [64 f32 gate + 64 f32 up silu] [64 f32 x_vec + 8x64 Q8_0 v1 rows
-//           (576 B) + 8x64 Q8_0 v2 rows (544 B)]
+//           [64 f32 gate + 64 f32 up silu] [160 f32 x_vec + 8x160 Q8_0 v1 rows
+//           (1440 B) + 8x160 Q8_0 v2 rows (1360 B)]
 //   stdout: [64 exp] [64 sin] [64 cos] [64 rope_inv_freq f64] [128 rmsnorm]
 //           [64 silu] [8 matmul_v1] [8 matmul_v2]
 // ============================================================================
@@ -14,7 +14,7 @@
         .arch   armv8.2-a+dotprod
         .include "constants.inc"
 
-        .equ    IN_TOTAL_BYTES, (2304 + 576 + 544)
+        .equ    IN_TOTAL_BYTES, (2304 + 640 + 1440 + 1360)
 
         .text
         .global _start
@@ -113,16 +113,16 @@ _start:
         mov     x2, #64
         bl      silu_mul_avx2
 
-        // 6. matmul_q8_0_range (8 rows x 64 cols): v1 fp32 + v2 fp16 scales
+        // 6. matmul_q8_0_range (8 rows x 160 cols): v1 fp32 + v2 fp16 scales
         ADDR    x0, in_mm_x
-        mov     x1, #64
+        mov     x1, #160
         bl      quantize_x_q8_0
         mov     x0, #0
         bl      matmul_set_fp16
         ADDR    x0, in_mm_w
         ADDR    x1, in_mm_x
         ADDR    x2, out_mm
-        mov     x3, #64
+        mov     x3, #160
         mov     x4, #0
         mov     x5, #8
         bl      matmul_q8_0_range
@@ -132,7 +132,7 @@ _start:
         ADDR    x0, in_mm_w16
         ADDR    x1, in_mm_x
         ADDR    x2, out_mm16
-        mov     x3, #64
+        mov     x3, #160
         mov     x4, #0
         mov     x5, #8
         bl      matmul_q8_0_range
@@ -163,9 +163,9 @@ in_rms_x:  .skip 512
 in_rms_w:  .skip 512
 in_gate:   .skip 256
 in_up:     .skip 256
-in_mm_x:   .skip 256
-in_mm_w:   .skip 576
-in_mm_w16: .skip 544
+in_mm_x:   .skip 640
+in_mm_w:   .skip 1440
+in_mm_w16: .skip 1360
 
         .balign 64
 out_exp:   .skip 256
