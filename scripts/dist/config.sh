@@ -88,6 +88,9 @@ dist_version() {
 	*) die "VERSION='$VERSION' is not MAJOR.MINOR.PATCH[-suffix]" ;;
 	esac
 	case $VERSION in *[!A-Za-z0-9.-]*) die "VERSION='$VERSION' has a character a tag cannot carry" ;; esac
+}
+# the commit an artifact is built from; a build from a changed tree is refused
+dist_revision() {
 	REVISION=$(git -C "$REPO" rev-parse HEAD)
 	if [ -n "$(git -C "$REPO" status --porcelain --untracked-files=no)" ]; then
 		[ -n "${ALLOW_DIRTY:-}" ] || [ -n "$DRY_RUN" ] || die "the tree has uncommitted changes (ALLOW_DIRTY=1 to build anyway)"
@@ -120,4 +123,29 @@ tags() {  # tags KIND
 	T_MOVING="$1-$ROW"
 	[ "$R_QUANT" = q8_0 ] && T_MOVING="$T_MOVING $1-$R_MODEL"
 	return 0
+}
+
+# digest KIND: DIGEST and REFS (canonical first, then the mirrors) of the
+# image build-push.sh pushed for the current row
+digest() {
+	if [ -n "${DIGEST:-}" ]; then :
+	elif [ -s "$WORK/$1.digest" ]; then DIGEST=$(cat "$WORK/$1.digest")
+	elif [ -n "$DRY_RUN" ]; then DIGEST="sha256:DIGEST-OF-$1-$ROW"
+	else die "no $WORK/$1.digest: run build-push.sh $ROW $1 first (or DIGEST=sha256:...)"
+	fi
+	REFS="$IMAGE_REPO@$DIGEST"
+	for _m in $MIRRORS; do REFS="$REFS $_m@$DIGEST"; done
+}
+
+# signing identity. Keyless: the certificate names the workflow that signed.
+#   COSIGN_KEY     a key reference for cosign sign --key (file, KMS URI): signing with a key
+#   COSIGN_PUBKEY  the public key for verification with a key
+#   CERT_IDENTITY_REGEXP, CERT_ISSUER   what a keyless certificate must say
+cert_identity() {
+	: "${CERT_ISSUER:=https://token.actions.githubusercontent.com}"
+	: "${RELEASE_WORKFLOW:=.github/workflows/release.yml}"
+	if [ -z "${CERT_IDENTITY_REGEXP:-}" ]; then
+		CERT_IDENTITY_REGEXP="^$(printf '%s/%s' "$SOURCE_URL" "$RELEASE_WORKFLOW" | sed 's/[.]/\\./g')@refs/tags/v[0-9].*\$"
+	fi
+	: "${ATTEST_TYPE:=$SOURCE_URL/attestations/model/v1}"
 }
