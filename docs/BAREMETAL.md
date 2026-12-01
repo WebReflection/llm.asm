@@ -343,6 +343,37 @@ called to start the card the next way, and DHCP is tried again. A sixth,
 card refused, wrong IP and TCP checksums, connections accepted, SYNs with
 no free record, segments for no connection).
 
+TCP keeps eight connection records. A record still in its handshake is freed
+when the peer resets it or when its SYN-ACK, sent again after 0.5, 1, 2 and
+4 s, stays unanswered for 8 s more; one the image has answered and closed is
+freed when the peer has closed too, or after 5 s of silence. A SYN that finds
+all eight in use takes the oldest handshake whose SYN-ACK has already gone
+unanswered once, or else the oldest closed connection whose peer has
+acknowledged everything or been silent for a second (that one is reset);
+connections the server is still working on are never taken, and the SYN is
+then left to the client's retry (`tcp_table_full`). A SYN from an address and
+port that still have a record is answered: again with the same SYN-ACK if it
+is the same SYN; as a new connection in the same record if the old one was a
+handshake or is answered and closing; with an ACK of the old connection if
+that is still in use, to which a client that has forgotten it replies with a
+reset.
+
+The stack's counters in `nic`, after the six above: `tcp_syn` (SYNs for the
+port, repeats included; more than `tcp_accepted` means clients had to
+repeat them), `tcp_syn_again` (the SYN of a handshake in progress, again:
+the client did not get the SYN-ACK in time), `tcp_synack_again` (SYN-ACKs
+sent again by the timer), `tcp_resent` (retransmission timeouts on open
+connections), `tcp_given_up` (connections ended by a timer),
+`tcp_reset_by_peer`, `tcp_reset_out_of_sequence` (ignored),
+`tcp_port_reused`, `tcp_syn_on_open`, `tcp_evicted`, and three about the
+polling itself: `poll_gap_max_ms`, the longest time between two looks at the
+card (anything that holds the boot core shows here: the engine between two
+polls, a console that does not take bytes), `poll_gaps_over_1s`, and
+`rx_burst_max`, the most frames found waiting at one look (32 is the limit
+per look). A request that took seconds with `tcp_syn` equal to
+`tcp_accepted`, nothing sent again and no poll gap did not lose its time in
+the image.
+
 | cloud | card | state |
 |---|---|---|
 | AWS | ENA | `platform/ena.s`; runs on c7g |
@@ -832,7 +863,8 @@ Names of what exists are kept in `.state/`, results in `out/`.
   `gvnic=`. With `MODEL=` it also runs the Linux binary on `PROMPT` /
   `MAX_TOKENS` for `out/expected.txt`. The container path has not been run.
 - `9-soak.sh N` sends N requests, each on its own connection, reports any
-  that got no answer in 15 s, and prints the `nic` member of
+  that got no answer in 15 s or took more than 2 s, with the time the
+  handshake took and the local port, and prints the `nic` member of
   `/v1/internal/boot`. Through the tunnel it measures the tunnel as well.
 - `1-prebuilt.sh` takes the `disk.img` of `make baremetal-image-a64` (any
   engine). `pack.py` (python3 only, so it runs on macOS) pads it to whole
@@ -1168,6 +1200,7 @@ measures speed.
 | HTTP against `server/` driving the Linux binary (fast build, 4 cores), on a Qwen3 model and on a Qwen3.5 model: 36 chat requests (plain, streamed, sampling, history, system role, content parts, escapes, thinking, refusals) and the other routes | same status, content, finish reason, usage, error type / code / param |
 | HTTP server alone: 200 kB body, oversized body, request in 7-byte pieces, 6 clients at once, client gone mid-stream, idle connection, curl with `Expect: 100-continue`, curl streaming, bearer token, static address, `/v1/internal/boot` | pass |
 | `BM_ENGINE=echo`, 4 cores: parallel-for pool, 119 kB answer, 1.5 MB event stream | pass |
+| TCP against a peer driven by hand over a QEMU socket network (`make test-baremetal-tcp-a64`, `tests/tcp_test.py`): 400 connections in a row, SYN-ACK lost, SYN twice, handshake ACK lost, 20 connections reset after the SYN-ACK, 12 SYNs never followed up, a port used again while its old connection lingers or is open, 40 answers reset by the client, 8 clients gone after their request, 24 connections at once, 6 connections opened while the engine answers | pass; before the fixes the image answered no SYN after 8 reset or abandoned handshakes and ignored a SYN on a lingering connection's port |
 | 16550 console code on a QEMU `pci-serial` card | same bytes as the Linux binary |
 | Synthetic model of Qwen3-0.6B's shape and size (644 MB; 664 MB disk image, 3 GiB guest, 2 cores) | identical to the Linux binary |
 | ENA driver against a device model (`make test-ena-a64`): every admin command, TX / RX / LLQ descriptor and ring step decoded with layouts transcribed from the Linux headers; the model refuses malformed queue creations and drives each rung of the TX queue ladder | pass in 4 modes |

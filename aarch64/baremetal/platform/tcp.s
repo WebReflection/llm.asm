@@ -12,7 +12,9 @@
 // The application polls: it looks at T_RX / T_RX_LEN and the TF_* flags,
 // queues bytes with tcp_write / tcp_send_all and ends with tcp_close or
 // tcp_abort. A record is reused once the application has let go of it and the
-// connection is finished.
+// connection is finished. A record still in its handshake belongs to nobody
+// yet: it is freed here when it dies. A SYN for a peer and port that have a
+// record, and a SYN that finds every record in use, are handled in tcp_input.
 // ============================================================================
 
         .arch   armv8.2-a
