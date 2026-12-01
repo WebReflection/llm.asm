@@ -24,6 +24,10 @@ CLI and --chat REPL (make test-worker-a64, make test-worker-x86):
              generation; unexpected frame during generation
   errors     non-fatal (unknown type, reserved bits, bad fields) and fatal
              (bad version, oversized, truncated) framing errors
+  score      SCORE frames: per-candidate log-probabilities against the CLI's
+             --dump-all-logits of the same token sequences (candidates of one
+             and of several tokens, groups over one prefix), the number of
+             forward passes, repeatability, text candidates, errors, cancel
   fuzz       random malformed / truncated / oversized / mutated frames; the
              process must answer with ERROR/DONE frames or exit 0 or 5,
              never die by a signal or hang
@@ -31,8 +35,11 @@ CLI and --chat REPL (make test-worker-a64, make test-worker-x86):
 Usage:
   worker_test.py --bin build/a64/asm-llm|build/asm-llm --models DIR [--run RUNNER]
                  [--group NAME[,NAME]] [--fuzz-iters N] [--seed N] [-t N]
+                 [--score-out FILE]
 """
 
+import array
+import math
 import argparse
 import json
 import os
@@ -47,11 +54,11 @@ import tempfile
 import time
 
 VERSION = 1
-T_GENERATE, T_CANCEL = 0x01, 0x02
-T_READY, T_TOKEN, T_DONE, T_ERROR = 0x81, 0x82, 0x83, 0x84
+T_GENERATE, T_CANCEL, T_SCORE = 0x01, 0x02, 0x03
+T_READY, T_TOKEN, T_DONE, T_ERROR, T_SCORED = 0x81, 0x82, 0x83, 0x84, 0x85
 F_RESET, F_THINK, F_SEED = 1, 2, 4
-SEG_TOKENS, SEG_TEXT, SEG_CHAT = 1, 2, 3
-S_EOS, S_MAX, S_CTX, S_CANCEL, S_ERROR = 1, 2, 3, 4, 5
+SEG_TOKENS, SEG_TEXT, SEG_CHAT, SEG_GROUP, SEG_CAND = 1, 2, 3, 4, 5
+S_EOS, S_MAX, S_CTX, S_CANCEL, S_ERROR, S_SCORED = 1, 2, 3, 4, 5, 6
 D_CTX_RESET, D_KV_DISCARDED = 1, 2
 (E_FRAME, E_VERSION, E_TOO_LARGE, E_TYPE, E_FIELD, E_SEGMENT, E_TOKEN,
  E_PROMPT_LEN, E_EMPTY, E_PROTOCOL, E_TRUNCATED) = range(1, 12)
@@ -102,6 +109,20 @@ def generate_payload(segments, max_tokens=16, temp=0.0, top_p=0.95, seed=None,
     hdr = struct.pack("<IIffQII", flags, max_tokens, temp, top_p, seed or 0,
                       len(segments) if nseg is None else nseg, reserved)
     return hdr + b"".join(segments)
+
+
+def score_payload(prefix, groups, think=False, flags=None, nseg=None, reserved=0):
+    """SCORE payload. prefix: segments; groups: [(segments, [candidate segments, ...])]."""
+    segs = list(prefix)
+    for own, cands in groups:
+        segs.append(struct.pack("<II", SEG_GROUP, 0))
+        segs += own
+        for c in cands:
+            segs.append(struct.pack("<II", SEG_CAND, 0))
+            segs += c
+    if flags is None:
+        flags = F_THINK if think else 0
+    return struct.pack("<IIQ", flags, len(segs) if nseg is None else nseg, reserved) + b"".join(segs)
 
 
 def template_segments(text, think=False, model=None):
@@ -168,7 +189,7 @@ class Worker:
                     raise AssertionError("partial frame header at EOF")
                 return None
         n, ver, ftype, res = struct.unpack("<IBBH", self.buf[:8])
-        if ver != VERSION or res != 0 or ftype not in (T_READY, T_TOKEN, T_DONE, T_ERROR):
+        if ver != VERSION or res != 0 or ftype not in (T_READY, T_TOKEN, T_DONE, T_ERROR, T_SCORED):
             raise AssertionError("bad frame from worker: %r" % self.buf[:8])
         while len(self.buf) < 8 + n:
             if not self._fill(deadline):
@@ -192,13 +213,18 @@ class Worker:
 
     def result(self, timeout=None, on_token=None):
         """Read frames of one request -> dict(kind='done'|'error'|'eof', ...)."""
-        toks, data = [], b""
+        toks, data, scores, raw = [], b"", [], b""
         while True:
             f = self.read_frame(timeout)
             if f is None:
                 return dict(kind="eof", ids=toks, text=data)
             ftype, p = f
-            if ftype == T_TOKEN:
+            if ftype == T_SCORED:
+                if len(p) != 24:
+                    raise AssertionError("SCORED length %d" % len(p))
+                scores.append(struct.unpack("<IIIId", p))
+                raw += p
+            elif ftype == T_TOKEN:
                 tid, nb = struct.unpack("<II", p[:8])
                 if len(p) != 8 + nb:
                     raise AssertionError("TOKEN length mismatch")
@@ -210,9 +236,9 @@ class Worker:
                 if len(p) != 40:
                     raise AssertionError("DONE length %d" % len(p))
                 stop, flags, npr, ngen, pre, dec, pos, mseq = struct.unpack("<IIIIQQII", p)
-                if ngen != len(toks):
-                    raise AssertionError("DONE n_gen %d != %d TOKEN frames" % (ngen, len(toks)))
-                return dict(kind="done", ids=toks, text=data, stop=stop, flags=flags, n_prompt=npr,
+                if ngen != len(toks) + len(scores):
+                    raise AssertionError("DONE n_gen %d != %d TOKEN / SCORED frames" % (ngen, len(toks) + len(scores)))
+                return dict(kind="done", ids=toks, text=data, scores=scores, raw=raw, stop=stop, flags=flags, n_prompt=npr,
                             n_gen=ngen, prefill_ns=pre, decode_ns=dec, pos=pos, max_seq=mseq)
             elif ftype == T_ERROR:
                 code, ln = struct.unpack("<II", p[:8])
@@ -225,6 +251,12 @@ class Worker:
     def request(self, segments, **kw):
         timeout = kw.pop("timeout", None)
         if not self.send(frame(T_GENERATE, generate_payload(segments, **kw))):
+            return dict(kind="eof", ids=[], text=b"")
+        return self.result(timeout)
+
+    def score(self, prefix, groups, **kw):
+        timeout = kw.pop("timeout", None)
+        if not self.send(frame(T_SCORE, score_payload(prefix, groups, **kw))):
             return dict(kind="eof", ids=[], text=b"")
         return self.result(timeout)
 
@@ -601,14 +633,21 @@ def g_fuzz(cfg):
         generate_payload([seg_tokens([1, 2, 3, 151644]), seg_text(b"abc")], max_tokens=2, reset=False),
         generate_payload([seg_text("ü".encode() * 5), seg_chat(b"x")], max_tokens=1, think=True),
     ]
+    sbases = [
+        score_payload([seg_tokens([1, 2, 3])], [([], [[seg_tokens([4])], [seg_text(b"ab")]])]),
+        score_payload([seg_chat(b"Hi")], [([seg_text(b"x")], [[seg_tokens([5, 6])]]), ([seg_tokens([7])], [[seg_tokens([8])]])],
+                      think=True),
+    ]
     w = None
     stats = dict(frames=0, errors=0, done=0, exits=0, fatal=0)
     for i in range(cfg.fuzz_iters):
         if w is None:
             w = Worker(cfg, S1, ctx=rng.choice([None, 64, 300])).start()
         kind = rng.random()
-        if kind < 0.70:      # well-framed, mutated payload
+        if kind < 0.50:      # well-framed, mutated payload
             data = frame(T_GENERATE, mutate(rng, rng.choice(bases)))
+        elif kind < 0.70:
+            data = frame(T_SCORE, mutate(rng, rng.choice(sbases)))
         elif kind < 0.80:    # mutated header type / reserved, payload intact
             p = rng.choice(bases)
             data = frame(rng.choice([0, 2, 3, 0x81, 0x84, 0xFF, T_GENERATE]), p,
@@ -655,6 +694,173 @@ def g_fuzz(cfg):
           "%(exits)d process exits" % stats)
 
 
+def ref_logprobs(cfg, model, seq, limit):
+    """ln softmax over ids < limit at every position of seq, from the CLI's
+    --dump-all-logits -> function (position, token) -> float."""
+    fd, path = tempfile.mkstemp(suffix=".logits")
+    os.close(fd)
+    try:
+        cli(cfg, model, ["--tokens", ",".join(map(str, seq)), "-n", "1", "--dump-all-logits", path])
+        a = array.array("f")
+        with open(path, "rb") as f:
+            a.frombytes(f.read())
+    finally:
+        os.unlink(path)
+    if sys.byteorder != "little":
+        a.byteswap()
+    v = len(a) // len(seq)
+    if len(a) != v * len(seq) or v < limit:
+        raise AssertionError("dump of %d floats for %d positions" % (len(a), len(seq)))
+    lse = []
+    for i in range(len(seq)):
+        row = a[i * v:i * v + limit]
+        m = max(row)
+        lse.append(m + math.log(math.fsum(math.exp(x - m) for x in row)))
+    return lambda pos, tok: a[pos * v + tok] - lse[pos]
+
+
+SCORE_TOL = 2e-4      # the engine's softmax is float32 with a polynomial exp
+
+
+def score_case(cfg, w, model, limit, prefix, groups, tag):
+    """groups: [(own tokens, [candidate tokens, ...])]. Checks every SCORED
+    frame against the CLI reference and the pass count. -> raw SCORED bytes."""
+    r = w.score([seg_tokens(prefix)] if prefix else [],
+                [([seg_tokens(own)] if own else [], [[seg_tokens(c)] for c in cands]) for own, cands in groups])
+    if not check(r["kind"] == "done" and r["stop"] == S_SCORED, "score %s: %r" % (tag, r)):
+        return b""
+    passes = len(prefix) + sum(len(own) + sum(len(c) - 1 for c in cands) for own, cands in groups)
+    check(r["n_prompt"] == passes, "score %s: %d passes, expected %d" % (tag, r["n_prompt"], passes))
+    check(r["pos"] == 0 and r["flags"] == 0 and not r["ids"], "score %s: DONE %r" % (tag, r))
+    want = [(g, c) for g, (own, cands) in enumerate(groups) for c in range(len(cands))]
+    check([(s[0], s[1]) for s in r["scores"]] == want, "score %s: frame order" % tag)
+    refs = {}
+    for g, c, n, first, lp in r["scores"]:
+        own, cands = groups[g]
+        cand = cands[c]
+        ctx = prefix + own
+        seq = tuple(ctx + cand[:-1])
+        if seq not in refs:
+            refs[seq] = ref_logprobs(cfg, model, list(seq), limit)
+        ref = sum(refs[seq](len(ctx) - 1 + j, t) for j, t in enumerate(cand))
+        check(n == len(cand) and first == cand[0], "score %s g%d c%d: n %d first %d" % (tag, g, c, n, first))
+        check(abs(lp - ref) <= SCORE_TOL * len(cand), "score %s g%d c%d: %.6f, reference %.6f" % (tag, g, c, lp, ref))
+        check(lp <= 0.0, "score %s g%d c%d: log-probability %.6f > 0" % (tag, g, c, lp))
+    return r["raw"]
+
+
+def g_score(cfg):
+    out = b""
+    P = [1000, 2000, 3000, 4000, 5000, 6000, 7000]
+    for model in (S1, S2):
+        limit = MODEL_IDS[model]["argmax_limit"] if model in MODEL_IDS else VOCAB
+        w = Worker(cfg, model).start()
+        # candidates of one token: exactly the prompt's passes
+        a = score_case(cfg, w, model, limit, P, [([], [[10], [20], [30], [limit - 1]])], model + " single")
+        # groups over one prefix, candidates of several tokens
+        groups = [([], [[10], [20, 21, 22], [20, 23]]),
+                  ([7, 8, 9], [[10], [11, 12]]),
+                  ([5], [[40, 41, 42, 43], [10], [40, 41]])]
+        b = score_case(cfg, w, model, limit, P, groups, model + " groups")
+        # no prefix at all: every group starts at position 0
+        c = score_case(cfg, w, model, limit, [], [([900, 901], [[10, 11], [12]]), ([902], [[10], [13, 14, 15]])],
+                       model + " no prefix")
+        out += a + b + c
+        # a group gives the same bytes when it is the only one, and a second time
+        b1 = w.score([seg_tokens(P)], [([seg_tokens([7, 8, 9])], [[seg_tokens([10])], [seg_tokens([11, 12])]])])
+        check([x[1:] for x in b1.get("scores", [])] == [struct.unpack("<IIIId", b[i * 24:i * 24 + 24])[1:] for i in (3, 4)],
+              "score %s: group alone == group among others" % model)
+        again = w.score([seg_tokens(P)], [([seg_tokens(o)] if o else [], [[seg_tokens(x)] for x in cs])
+                                          for o, cs in groups])
+        check(again.get("raw") == b, "score %s: same request twice" % model)
+        # generation after a SCORE starts from an empty context, with or without RESET
+        g1 = w.request([seg_chat(b"Hello!")], max_tokens=8, reset=False)
+        g2 = w.request([seg_chat(b"Hello!")], max_tokens=8)
+        ref = cli(cfg, model, ["-p", "Hello!", "-n", "8"])
+        check(g1.get("ids") == g2.get("ids") == ref["gens"][0], "score %s: GENERATE after SCORE" % model)
+        again = w.score([seg_tokens(P)], [([], [[seg_tokens([10])], [seg_tokens([20])], [seg_tokens([30])],
+                                                [seg_tokens([limit - 1])]])])
+        check(again.get("raw") == a, "score %s: SCORE after GENERATE" % model)
+        # text segments: the tokens the CLI's --raw gives
+        tp = cli(cfg, model, ["-p", "Is the sky blue?", "-n", "1", "--raw"])["prompts"][0]
+        ty = cli(cfg, model, ["-p", "yes indeed", "-n", "1", "--raw"])["prompts"][0]
+        tn = cli(cfg, model, ["-p", "no", "-n", "1", "--raw"])["prompts"][0]
+        rt = w.score([seg_text(b"Is the sky blue?")], [([], [[seg_text(b"yes indeed")], [seg_text(b"no")]])])
+        rk = w.score([seg_tokens(tp)], [([], [[seg_tokens(ty)], [seg_tokens(tn)]])])
+        check(rt.get("kind") == "done" and rt.get("raw") == rk.get("raw") and len(rt.get("scores", [])) == 2,
+              "score %s: text segments == their tokens" % model)
+        out += rt.get("raw", b"")
+        check(w.stop() == 0, "score %s: clean exit" % model)
+        # the same bytes at one thread
+        w1 = Worker(cfg, model, threads=1).start()
+        one = w1.score([seg_tokens(P)], [([seg_tokens(o)] if o else [], [[seg_tokens(x)] for x in cs])
+                                         for o, cs in groups])
+        check(one.get("raw") == b, "score %s: -t 1 == -t %d" % (model, cfg.threads))
+        check(w1.stop() == 0, "score %s: clean exit (-t 1)" % model)
+
+    # errors: the request is rejected and the worker keeps serving
+    w = Worker(cfg, S1, ctx=64).start()
+    limit = MODEL_IDS[S1]["argmax_limit"] if S1 in MODEL_IDS else VOCAB
+    T = seg_tokens
+    G, C = struct.pack("<II", SEG_GROUP, 0), struct.pack("<II", SEG_CAND, 0)
+    ok = score_payload([T([1, 2])], [([], [[T([3])]])])
+    bad = [
+        ("short payload", ok[:15], E_FIELD),
+        ("unknown flags", score_payload([T([1])], [([], [[T([3])]])], flags=1), E_FIELD),
+        ("reserved", score_payload([T([1])], [([], [[T([3])]])], reserved=1), E_FIELD),
+        ("zero segments", score_payload([], [], nseg=0), E_SEGMENT),
+        ("no group", struct.pack("<IIQ", 0, 1, 0) + T([1, 2]), E_SEGMENT),
+        ("candidate before a group", struct.pack("<IIQ", 0, 3, 0) + T([1]) + C + T([2]), E_SEGMENT),
+        ("group without candidate", struct.pack("<IIQ", 0, 2, 0) + T([1]) + G, E_SEGMENT),
+        ("two groups, first without candidate", struct.pack("<IIQ", 0, 5, 0) + T([1]) + G + G + C + T([2]), E_SEGMENT),
+        ("second group adds nothing", score_payload([T([1])], [([], [[T([3])]]), ([], [[T([4])]])]), E_SEGMENT),
+        ("marker with data", struct.pack("<IIQ", 0, 4, 0) + T([1]) + struct.pack("<II", SEG_GROUP, 1) + C + T([2]), E_SEGMENT),
+        ("unknown kind", struct.pack("<IIQ", 0, 4, 0) + T([1]) + struct.pack("<II", 6, 0) + C + T([2]), E_SEGMENT),
+        ("trailing bytes", ok + b"\0", E_SEGMENT),
+        ("empty candidate", score_payload([T([1])], [([], [[T([3])], []])]), E_EMPTY),
+        ("no prompt", score_payload([], [([], [[T([3])]])]), E_EMPTY),
+        ("candidate id past the sampling limit", score_payload([T([1])], [([], [[T([3, limit])]])]), E_TOKEN),
+        ("prompt id past the vocabulary", score_payload([T([VOCAB])], [([], [[T([3])]])]), E_TOKEN),
+        ("prompt longer than the context", score_payload([T([1] * 60)], [([T([2] * 5)], [[T([3])]])]), E_PROMPT_LEN),
+        ("candidate past the context", score_payload([T([1] * 60)], [([T([2] * 4)], [[T([3, 4])]])]), E_PROMPT_LEN),
+        ("too many markers", score_payload([T([1])], [([], [[T([3])]] * 1024)]), E_SEGMENT),
+    ]
+    for name, payload, code in bad:
+        w.send(frame(T_SCORE, payload))
+        r = w.result()
+        check(r["kind"] == "error" and r["code"] == code, "score error: %s -> ERROR %d (%r)" % (name, code, r))
+    for mark in (G, C):
+        w.send(frame(T_GENERATE, generate_payload([T([1]), mark, T([2])], max_tokens=1)))
+        r = w.result()
+        check(r["kind"] == "error" and r["code"] == E_SEGMENT, "markers in a GENERATE frame are rejected (%r)" % (r,))
+    # the context exactly full, and 1023 markers
+    r = w.score([T([1] * 60)], [([T([2] * 4)], [[T([3])], [T([5] * 1)]])])
+    check(r["kind"] == "done" and r["n_prompt"] == 64, "score: prompt of exactly the context (%r)" % (r,))
+    r = w.score([T([1, 2])], [([], [[T([3])]] * 1023)])
+    check(r["kind"] == "done" and len(r["scores"]) == 1023 and r["n_prompt"] == 2 and
+          len(set(s[4] for s in r["scores"])) == 1, "score: 1023 candidates in one pass")
+    check(w.stop() == 0, "score errors: clean exit")
+
+    # cancel during a SCORE; EOF during a SCORE
+    w = Worker(cfg, S3).start()
+    long_p = [T([1000 + i for i in range(400)])]
+    w.send(frame(T_SCORE, score_payload(long_p, [([], [[T([3, 4, 5])]])])) + frame(T_CANCEL))
+    r = w.result()
+    check(r["kind"] == "done" and r["stop"] == S_CANCEL and r["flags"] & D_KV_DISCARDED and r["pos"] == 0 and
+          r["n_prompt"] < 400, "score: cancel -> %r" % (r,))
+    r = w.score([T([1, 2, 3])], [([], [[T([3])]])])
+    check(r["kind"] == "done" and r["stop"] == S_SCORED, "score: serving after a cancel")
+    w.send(frame(T_SCORE, score_payload(long_p, [([], [[T([3, 4, 5])]])])))
+    w.close_stdin()
+    r = w.result()
+    check(r["kind"] == "done" and r["stop"] == S_CANCEL, "score: EOF -> %r" % (r,))
+    check(w.wait() == 0, "score: exit 0 after EOF")
+    if cfg.score_out:
+        with open(cfg.score_out, "wb") as f:
+            f.write(out)
+        print("  score: %d SCORED payload bytes -> %s" % (len(out), cfg.score_out))
+
+
 Q4_MODELS = ("synth-q1-q4k.asmbin", "synth-q2-mix0.asmbin", "synth-q0-q40e.asmbin")
 
 
@@ -690,7 +896,8 @@ def g_q4(cfg):
 
 
 GROUPS = [("ready", g_ready), ("single", g_single), ("session", g_session), ("continue", g_continue),
-          ("limits", g_limits), ("cancel", g_cancel), ("errors", g_errors), ("fuzz", g_fuzz), ("q4", g_q4)]
+          ("limits", g_limits), ("cancel", g_cancel), ("errors", g_errors), ("score", g_score), ("fuzz", g_fuzz),
+          ("q4", g_q4)]
 
 
 def main():
@@ -705,6 +912,7 @@ def main():
     ap.add_argument("--fuzz-quiet", type=float, default=0.5,
                     help="seconds without output after which a fuzz input counts as consumed")
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--score-out", default="", help="write the score group's SCORED payloads to this file")
     ap.add_argument("--arch", choices=["qwen3", "qwen35"], default="qwen3",
                     help="qwen35: the .asmbin v3 fixtures (gen_synth_model.py --arch qwen35)")
     ap.add_argument("--engine-args", default="",

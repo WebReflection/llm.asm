@@ -53,21 +53,28 @@
         .equ    W_REQ_FIXED,    32              // fixed part of a GENERATE payload
         .equ    WT_GENERATE,    0x01            // front end -> engine
         .equ    WT_CANCEL,      0x02
+        .equ    WT_SCORE,       0x03
         .equ    WT_READY,       0x81            // engine -> front end
         .equ    WT_TOKEN,       0x82
         .equ    WT_DONE,        0x83
         .equ    WT_ERROR,       0x84
+        .equ    WT_SCORED,      0x85
+        .equ    W_SCORE_FIXED,  16              // fixed part of a SCORE payload
+        .equ    W_MAX_MARKS,    1024            // GROUP + CAND segments of one SCORE
         .equ    WF_RESET,       1               // GENERATE flags
         .equ    WF_THINK,       2
         .equ    WF_SEED,        4
         .equ    SEG_TOKENS,     1               // segment kinds
         .equ    SEG_TEXT,       2
         .equ    SEG_CHAT,       3
+        .equ    SEG_GROUP,      4               // SCORE only: a group starts (no data)
+        .equ    SEG_CAND,       5               // SCORE only: a candidate starts (no data)
         .equ    WS_EOS,         1               // DONE stop reasons
         .equ    WS_MAX_TOKENS,  2
         .equ    WS_CTX_FULL,    3
         .equ    WS_CANCELLED,   4
         .equ    WS_ERROR,       5
+        .equ    WS_SCORED,      6
         .equ    WD_CTX_RESET,   1               // DONE flags
         .equ    WD_KV_DISCARDED, 2
         .equ    WE_FRAME,       1               // ERROR codes (index into w_err_tab)
@@ -81,6 +88,7 @@
         .equ    WE_EMPTY,       9
         .equ    WE_PROTOCOL,    10
         .equ    WE_TRUNCATED,   11
+        .equ    WE_NOMEM,       12
         .equ    EXIT_WORKER,    5               // exit code after a fatal protocol error
 
         .text
@@ -1275,9 +1283,12 @@ worker_main:
         cbnz    w19, .Lw_err                    // CANCEL carries no payload
         b       .Lw_loop                        // idle: nothing to cancel
 5:
+        cmp     w21, #WT_SCORE
+        b.eq    .Lw_score
         mov     w0, #WE_TYPE
         cmp     w21, #WT_GENERATE
         b.ne    .Lw_err
+        STQ     wzr, w_mode
 
         // ---- GENERATE: validate the fixed part ----
         mov     w0, #WE_FIELD
@@ -1325,6 +1336,8 @@ worker_main:
         ldr     w20, [x9]                       // kind
         ldr     w21, [x9, #4]                   // count (tokens) or length (bytes)
         mov     x25, x10                        // -> segment data
+        cmp     w20, #SEG_GROUP
+        b.hs    .Lw_seg_mark
         mov     x10, #W_MAX_PAYLOAD
         cmp     x21, x10
         b.hi    .Lw_err
@@ -1409,6 +1422,22 @@ worker_main:
         and     x4, x4, #WF_THINK
         bl      tok_build_chat_prompt
         add     x26, x26, x0
+        b       .Lw_seg_next
+        // SCORE: GROUP / CAND markers, kept with the token offset they stand at
+.Lw_seg_mark:
+        LDQ     w10, w_mode
+        cbz     w10, .Lw_err
+        cmp     w20, #SEG_CAND
+        b.hi    .Lw_err
+        cbnz    w21, .Lw_err
+        LDQ     w11, w_nmarks
+        cmp     w11, #W_MAX_MARKS
+        b.hs    .Lw_err
+        ADDR    x12, w_marks
+        add     x12, x12, x11, lsl #3
+        stp     w20, w26, [x12]
+        add     w11, w11, #1
+        STQ     w11, w_nmarks
 .Lw_seg_next:
         sub     x27, x27, #1
         b       .Lw_seg
@@ -1416,6 +1445,8 @@ worker_main:
         mov     w0, #WE_SEGMENT
         cmp     x25, x19                        // no trailing bytes
         b.ne    .Lw_err
+        LDQ     w10, w_mode
+        cbnz    w10, .Lw_score_run
         mov     w0, #WE_EMPTY
         cbz     x26, .Lw_err
         mov     w0, #WE_PROMPT_LEN
@@ -1446,6 +1477,7 @@ worker_main:
         STQ     wzr, w_exit
         mov     x0, x26
         bl      run_tokens
+.Lw_done:
 
         // DONE: {u32 stop, flags, n_prompt, n_gen, u64 prefill_ns, decode_ns,
         //        u32 ctx_pos, max_seq}
@@ -1479,6 +1511,41 @@ worker_main:
         b.eq    .Lshutdown                      // stdin closed during generation
         mov     w0, #WE_PROTOCOL
         b       .Lw_fatal
+
+        // ---- SCORE: {u32 flags (THINK only), u32 n_segments, u64 0}, then
+        // segments: the shared prefix, then per group a GROUP marker, the
+        // group's own prompt tokens, and per candidate a CAND marker and its
+        // tokens ----
+.Lw_score:
+        mov     w0, #WE_FIELD
+        cmp     x19, #W_SCORE_FIXED
+        b.lo    .Lw_err
+        ADDR    x24, w_rx
+        ldr     w10, [x24, #0]                  // flags
+        tst     w10, #0xFFFFFFFD
+        b.ne    .Lw_err
+        ldr     x10, [x24, #8]                  // reserved
+        cbnz    x10, .Lw_err
+        mov     w0, #WE_SEGMENT
+        ldr     w27, [x24, #4]                  // n_segments
+        cbz     w27, .Lw_err
+        cmp     w27, #W_MAX_SEGMENTS
+        b.hi    .Lw_err
+        mov     w10, #1
+        STQ     w10, w_mode
+        STQ     wzr, w_nmarks
+        mov     x25, #W_SCORE_FIXED
+        mov     x26, #0
+        ldr     x28, [x23, #CTX_BUF_PROMPT]
+        b       .Lw_seg
+.Lw_score_run:
+        STQ     wzr, w_stop
+        STQ     wzr, w_flags
+        STQ     wzr, w_exit
+        mov     x0, x26
+        bl      run_score
+        cbz     x0, .Lw_done
+        // fall through: request rejected
 
 .Lw_err:                                        // w0 = code; request rejected
         bl      w_send_error
@@ -1689,6 +1756,409 @@ w_poll_cancel:
         ret
         .size w_poll_cancel, . - w_poll_cancel
 
+// ----------------------------------------------------------------------------
+// uint64 run_score(uint64 n_tokens in x0) -> x0 = 0 (ran, DONE fields
+// stored) or a WE_* code (nothing ran).
+// SCORE: one forward pass per prompt token, no generation. The prompt buffer
+// holds the shared prefix, then per group its own prompt tokens and its
+// candidates' tokens; w_marks says where each starts. Per candidate the
+// log-probabilities of its tokens are summed; a candidate of one token costs
+// no pass of its own. Always starts at KV position 0 and leaves it there.
+// x19 = marks, x20 = n_marks, x21 = pos, x22 = prompt buffer, x23 = n_tokens,
+// x24 = g_ctx, x25 = mark index, x26 = prefix length, x27 = token index,
+// x28 = end of the mark's tokens / scratch
+// ----------------------------------------------------------------------------
+        .type run_score, %function
+run_score:
+        stp     x29, x30, [sp, #-96]!
+        mov     x29, sp
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        stp     x25, x26, [sp, #64]
+        stp     x27, x28, [sp, #80]
+        mov     x23, x0
+        ADDR    x24, g_ctx
+        ADDR    x19, w_marks
+        LDQ     w20, w_nmarks
+        ldr     x22, [x24, #CTX_BUF_PROMPT]
+
+        // ---- validation: GROUP (CAND+) (GROUP (CAND+))* ----
+        mov     w0, #WE_SEGMENT
+        cmp     x20, #2
+        b.lo    .Lrs_ret
+        ldr     w10, [x19]
+        cmp     w10, #SEG_GROUP
+        b.ne    .Lrs_ret
+        ldr     w26, [x19, #4]                  // prefix length
+        mov     x25, #0
+        mov     x12, #0                         // prefix + the group's own tokens
+.Lrs_v:
+        cmp     x25, x20
+        b.hs    .Lrs_v_done
+        add     x9, x19, x25, lsl #3
+        ldp     w10, w11, [x9]                  // kind, first token
+        mov     x13, x23                        // end of its tokens
+        add     x14, x25, #1
+        cmp     x14, x20
+        b.hs    1f
+        ldr     w13, [x9, #12]
+1:
+        sub     x15, x13, x11                   // token count
+        cmp     w10, #SEG_GROUP
+        b.ne    .Lrs_v_cand
+        mov     w0, #WE_SEGMENT
+        cmp     x14, x20                        // a group needs a candidate
+        b.hs    .Lrs_ret
+        ldr     w16, [x9, #8]
+        cmp     w16, #SEG_CAND
+        b.ne    .Lrs_ret
+        add     x12, x26, x15
+        cbnz    x15, 2f
+        cbnz    x25, .Lrs_ret                   // only the first group may add nothing
+2:
+        mov     w0, #WE_EMPTY
+        cbz     x12, .Lrs_ret
+        mov     w0, #WE_PROMPT_LEN
+        ldr     x16, [x24, #CTX_MAX_SEQ]
+        cmp     x12, x16
+        b.hi    .Lrs_ret
+        b       .Lrs_v_next
+.Lrs_v_cand:
+        mov     w0, #WE_EMPTY
+        cbz     x15, .Lrs_ret
+        mov     w0, #WE_PROMPT_LEN              // all but its last token are fed
+        add     x16, x12, x15
+        sub     x16, x16, #1
+        ldr     x17, [x24, #CTX_MAX_SEQ]
+        cmp     x16, x17
+        b.hi    .Lrs_ret
+        mov     w0, #WE_TOKEN                   // ids the engine can generate
+        ldr     x17, [x24, #CTX_SAMPLE_N]
+3:
+        cmp     x11, x13
+        b.hs    .Lrs_v_next
+        ldr     w16, [x22, x11, lsl #2]
+        cmp     x16, x17
+        b.hs    .Lrs_ret
+        add     x11, x11, #1
+        b       3b
+.Lrs_v_next:
+        add     x25, x25, #1
+        b       .Lrs_v
+.Lrs_v_done:
+        // DeltaNet layers: room for two copies of the recurrent state
+        ldr     x10, [x24, #CTX_DN_ZERO_BYTES]
+        cbz     x10, 1f
+        LDQ     x11, w_snap
+        cbnz    x11, 1f
+        lsl     x0, x10, #1
+        bl      sys_mmap_anon
+        mov     x10, x0
+        mov     w0, #WE_NOMEM
+        tbnz    x10, #63, .Lrs_ret
+        STQ     x10, w_snap
+1:
+        bl      sys_clock_ns
+        STQ     x0, tm_prefill_start
+        STQ     x0, tm_prefill_end
+        STQ     x0, tm_decode_start
+        STQ     xzr, w_n_prompt
+        STQ     xzr, w_n_gen
+        mov     w10, #-1
+        STQ     w10, rs_gidx
+
+        // ---- shared prefix; logits only if the first group adds nothing ----
+        ldr     w10, [x19, #4]
+        ldr     w11, [x19, #12]
+        cmp     w10, w11
+        cset    x28, eq
+        mov     x27, #0
+.Lrs_pfx:
+        cmp     x27, x26
+        b.hs    .Lrs_pfx_done
+        add     x10, x27, #1
+        cmp     x10, x26
+        cset    x2, eq
+        and     x2, x2, x28
+        ldr     w0, [x22, x27, lsl #2]
+        mov     x1, x27
+        bl      rs_forward
+        cbnz    x0, .Lrs_cancel
+        add     x27, x27, #1
+        b       .Lrs_pfx
+.Lrs_pfx_done:
+        bl      sys_clock_ns
+        STQ     x0, tm_prefill_end
+        STQ     x0, tm_decode_start
+        mov     x0, #0
+        mov     x1, #0
+        bl      rs_state_copy
+
+        mov     x25, #0
+.Lrs_m:
+        cmp     x25, x20
+        b.hs    .Lrs_finish_ok
+        add     x9, x19, x25, lsl #3
+        ldp     w10, w27, [x9]                  // kind, first token
+        mov     x28, x23
+        add     x14, x25, #1
+        cmp     x14, x20
+        b.hs    1f
+        ldr     w28, [x9, #12]
+1:
+        cmp     w10, #SEG_GROUP
+        b.ne    .Lrs_cand
+
+        // ---- group: back to the end of the prefix, then its own tokens ----
+        LDQ     w10, rs_gidx
+        add     w10, w10, #1
+        STQ     w10, rs_gidx
+        STQ     wzr, rs_cidx
+        cbz     w10, 2f
+        mov     x0, #0
+        mov     x1, #1
+        bl      rs_state_copy
+2:
+        mov     x21, x26
+3:
+        cmp     x27, x28
+        b.hs    4f
+        add     x10, x27, #1
+        cmp     x10, x28
+        cset    x2, eq
+        ldr     w0, [x22, x27, lsl #2]
+        mov     x1, x21
+        bl      rs_forward
+        cbnz    x0, .Lrs_cancel
+        add     x27, x27, #1
+        add     x21, x21, #1
+        b       3b
+4:
+        STQ     x21, rs_gpos
+        bl      rs_prep
+        // first token of every candidate of the group, from these logits
+        add     x27, x25, #1
+        mov     x28, #0                         // candidates of more than one token
+5:
+        cmp     x27, x20
+        b.hs    7f
+        add     x9, x19, x27, lsl #3
+        ldp     w10, w11, [x9]
+        cmp     w10, #SEG_CAND
+        b.ne    7f
+        mov     x13, x23
+        add     x14, x27, #1
+        cmp     x14, x20
+        b.hs    6f
+        ldr     w13, [x9, #12]
+6:
+        sub     x13, x13, x11
+        cmp     x13, #1
+        cinc    x28, x28, hi
+        ldr     w0, [x22, x11, lsl #2]
+        bl      rs_lp
+        ADDR    x10, w_lps
+        str     d0, [x10, x27, lsl #3]
+        add     x27, x27, #1
+        b       5b
+7:
+        cbz     x28, .Lrs_m_next
+        mov     x0, #1
+        mov     x1, #0
+        bl      rs_state_copy
+        b       .Lrs_m_next
+
+        // ---- candidate: its further tokens, one pass each ----
+.Lrs_cand:
+        sub     x10, x28, x27
+        cmp     x10, #1
+        b.ls    .Lrs_send
+        mov     x0, #1
+        mov     x1, #1
+        bl      rs_state_copy
+        LDQ     x21, rs_gpos
+        sub     x28, x28, #1                    // the last token is not fed
+1:
+        cmp     x27, x28
+        b.hs    2f
+        ldr     w0, [x22, x27, lsl #2]
+        mov     x1, x21
+        mov     x2, #1
+        bl      rs_forward
+        cbnz    x0, .Lrs_cancel
+        add     x21, x21, #1
+        bl      rs_prep
+        add     x27, x27, #1
+        ldr     w0, [x22, x27, lsl #2]
+        bl      rs_lp
+        ADDR    x10, w_lps
+        ldr     d1, [x10, x25, lsl #3]
+        fadd    d1, d1, d0
+        str     d1, [x10, x25, lsl #3]
+        b       1b
+2:
+        add     x28, x28, #1
+.Lrs_send:
+        // SCORED {u32 group, u32 candidate, u32 n_tokens, u32 first token, f64 log-probability}
+        add     x9, x19, x25, lsl #3
+        ldr     w11, [x9, #4]
+        ADDR    x12, w_tx
+        LDQ     w10, rs_gidx
+        str     w10, [x12, #8]
+        LDQ     w10, rs_cidx
+        str     w10, [x12, #12]
+        add     w10, w10, #1
+        STQ     w10, rs_cidx
+        sub     x10, x28, x11
+        str     w10, [x12, #16]
+        ldr     w10, [x22, x11, lsl #2]
+        str     w10, [x12, #20]
+        ADDR    x10, w_lps
+        ldr     x10, [x10, x25, lsl #3]
+        str     x10, [x12, #24]
+        mov     w0, #WT_SCORED
+        mov     x1, #24
+        bl      w_send_tx
+        LDQ     x10, w_n_gen
+        add     x10, x10, #1
+        STQ     x10, w_n_gen
+.Lrs_m_next:
+        add     x25, x25, #1
+        b       .Lrs_m
+
+.Lrs_cancel:                                    // w_stop is set
+        LDQ     w10, w_flags
+        orr     w10, w10, #WD_KV_DISCARDED
+        STQ     w10, w_flags
+        b       .Lrs_finish
+.Lrs_finish_ok:
+        mov     w10, #WS_SCORED
+        STQ     w10, w_stop
+.Lrs_finish:
+        bl      sys_clock_ns
+        STQ     x0, tm_decode_end
+        STQ     xzr, w_pos
+        STQ     xzr, g_chat_pos
+        mov     x0, #0
+.Lrs_ret:
+        ldp     x19, x20, [sp, #16]
+        ldp     x21, x22, [sp, #32]
+        ldp     x23, x24, [sp, #48]
+        ldp     x25, x26, [sp, #64]
+        ldp     x27, x28, [sp, #80]
+        ldp     x29, x30, [sp], #96
+        ret
+        .size run_score, . - run_score
+
+// uint64 rs_forward(token in w0, pos in x1, compute_logits in x2) -> x0 = 1
+// when a CANCEL (or the end of stdin) arrived instead; counts the pass.
+        .type rs_forward, %function
+rs_forward:
+        stp     x29, x30, [sp, #-48]!
+        mov     x29, sp
+        stp     x19, x20, [sp, #16]
+        str     x21, [sp, #32]
+        mov     w19, w0
+        mov     x20, x1
+        mov     x21, x2
+        bl      w_poll_cancel
+        cbnz    x0, 1f
+        mov     x0, x19
+        mov     x1, x20
+        mov     x2, x21
+        bl      transformer_forward
+        LDQ     x10, w_n_prompt
+        add     x10, x10, #1
+        STQ     x10, w_n_prompt
+        mov     x0, #0
+1:
+        ldp     x19, x20, [sp, #16]
+        ldr     x21, [sp, #32]
+        ldp     x29, x30, [sp], #48
+        ret
+        .size rs_forward, . - rs_forward
+
+// void rs_prep(void): from the logits of the last pass, over the ids the
+// engine can generate: rs_lmax = the largest logit, rs_logz = ln of its
+// probability (softmax_avx2 on a copy in the probability buffer), so that
+// ln p(t) = (logit[t] - rs_lmax) + rs_logz.
+        .type rs_prep, %function
+rs_prep:
+        stp     x29, x30, [sp, #-32]!
+        mov     x29, sp
+        str     x19, [sp, #16]
+        ADDR    x19, g_ctx
+        ldr     x10, [x19, #CTX_BUF_LOGITS]
+        ldr     x11, [x19, #CTX_BUF_PROBS]
+        ldr     x12, [x19, #CTX_SAMPLE_N]
+1:
+        ldr     w13, [x10], #4
+        str     w13, [x11], #4
+        subs    x12, x12, #1
+        b.ne    1b
+        ldr     x0, [x19, #CTX_BUF_PROBS]
+        ldr     x1, [x19, #CTX_SAMPLE_N]
+        bl      softmax_avx2
+        ldr     x0, [x19, #CTX_BUF_LOGITS]
+        ldr     x1, [x19, #CTX_SAMPLE_N]
+        bl      argmax_f32
+        ldr     x10, [x19, #CTX_BUF_LOGITS]
+        ldr     w11, [x10, x0, lsl #2]
+        STQ     w11, rs_lmax
+        ldr     x10, [x19, #CTX_BUF_PROBS]
+        ldr     s0, [x10, x0, lsl #2]
+        fcvt    d0, s0
+        bl      log_f64
+        STQ     d0, rs_logz
+        ldr     x19, [sp, #16]
+        ldp     x29, x30, [sp], #32
+        ret
+        .size rs_prep, . - rs_prep
+
+// double rs_lp(token in w0) -> d0 = ln p(token), after rs_prep
+        .type rs_lp, %function
+rs_lp:
+        ADDR    x10, g_ctx
+        ldr     x10, [x10, #CTX_BUF_LOGITS]
+        ldr     s0, [x10, x0, lsl #2]
+        LDQ     s1, rs_lmax
+        fcvt    d0, s0
+        fcvt    d1, s1
+        fsub    d0, d0, d1
+        LDQ     d1, rs_logz
+        fadd    d0, d0, d1
+        ret
+        .size rs_lp, . - rs_lp
+
+// void rs_state_copy(slot in x0, restore in x1): the DeltaNet state and conv
+// history to (0) or from (1) copy `slot` of w_snap. Nothing to do for a model
+// without DeltaNet layers: its only state is the KV cache, indexed by position.
+        .type rs_state_copy, %function
+rs_state_copy:
+        ADDR    x10, g_ctx
+        ldr     x12, [x10, #CTX_DN_ZERO_BYTES]  // multiple of 64
+        cbz     x12, 3f
+        ldr     x13, [x10, #CTX_BUF_DN_STATE]
+        LDQ     x14, w_snap
+        madd    x14, x0, x12, x14
+        cbz     x1, 1f
+        mov     x15, x13
+        mov     x13, x14
+        mov     x14, x15
+1:
+        ldp     q0, q1, [x13]
+        ldp     q2, q3, [x13, #32]
+        stp     q0, q1, [x14]
+        stp     q2, q3, [x14, #32]
+        add     x13, x13, #64
+        add     x14, x14, #64
+        subs    x12, x12, #64
+        b.ne    1b
+3:
+        ret
+        .size rs_state_copy, . - rs_state_copy
+
         .section .rodata
         .balign 8
 d_consts:
@@ -1700,7 +2170,7 @@ w_fconsts:
         .word   0x42C80000                      // 100.0f, max temperature
         .balign 8
 w_err_tab:
-        .quad   w_e0, w_e1, w_e2, w_e3, w_e4, w_e5, w_e6, w_e7, w_e8, w_e9, w_e10, w_e11
+        .quad   w_e0, w_e1, w_e2, w_e3, w_e4, w_e5, w_e6, w_e7, w_e8, w_e9, w_e10, w_e11, w_e12
 w_e0:           .asciz "ok"
 w_e1:           .asciz "bad frame header"
 w_e2:           .asciz "unsupported protocol version"
@@ -1713,6 +2183,7 @@ w_e8:           .asciz "prompt too long"
 w_e9:           .asciz "empty prompt"
 w_e10:          .asciz "unexpected frame during generation"
 w_e11:          .asciz "truncated frame"
+w_e12:          .asciz "out of memory"
 
 flg_m:          .asciz "-m"
 flg_p:          .asciz "-p"
@@ -1847,6 +2318,17 @@ w_pos:            .skip 8
 w_stop:           .skip 4
 w_flags:          .skip 4
 w_exit:           .skip 4
+w_mode:           .skip 4                       // 0 GENERATE, 1 SCORE
+w_nmarks:         .skip 4
+rs_gidx:          .skip 4
+rs_cidx:          .skip 4
+rs_lmax:          .skip 4
+                  .balign 8
+w_snap:           .skip 8                       // 2 x CTX_DN_ZERO_BYTES, mapped at the first SCORE
+rs_gpos:          .skip 8
+rs_logz:          .skip 8
+w_marks:          .skip W_MAX_MARKS * 8         // {u32 kind, u32 token offset}
+w_lps:            .skip W_MAX_MARKS * 8         // f64 log-probability per CAND mark
         .balign 16
 w_rx_hdr:         .skip 16
 w_tx:             .skip 256
