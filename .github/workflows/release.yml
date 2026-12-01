@@ -1,0 +1,208 @@
+name: Release images
+
+# Builds, pushes, mirrors and signs the container images of docs/DISTRIBUTION.md
+# with the scripts in scripts/dist/. It runs only when started by hand or by
+# a tag v*, and does nothing unless the repository has these variables
+# (Settings -> Secrets and variables -> Actions -> Variables):
+#   DIST_PROJECT            project name (image names, labels)
+#   DIST_OWNER              account or organisation on the registry
+#   DIST_REGISTRY           canonical registry host, e.g. ghcr.io
+#   DIST_COPYRIGHT_NOTICE   copyright line for the project's own code in the notices
+# Optional variables:
+#   DIST_IMAGE_NAME         repository name on the registry (default: DIST_PROJECT)
+#   DIST_ROWS               rows of scripts/dist/models.tsv built on a tag, space separated
+#   DIST_MIRRORS            mirror repositories, space separated
+#   DIST_AWS_ROLE_ARN       role assumed through OIDC to push to ECR Public
+# Optional secrets: REGISTRY_USERNAME / REGISTRY_PASSWORD (a canonical registry
+# other than ghcr.io), DOCKERHUB_USERNAME / DOCKERHUB_TOKEN, HF_TOKEN.
+#
+# A fork has none of the variables, so every job is skipped there.
+# The action versions below are tags; pin them to commit ids before first use.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version without the v, e.g. 0.1.0 (a tag push takes it from the tag)"
+        required: true
+        type: string
+      rows:
+        description: "Rows of scripts/dist/models.tsv, space separated"
+        required: true
+        default: "qwen3-0.6b-q8_0"
+        type: string
+      kinds:
+        description: "Image kinds: server, eval or both"
+        required: true
+        default: "server eval"
+        type: string
+  push:
+    tags: ["v*"]
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  PROJECT: ${{ vars.DIST_PROJECT }}
+  OWNER: ${{ vars.DIST_OWNER }}
+  REGISTRY: ${{ vars.DIST_REGISTRY }}
+  IMAGE_NAME: ${{ vars.DIST_IMAGE_NAME || vars.DIST_PROJECT }}
+  MIRRORS: ${{ vars.DIST_MIRRORS }}
+  COPYRIGHT_NOTICE: ${{ vars.DIST_COPYRIGHT_NOTICE }}
+  SOURCE_URL: ${{ github.server_url }}/${{ github.repository }}
+
+jobs:
+  plan:
+    name: plan
+    if: vars.DIST_PROJECT != '' && vars.DIST_OWNER != '' && vars.DIST_REGISTRY != '' && vars.DIST_COPYRIGHT_NOTICE != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+      version: ${{ steps.matrix.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: No built binaries or large files in the tree
+        run: sh scripts/check_tree.sh
+      - name: Rows and kinds to build
+        id: matrix
+        env:
+          IN_VERSION: ${{ inputs.version }}
+          IN_ROWS: ${{ inputs.rows || vars.DIST_ROWS }}
+          IN_KINDS: ${{ inputs.kinds || 'server eval' }}
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then VERSION=${GITHUB_REF_NAME#v}; else VERSION=$IN_VERSION; fi
+          case "$VERSION" in
+            [0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "::error::version '$VERSION' is not MAJOR.MINOR.PATCH"; exit 1 ;;
+          esac
+          python3 - "$IN_ROWS" "$IN_KINDS" > matrix.json <<'PY'
+          import csv, json, sys
+          rows = {r["row"]: r for r in csv.DictReader(open("scripts/dist/models.tsv"), delimiter="\t")}
+          out = []
+          for name in sys.argv[1].split():
+              if name not in rows:
+                  sys.exit("::error::no row %s in scripts/dist/models.tsv" % name)
+              for kind in sys.argv[2].split():
+                  if kind not in ("server", "eval"):
+                      sys.exit("::error::kind %s is not server or eval" % kind)
+                  if kind in rows[name]["forms"].split(","):
+                      out.append({"row": name, "kind": kind})
+          print(json.dumps(out))
+          PY
+          echo "matrix=$(cat matrix.json)" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          cat matrix.json
+
+  image:
+    name: ${{ matrix.kind }} ${{ matrix.row }}
+    needs: plan
+    if: needs.plan.outputs.matrix != '[]' && needs.plan.outputs.matrix != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      packages: write      # push to ghcr.io
+      id-token: write      # keyless signing; the role for ECR Public
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      ROW: ${{ matrix.row }}
+      KIND: ${{ matrix.kind }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Free disk space for the weights
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          df -h /
+
+      - uses: docker/setup-buildx-action@v3
+      - uses: sigstore/cosign-installer@v3
+      - uses: imjasonh/setup-crane@v0.4
+
+      - name: Log in to ghcr.io
+        if: vars.DIST_REGISTRY == 'ghcr.io'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Log in to the canonical registry
+        if: vars.DIST_REGISTRY != 'ghcr.io'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ vars.DIST_REGISTRY }}
+          username: ${{ secrets.REGISTRY_USERNAME }}
+          password: ${{ secrets.REGISTRY_PASSWORD }}
+
+      - name: Model file (pinned sources)
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}   # optional; anonymous download works
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-numpy
+          sh scripts/dist/fetch-weights.sh "$ROW"
+
+      - name: Build and push the version tag
+        run: sh scripts/dist/build-push.sh "$ROW" "$KIND"
+
+      - name: Log in to Docker Hub
+        if: vars.DIST_MIRRORS != '' && contains(vars.DIST_MIRRORS, 'docker.io/')
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: AWS credentials for ECR Public
+        if: vars.DIST_MIRRORS != '' && contains(vars.DIST_MIRRORS, 'public.ecr.aws/')
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.DIST_AWS_ROLE_ARN }}
+          aws-region: us-east-1
+
+      - name: Log in to ECR Public
+        if: vars.DIST_MIRRORS != '' && contains(vars.DIST_MIRRORS, 'public.ecr.aws/')
+        run: aws ecr-public get-login-password --region us-east-1 | docker login --username AWS --password-stdin public.ecr.aws
+
+      - name: Mirror by digest
+        if: vars.DIST_MIRRORS != ''
+        run: sh scripts/dist/mirror.sh "$ROW" "$KIND"
+
+      - name: Sign and attest (keyless, this run's identity)
+        run: sh scripts/dist/sign.sh "$ROW" "$KIND"
+
+      - name: Verify what a user would verify
+        run: |
+          # exactly this workflow at exactly this ref
+          export CERT_IDENTITY_REGEXP="^$(printf '%s/.github/workflows/release.yml@%s' "$SOURCE_URL" "$GITHUB_REF" | sed 's/[.]/\\./g')\$"
+          DIGEST=$(cat "build/dist/$ROW/$KIND.digest")
+          for repo in "$REGISTRY/$OWNER/$IMAGE_NAME" $MIRRORS; do
+            sh scripts/dist/verify.sh "$repo@$DIGEST"
+          done
+
+      - name: Move the tags that follow the newest release
+        if: github.ref_type == 'tag'
+        run: |
+          export CERT_IDENTITY_REGEXP="^$(printf '%s/.github/workflows/release.yml@%s' "$SOURCE_URL" "$GITHUB_REF" | sed 's/[.]/\\./g')\$"
+          sh scripts/dist/promote.sh "$ROW" "$KIND"
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### $KIND $ROW v$VERSION"
+            if [ -s "build/dist/$ROW/$KIND.digest" ]; then
+              echo "\`$REGISTRY/$OWNER/$IMAGE_NAME@$(cat "build/dist/$ROW/$KIND.digest")\`"
+            else
+              echo "no digest: the build did not finish"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
