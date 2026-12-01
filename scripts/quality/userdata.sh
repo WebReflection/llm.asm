@@ -16,7 +16,9 @@ W=/var/tmp/quality
 mkdir -p $W && cd $W
 exec > >(tee $W/instance.log) 2>&1
 shutdown -h +$((@MAX_HOURS@ * 60)) || true
+UPLOADER=""
 finish() {      # $1 = status word
+	[ -z "$UPLOADER" ] || kill "$UPLOADER" 2>/dev/null || true
 	aws s3 cp --recursive --only-show-errors $W/out "$S3/out" || true
 	aws s3 cp --only-show-errors $W/instance.log "$S3/instance.log" || true
 	echo "$1" | aws s3 cp - "$S3/status" || true
@@ -26,6 +28,7 @@ finish() {      # $1 = status word
 trap 'finish failed' ERR
 set -e
 ( while sleep 60; do aws s3 cp --only-show-errors $W/instance.log "$S3/instance.log" || true; done ) &
+UPLOADER=$!
 
 dnf install -y tar gzip
 aws s3 cp --only-show-errors "$S3/src.tgz" src.tgz

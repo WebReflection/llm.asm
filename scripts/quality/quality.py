@@ -464,7 +464,8 @@ def table(results):
             fmt(m.get("kld_mean"), ".6f"), fmt(100 * m["same_top"] if m.get("same_top") is not None else None, ".3f"),
             {True: "yes", False: "NO"}.get(c.get("agree"), "-"),
             fmt(r.get("llama", {}).get("seconds"), ".0f"), fmt(r.get("fast", {}).get("seconds"), ".0f"),
-            fmt(r.get("exact", {}).get("seconds"), ".0f"), "; ".join(r.get("errors", [])) or ""))
+            fmt(r.get("exact", {}).get("seconds"), ".0f"),
+            " ".join("; ".join(r.get("errors", [])).replace("|", "/").split())[:400]))
     return "\n".join(L) + "\n"
 
 

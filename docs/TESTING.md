@@ -55,6 +55,7 @@ Needs `qemu-system-aarch64`, AArch64 UEFI firmware (`qemu-efi-aarch64`), `mtools
 | `test-gguf-a64` | generated GGUF files (`aarch64/tests/gen_gguf.py`), Qwen3-shaped and Qwen3.5-shaped: the engine prints for the GGUF what it prints for the `.asmbin` that `scripts/gguf_to_asmbin.py` makes of it (stdout with token ids, stderr, all logits). Exact build and fast build with every kernel, several prompts and thread counts: a Q8_0 file, a file with Q4_K projections, a file of Q6_K tensors, two Qwen3.5 files (`ssm_alpha` / `ssm_beta` Q8_0 and F32). One prompt, exact build and two kernels of the fast build: ten files of the types converted at load (Q5_K, Q3_K, Q2_K, F32, F16, BF16, each alone and mixed; three Qwen3.5-shaped, with Q4_K). Two files whose types in the engine change from layer to layer (as Q4_K_M and Q4_K_S files) against the numpy forward pass of `scripts/gguf_ref.py --act-quant`. Twenty-four broken files, each refused with its line and exit status 2. Runs `test-gguf-quant` first |
 | `test-gguf-quant` | no engine: the conversions of `scripts/gguf_to_asmbin.py` on random blocks of every type. Decoded weights against the `gguf` Python package's dequantizers (SKIP without the package), the Q8_0 rows within half a step of the decoded weights, F32 rows equal to the bytes of `scripts/export_weights.py` |
 | `test-gguf-real-a64 GGUF=file [GGUF_ASMBIN=export]` | the same on a real file, one kernel per build; with the project's export of the same model, that the tokenizer tables built from the GGUF are byte-identical with the export's and the prompts get the same ids |
+| `test-quality [LLAMA_PERPLEXITY=bin]` | `scripts/quality/quality.py` (the comparison with llama.cpp, [below](#quality-against-llamacpp)) without llama.cpp: its reader and writer of llama.cpp's logits file, its statistics against the formulas written out, the engine's ln p of every scored token (one process per chunk, second half of each chunk) against the numpy forward pass of `scripts/gguf_ref.py --act-quant` on a Q8_0 file and on a file whose types change by layer, fast and exact build; a whole run with a stand-in for `llama-perplexity` made of the same numpy pass; a run that its budget cuts. With `LLAMA_PERPLEXITY=` a built `llama-perplexity` runs on the generated Q8_0 file too, and its own `--kl-divergence` comparison must agree with the script's numbers |
 | `scripts/gguf_ref.py --gguf file --bin engine [--run ...] [--also-file]` | not a make target: the engine's logits for a GGUF file against a numpy forward pass on the weights the loader makes from it (needed for a Q4_K_M file, which has no `.asmbin` form); `--also-file` adds the distance between the file's own values of the converted tensors and the Q8_0 ones; `--act-quant` makes the reference round matmul inputs as the engine does, which on the generated files brings the agreement from percents of the logit spread to 2e-3 or less (on the real Q4_K_M file it stays at 1.4%) |
 
 The chat template the generated files carry is `aarch64/tests/qwen3_chat_template.jinja`: Qwen's template, copied unchanged from the stock Qwen3-0.6B GGUF (Qwen/Qwen3-0.6B-GGUF, Apache License 2.0). The Qwen3.5-shaped files carry `aarch64/tests/qwen35_chat_template.jinja`, copied unchanged from Unsloth's Qwen3.5-2B GGUF (Apache License 2.0). The engine holds only its hash; the test files need the text to be accepted.
@@ -189,6 +190,56 @@ python3 scripts/kev/check_kev.py report server.jsonl
 ```
 
 What these gave on the development host: [server/README.md](../server/README.md#kev-08b-on-the-engines).
+
+## Quality against llama.cpp
+
+`scripts/quality/` measures how far this engine's output is from llama.cpp's on the same GGUF file: perplexity on a public text, and agreement token by token. It is a measurement, not a pass / fail test. `make test-quality` tests the script itself (table above).
+
+Per model file (`quality.py run`; the docstring has the details):
+
+- Text: wikitext-2 raw, test split, the file llama.cpp's `scripts/get-wikitext-2.sh` fetches (checked by SHA-256). The first `N_TOKENS` tokens (20480) in chunks of `CTX` (512, `llama-perplexity`'s default), every chunk from an empty context, the second half of each chunk scored: 255 predictions per chunk, 10200 in all.
+- Token ids: llama.cpp tokenizes, once. `llama-perplexity --kl-divergence-base` writes the ids and its log-probabilities to a file, and this engine is given the ids from that file (`--raw --tokens ... --dump-all-logits`, one process per chunk). The engine's tokenizer takes no part. A BOS token is put first in a chunk only if the file asks for one (`tokenizer.ggml.add_bos_token`), as `llama-perplexity` does; the Qwen files do not.
+- Engines: llama.cpp at the tag and commit in `defaults.sh` (the one of [BENCHMARKS.md](BENCHMARKS.md)), built as there; this engine's fast build over all chunks and the exact build over the first `EXACT_CHUNKS` (8).
+- Cross-check: for the first `CROSS_CHUNKS` (8) chunks the fast build's logits are written in llama.cpp's file format and `llama-perplexity --kl-divergence` compares the llama.cpp model with them. Its mean KLD and "Same top p" must equal the script's for those chunks (`agree` in the last table).
+- `BUDGET_S` (1500) seconds per file: a file that takes longer is cut and reported with the chunks it got.
+
+On EC2 (the workstation needs the `aws` CLI and the account settings of the bare-metal rig: `BUCKET`, `LAUNCH`, `AWS_PROFILE` in the environment or in `config.local.sh` beside `scripts/quality/config.sh` or `scripts/baremetal/config.sh`; the model files as `s3://$BUCKET/in/<name>` with the names in `defaults.sh`):
+
+```bash
+scripts/quality/1-run.sh                # c7g.4xlarge; or: 1-run.sh c8g.4xlarge
+scripts/quality/2-cleanup.sh            # only after an interrupted run or KEEP=1; --s3 also deletes the run's files in S3
+MODELS="Qwen3-0.6B-Q8_0.gguf" N_TOKENS=4096 scripts/quality/1-run.sh    # a subset
+```
+
+`1-run.sh` uploads `git archive HEAD` (commit first), launches the instance with `userdata.sh`, prints the instance's progress lines, fetches `results.md`, `results.json` and the logs into `scripts/quality/out/<run>/` and terminates the instance, also when it is interrupted. The instance halts itself `MAX_HOURS` (6) after boot and 10 minutes after it has finished. It needs outbound HTTPS for `dnf`, GitHub (llama.cpp) and Hugging Face (the text).
+
+On any arm64 Linux host with the files in a directory, or on x86-64 with the engine under emulation (slow: one forward pass per token):
+
+```bash
+MODEL_SRC=/path/to/ggufs WORK=/var/tmp/quality scripts/quality/run.sh
+MODEL_SRC=/path/to/ggufs MODELS=Qwen3-0.6B-Q8_0.gguf N_TOKENS=1024 EXACT_CHUNKS=1 ENGINE_RUN="qemu-aarch64 -cpu max" \
+    LLAMA_PERPLEXITY=/path/to/llama-perplexity WIKI_FILE=/path/to/wiki.test.raw scripts/quality/run.sh
+```
+
+It needs up to 7 GiB for its logits files, one model at a time, in `/dev/shm` when that has 8 GiB free, else under `WORK` (`SCRATCH=` names another place): 2.9 GiB per Qwen3 file and 4.7 GiB per Qwen3.5 file from llama.cpp, a fifth of that for the cross-check, and one chunk of float32 logits at a time (0.3 and 0.5 GiB). A model file fetched from S3 is deleted after its run.
+
+### Reading the tables
+
+First table, per file: the perplexity of llama.cpp (the value `llama-perplexity` prints after as many chunks as the fast build ran), of the fast build with the statistical error of the sample, of the exact build (fewer chunks, so compare it with the pair table, not with the other two columns), and fast / llama.cpp. Both sides saw the same tokens, so the ratio is far more exact than the `±`, which says how well 10200 tokens of this text stand for text in general.
+
+Second table, per file and pair `A : B`, over the positions both ran:
+
+| Column | Meaning |
+|---|---|
+| top-1 same | share of positions where A and B rank the same token first |
+| mean abs d ln p, p99, max | `abs(ln p_B(t) - ln p_A(t))` for the token `t` the text has next: mean, 99th percentile, largest. 0.01 is a 1% change of that token's probability |
+| mean KL, p99 KL, max KL | KL(A, B) in nats per position over the whole vocabulary: `sum p_A (ln p_A - ln p_B)`. `results.json` has the other direction too (`kl_ba_*`) |
+
+- `exact : fast` is the arithmetic of the fast kernels alone (same weights, same rounding of activations).
+- `llama.cpp : exact` and `llama.cpp : fast` hold everything that differs between the two programs on the file: this engine rounds the input vector of every matmul to 127 steps per 32 values where llama.cpp keeps floats; summation order; the two `exp` implementations; and for the tensor types this engine has no kernel for (Q5_K, Q6_K, BF16, F16; Q4_K in a Qwen3.5 file) the conversion to Q8_0 at load ([MODELS.md](MODELS.md)). For those files the pair says how far the converted model is from llama.cpp running the original type.
+- For scale: llama.cpp's `tools/perplexity/README.md` lists, for Llama 3 8B against its FP16 model, a mean KL of 0.0014 for Q8_0, 0.0055 for Q6_K, 0.011 for Q5_K_M and 0.031 for Q4_K_M. A KL between the engines on one file that is small against the step to the next quantization type means the choice of engine costs less than the choice of file.
+- llama.cpp's side is read from its file, which keeps ln p in 16-bit steps between the largest value of a position and 16 below it: a decoded ln p is within 1.3e-4 of the float, which is the floor of every llama.cpp column, and a reference token further down than 16 is left out of the d ln p columns (`floor` in `results.json` counts them).
+- Third table: the cross-check, the seconds each program took, and anything that went wrong for the file (not found, a file the loader refuses, a cut).
 
 ## Benchmarks
 
