@@ -270,10 +270,33 @@ Never run on this work: `test-rt-a64`, `test-q35-rt-a64`, `test-numa-a64`, `test
 
 Not run on this work: every other target (`test-q35-*` as targets, `test-fast-*`, `test-rt-a64`, `test-gguf-a64`, `test-compat`, `test-baremetal-*` beyond the build, `test-q4*`, `image-test`), anything on ARM or x86 server hardware, `/v1/decide` with real Qwen3.5 weights, the quality of the decisions beyond the fourteen prompts.
 
+## Kev decision models: POINT requests, `/v1/systemone`, the exporter's `--kev`
+
+2026-11-30 and 2026-12-01, development host (x86-64, 2 vCPUs, shared with other jobs), A64 under `qemu-aarch64 -cpu max`, commits of the branch `kev` on 172f800 (suites at ff291fc).
+
+| | Result |
+|---|---|
+| `test-worker-a64` (default fast build), `test-worker-x86`, `test-q35-worker-a64`, `test-q35-worker-x86` | pass, with the new `point` group: the LM head applied in Python to every HIDDEN vector gives the CLI's `--dump-all-logits` values within 1e-4 of the logit range (observed 2e-8 to 5e-8) |
+| `test-point-cross`: HIDDEN payloads, exact A64 build against the x86 engines, Qwen3 and Qwen3.5 fixtures | same bytes |
+| `test-score-cross SCORE_Q35=1` | same bytes |
+| `test-q35-e2e-a64` | all 173 cases byte-identical with recordings of this tree's x86 Qwen3.5 engine (recorded after the change; that engine was not compared with the one before it) |
+| `test-server`, `test-server-x86`, `test-q35-server`, `test-q35-server-x86` | pass, with the unit and integration tests of `/v1/systemone` |
+| `test-export` | all pass (the exporter change leaves every earlier output byte-identical to its reference exporter) |
+| `test-kev-export` | pass: `--kev` output equal to the export of the checkpoint merged beforehand; 21 hostile or malformed `head.pt` files refused, none executed; 9 refusals of the exporter |
+| `check-a64-clang` | pass |
+| Float32 numpy reference of Kev-0.8B against the logits Kev's author recorded (110 of 764 questions of `transfer-v4` development) | same top option in 110; logits within 0.056 (median 0.0043) |
+| Real Kev-0.8B export, x86 engine against the quantized numpy reference, 10 questions | logits within 0.171 (median 0.062), vector cosines at least 0.99986, same top option in 10; the reference moves by as much against itself when perturbed by 1e-7 |
+| Real Kev-0.8B, POINT vectors against the same engine's CLI logits (3 questions) | within 4.6e-8 of the logit range |
+| Real Kev-0.8B, exact A64 build under qemu against the x86 engine: 4 questions (326 passes); x86 at one thread against two | same HIDDEN bytes |
+| Real Kev-0.8B through `/v1/systemone` on the exact x86 engine against Kev's recorded float32 logits, 110 questions | same top option in 107 (three near ties), probabilities within 0.027, every token count equal to Hugging Face's tokenizer; details and times: [server/README.md](../server/README.md#kev-08b-on-the-engines) |
+
+Not run on this work: `test-e2e-a64` and the other Qwen3 e2e suites (the change to `transformer_forward` is one compare after the final norm; the worker and server suites exercise it), `test-fast-*`, `test-rt-a64`, `test-gguf-a64`, `test-q4*`, `test-compat`, `test-baremetal-*`, `image-test`; anything on ARM or x86 server hardware; Kev-0.8B on the full suite or on other suites; Kev-4B and larger.
+
 ## Not tested
 
 Deployment and platforms:
 
+- `/v1/systemone` and Kev models: ARM or server hardware (the ARM64 engine ran under qemu only); Kev-0.8B beyond 110 questions of one suite, with long states, with several questions per request beyond one example; Kev-4B and larger; Kev's SDK client; load. [server/README.md](../server/README.md#kev-08b-on-the-engines) has the list.
 - `/v1/decide`: how good or how well calibrated its answers are (fourteen prompts were run on Qwen3-0.6B, [server/README.md](../server/README.md#decide-on-the-real-model)); real Qwen3.5 weights; ARM hardware; load.
 - The ECS deployment in `deploy/aws/`: never applied to an AWS account.
 - Real pre-AVX2 x86 hardware: the CPU check was only exercised under qemu.

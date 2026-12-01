@@ -24,7 +24,8 @@ The engine of the other architecture can run under qemu for testing:
 |---|---|
 | `POST /v1/chat/completions` | OpenAI chat completions, `stream` false or true (SSE `data:` chunks, then `data: [DONE]`) |
 | `POST /v1/decide` | answers questions about an input from the model's scores for a fixed set of options, without generating text: [Decisions](#decisions-v1decide) |
-| `GET /v1/models` | the one model, id `MODEL_NAME` |
+| `POST /v1/systemone` | typed questions about a state, answered by a Kev decision model (a trained pointer head, no generation), in the request and response shape of Kev's own server: [Kev decision models](#kev-decision-models-v1systemone). Only with `-kev-head` |
+| `GET /v1/models` | the one model, id `MODEL_NAME`; with `-kev-head` also a `models` list in Kev's shape (`kev-latest`, `jev-latest`) |
 | `GET /healthz` | liveness: 200 while the process runs |
 | `GET /readyz` | readiness: 200 when the engine has loaded the model and is not shutting down, else 503 |
 | `GET /metrics` | Prometheus text format |
@@ -238,6 +239,183 @@ The bare-metal image does not serve `/v1/decide`, `logprobs` or
 `logit_bias`; its engine understands the requests, its HTTP server does not
 ([BAREMETAL.md](../docs/BAREMETAL.md)).
 
+## Kev decision models (`/v1/systemone`)
+
+[Kev](https://github.com/jaredpalmer/kev) (Jared Palmer) is a family of open
+decision models: a LoRA adapter and a small trained "pointer head" over a
+frozen Qwen3.5 base. The model reads a state and typed questions once and the
+head reads the answers off hidden states; nothing is generated. Unlike
+[`/v1/decide`](#decisions-v1decide), which reads a stock chat model's
+next-token scores, this is a model trained and calibrated for decisions.
+
+What runs here: **Kev-0.8B** (Kev 1.0, on Qwen3.5-0.8B-Base), with its LoRA
+merged into the weights at export, Q8_0, on the exact x86-64 and ARM64
+engines and the fast ARM64 build. The engine returns hidden vectors (a POINT
+request of the worker protocol); the head, the temperature and the answer
+formulas are computed in this server.
+
+```bash
+# base model files from Hugging Face (Qwen/Qwen3.5-0.8B-Base), Kev checkpoint from the Kev 1.0 release (kev-0.8b.tar.gz)
+python3 scripts/export_weights.py --model-dir models/qwen3.5-0.8b-base --kev models/kev-0.8b \
+        --out models/kev-0.8b.asmbin          # also writes models/kev-0.8b.asmbin.kev (the head)
+build/server/server -engine build/a64/asm-llm -model models/kev-0.8b.asmbin -kev-head models/kev-0.8b.asmbin.kev \
+        -model-name kev-0.8b -threads 8
+```
+
+The request of Kev's README, unchanged:
+
+```bash
+curl -s localhost:8080/v1/systemone -H 'content-type: application/json' -d '{
+  "state": "Shoes arrived two weeks late and in the wrong size. Also I see two charges on my card.",
+  "model": "kev-latest",
+  "questions": {
+    "department":  {"type": "choice", "instructions": "Which team should handle this?",
+                    "criteria": {"returns": "Exchanges, refunds, wrong or damaged items",
+                                 "shipping": "Delivery status, delays, lost packages",
+                                 "billing": "Charges, invoices, payment problems"}},
+    "escalate":    {"type": "noul",  "instructions": "Does this need urgent human attention?"},
+    "frustration": {"type": "score", "instructions": "How frustrated is the customer?",
+                    "criteria": ["Calm", "Frustrated", "Very angry"]}
+  }}'
+```
+
+The answer of Kev-0.8B Q8_0 on the exact engines (the same bytes from the
+x86-64 engine and from the ARM64 engine under qemu, apart from the time; laid
+out for reading):
+
+```json
+{"model": "kev-latest",
+ "answers": {
+  "department":  {"type": "choice", "choice": "shipping", "confidence": 0.1964,
+                  "probabilities": {"returns": 0.2621, "shipping": 0.4643, "billing": 0.2736}},
+  "escalate":    {"type": "noul", "noul": 0.5496},
+  "frustration": {"type": "score", "score": 1.2334,
+                  "legend": {"0": "Calm", "1": "Frustrated", "2": "Very angry"},
+                  "probabilities": {"0": 0.0488, "1": 0.6691, "2": 0.2821}, "confidence": 0.5036}},
+ "usage": {"input_tokens": 101, "output_tokens": 0},
+ "latency_ms": 3278.9}
+```
+
+101 input tokens is the count Kev's README gives for this request. (Its
+example answer there is from Kev-4B, a stronger model.)
+
+### Request and response
+
+As Kev's server (`kev/api.py`, `kev/serve.py` at commit 556167b):
+
+| field | |
+|---|---|
+| `state` | required; a string, object, array, number, boolean or null. Objects and arrays are turned into labelled text exactly as Kev does (`key: value` lines, nested values indented by two blanks, `- ` list items; numbers and booleans as Python prints them: `1.0`, `True`) |
+| `model` | optional string, echoed in the answer (default `kev-latest`). Not checked against `MODEL_NAME`: Kev's clients send `kev-latest` or `jev-latest` |
+| `questions` | an object with at least one question; the keys are your ids, the answers come back under them, in the same order |
+| `questions.<id>.type` | `noul`, `choice` or `score` |
+| `questions.<id>.instructions` | optional; rendered like `state` |
+| `questions.<id>.criteria` | `noul`: optional object with descriptions under `"true"` and `"false"` (the options are `no` and `yes`, each followed by `: description` when one is given); `choice`: object of 1 to 255 option names, each with a description or null; `score`: array of 1 to 255 level descriptions, lowest first |
+| `logits` | extension, not in Kev's API: `true` adds the head's raw logits (temperature 1) per question and option under `logits`, and `temperature` |
+
+Other fields are ignored (as Kev's server ignores them). Answers:
+
+| type | answer |
+|---|---|
+| `noul` | `{"type": "noul", "noul": p(yes)}` |
+| `choice` | `{"type": "choice", "choice": most likely name, "confidence", "probabilities": {name: p}}`; confidence = (p_max - 1/K) / (1 - 1/K), 1 for a single option |
+| `score` | `{"type": "score", "score": mean level index, "legend": {index: level text}, "probabilities": {index: p}, "confidence"}`; confidence = max(0, 1 - E\|level - mode\| / D), D the mean distance of a uniform distribution over the levels from its middle |
+
+Probabilities are the softmax of the head's logits divided by the model's
+temperature (2.3511 for Kev-0.8B, fitted by Kev's author on its development
+rows), rounded to four decimals as Kev rounds them. `usage.input_tokens` is
+the number of tokens of the state and all questions, which is the number of
+forward passes. `latency_ms` is the engine's time. Every response carries
+`x-typesafe-request-id` (the request's own, or a new one) and
+`server-timing`. With a bearer token configured the endpoint needs
+`Authorization: Bearer <token>`, which is what Kev's clients send.
+
+Differences from Kev's server:
+
+- `usage.output_tokens` is always 0. Kev reports the token count of the
+  serialized answers there; this server has no tokenizer of its own, and
+  nothing is generated in either.
+- Errors: 422 with `{"detail": "..."}` for an invalid request or one that
+  does not fit (Kev: 422 with pydantic's list of errors); 401, 413, 503 and
+  504 as for the other endpoints but with a `detail` member.
+- Not implemented: `/v1/systemone/permute`, `/v1/systemone/separate`, the
+  date preprocessing (`KEV_DATE_FACTS`), truncation of long states
+  (`KEV_TRUNCATE_STATES`), the state cache between requests (every request
+  runs its state again), batching of concurrent requests.
+- `GET /v1/models` keeps the OpenAI list and adds Kev's `models` list with
+  `name`, `description`, `release_date` (empty) and the checkpoint's hashes.
+- Text is tokenized by the engine, not by Hugging Face's tokenizer. On the
+  110 questions and the example run for this document every token count was
+  the one Hugging Face's tokenizer gives. Known differences, not met in those: the engine
+  does not apply Unicode NFC normalization, counts combining marks as
+  separate from letters when it splits words, and reads the literal strings
+  `<think>`, `</think>`, `<tool_call>`, `</tool_call>`, `<tool_response>`,
+  `</tool_response>` as ordinary text (Hugging Face maps each to one token).
+  Text with those gets other tokens than Kev was trained on.
+- Weights are Q8_0 and activations are quantized per block, so the numbers
+  are not Kev's float32 numbers ([measured below](#kev-08b-on-the-engines)).
+
+How a request is packed (Kev's format; the five delimiters are existing Qwen
+special tokens that Kev's training gave a meaning):
+
+    <|fim_prefix|> state                                               once
+    <|fim_middle|> instructions (<|box_start|> option <|box_end|>)* <|fim_suffix|>    per question, each continuing from the end of the state
+
+Every piece of text is tokenized on its own. `<|name|>` in caller text is
+rewritten to `<¦name¦>` first, so a caller cannot write a delimiter. The
+hidden vector at each `<|box_end|>` and at `<|fim_suffix|>` goes through the
+head: `logit = (K h_option + bk) . (Q h_decide + bq) / sqrt(256)`.
+
+Cost: one forward pass per token; the state once, then every question's own
+tokens (2 + instruction + per option 2 + its text). No LM head is computed.
+Questions asked together get the same logits, bit for bit, as when each is
+asked alone.
+
+### Limits of `/v1/systemone`
+
+- Kev-0.8B is validated by its author to 8,192 tokens of context. This server
+  takes less: one request must fit one engine frame (65,536 bytes) and the
+  engine's prompt buffer of 8,192 slots, of which every delimiter takes one
+  and every piece of text needs as many free slots as it has bytes when it is
+  encoded. In practice: about 8,000 bytes of state and questions together
+  (some 2,000 tokens of English text). The state plus any one question must
+  also fit the context (`CTX_LEN`, default 2048 tokens; the export's
+  `--max-seq-len`, default 4096, is the ceiling). Longer requests get 422.
+- At most 1024 markers per request: one per question, one per option and one
+  more per question (four questions of 255 options do not fit; three do).
+- Kev-0.8B is the smallest Kev and is weak outside what it was trained on.
+  Its author's numbers: accuracy 0.648 (development) / 0.697 (test) on
+  datasets and policy types it never saw, 0.827 / 0.838 on held-out items of
+  trained sources; MMLU-Pro 0.230; below chance on tool-call routing. Kev-4B
+  and larger are much better and are not supported here yet (their shapes
+  were not tried).
+- The probabilities are calibrated by one temperature fitted on float32
+  outputs; it was not refitted for Q8_0.
+- Only Kev-0.8B was run. Other Kev checkpoints on Qwen3.5 bases would export
+  if their shapes fit the engine's limits; none was tried. Kev-27B (full
+  weights, untied LM head) and the Qwen2.5 / Qwen3 generation are not
+  supported by the exporter's `--kev`.
+- The bare-metal image has no `/v1/systemone`.
+
+### License and attribution
+
+Kev's code, the Kev-0.8B adapter and head, and the Qwen3.5-0.8B-Base weights
+are each published under Apache-2.0 (Kev: `LICENSE` and the model card of
+[jaredpalmer/kev-0.8b](https://huggingface.co/jaredpalmer/kev-0.8b),
+"Copyright 2026 Jared Palmer"; base:
+[Qwen/Qwen3.5-0.8B-Base](https://huggingface.co/Qwen/Qwen3.5-0.8B-Base),
+`license: apache-2.0`). Nothing of Kev is in this repository: no code, no
+weights. `scripts/kev/` and `server/systemone.go` are written from Kev's
+published format and formulas and say so. An exported `kev-0.8b.asmbin` is a
+modified form of both works (LoRA merged, quantized to Q8_0, another file
+format): whoever distributes one, for example inside an image, has to ship
+the Apache-2.0 license text, keep the copyright notices (Kev: "Copyright 2026
+Jared Palmer"; Qwen's as in its repository) and state the changes. The head
+file records the base name and revision and the SHA-256 of the adapter and of
+`head.pt` it was made from. "Jev", "TypeSafe" and "System One" are names of
+another company's products; the endpoint path and the model name
+`jev-latest` are accepted only because Kev's clients use them.
+
 ## Concurrency, timeouts, cancellation
 
 The engine runs one request at a time. Further requests wait in a FIFO queue
@@ -285,6 +463,7 @@ Every flag has an environment variable; the flag wins.
 | `-tls-key` | `TLS_KEY` | empty | private key file (PEM) |
 | `-tls-client-ca` | `TLS_CLIENT_CA` | empty | CA file (PEM); clients must present a certificate signed by it |
 | `-tls-reload` | `TLS_RELOAD` | 30s | how often the certificate and key files are checked for a change |
+| `-kev-head` | `KEV_HEAD` | empty | head file of a Kev decision model (`MODEL.asmbin.kev`, written by the exporter's `--kev`); enables `POST /v1/systemone` |
 | `-api-key` | `API_KEY` | empty | bearer token, see [Bearer token](#bearer-token) |
 | `-api-key-file` | `API_KEY_FILE` | empty | file with the token; not together with `-api-key` / `API_KEY` |
 | `-healthcheck` | | | probe `/readyz` on the listen port (over HTTPS when TLS is on), exit 0 or 1 |
@@ -383,6 +562,7 @@ curl -H "Authorization: Bearer $(cat /run/secrets/asm-llm-key)" localhost:8080/v
 - Generated tokens: at most 8192 per request, and generation stops when the
   context is full.
 - One request at a time per engine; scale by running more containers.
+- `/v1/systemone`: see its own [limits](#limits-of-v1systemone).
 
 ## Metrics
 
@@ -391,9 +571,9 @@ curl -H "Authorization: Bearer $(cat /run/secrets/asm-llm-key)" localhost:8080/v
 `asmllm_prompt_tokens_total`, `asmllm_generated_tokens_total`,
 `asmllm_cancelled_total`, histograms `asmllm_prefill_seconds`,
 `asmllm_decode_seconds`, `asmllm_decode_tokens_per_second`,
-`asmllm_decisions_total` (questions answered by `/v1/decide`), histogram
-`asmllm_decide_seconds` (engine time per `/v1/decide` request). The forward
-passes of `/v1/decide` count as prompt tokens. Code 499 counts
+`asmllm_decisions_total` (questions answered by `/v1/decide` and
+`/v1/systemone`), histogram `asmllm_decide_seconds` (engine time per such
+request). Their forward passes count as prompt tokens. Code 499 counts
 requests whose client went away.
 
 ## Tested
@@ -454,6 +634,116 @@ host and say nothing about ARM hardware; no ARM hardware has run this.
 - `logprobs` with `top_logprobs` and `logit_bias` on the real model were
   tried by hand once each (the second-ranked `No` replaced `Yes` when `Yes`
   was biased by -100).
+
+### Kev-0.8B on the engines
+
+2026-11-30 and 2026-12-01, development host (2 vCPUs of an Intel Xeon at
+2.1 GHz, AVX2, shared with other jobs). Nothing here ran on ARM hardware or
+on a server: the ARM64 engine ran under `qemu-aarch64 -cpu max`, and its
+times are emulation on that host.
+
+Files: Qwen/Qwen3.5-0.8B-Base from Hugging Face; Kev-0.8B from the Kev 1.0
+release asset `kev-0.8b.tar.gz` (adapter SHA-256 `9b908623...885a`, head
+`f400bd12...20b6`, the hashes of Kev's release manifest). The export is
+813,844,608 bytes, SHA-256 `6f348552c50c5a609f9f52f3da8e9aa6339ca9843e3f44917b8298a1cebcca09`.
+
+Kev's repository holds, for this very checkpoint, the raw logits its author
+recorded for the 764 questions of its `transfer-v4` development suite
+(sources the model was not trained on; float32 weights on an H200). They are
+the yardstick below. The sample is every seventh record: 110 questions
+(63 choice, 41 noul, 6 score), 37 to 356 tokens each, 10,841 tokens.
+
+1. **Format.** A float32 numpy reference written for this purpose
+   (`scripts/kev/ref_kev.py`: base weights, adapter merged, Kev's packing,
+   head) against the recorded logits, 110 questions: the same top option in
+   all 110; largest logit difference per question median 0.0043, 90th
+   percentile 0.0104, maximum 0.056; probabilities (temperature 1) within
+   0.0043. Kev's own notes put its GPU kernels (TF32 products inside the
+   DeltaNet layers) at a median of 0.005 and a maximum of 0.03 from true
+   float32 on another model, so this is agreement to the precision of the
+   recording. It pins the delimiter tokens, the separate tokenization of the
+   pieces, where rows restart, which hidden state is read, and the head.
+2. **Export.** The same reference on the exported file (Q8_0 weights, int8
+   activations per block as the engines compute them) against the float32
+   reference, 10 questions: logits within 0.044 to 0.138.
+3. **Engine against that reference**, same file, 10 questions, 1,005
+   passes, x86-64 engine: logits within 0.062 (median) and 0.171 (worst);
+   every hidden vector's cosine with the reference's at least 0.99986; the
+   same top option in all 10. That is as close as two implementations of
+   this model get: they add floats in different orders, a difference of one
+   unit in the last place flips an int8 rounding somewhere, and the flips
+   spread through 24 layers. The reference against itself with its input
+   embeddings multiplied by 1 + 1e-7 moves by 0.067 (median) and 0.104
+   (worst) on 6 of those questions. A tolerance tighter than the
+   quantization noise needs a reference that reproduces the engine's
+   arithmetic bit for bit; the next two points are those.
+4. **Engine against itself.** The LM head applied (in Python) to the
+   vectors a POINT request returned gives the logits the engine's ordinary
+   forward pass (the CLI, `--dump-all-logits`) computes for the same tokens,
+   within 4.6e-8 of the logit range, on 3 questions (15 vectors, about 256
+   token ids each). So prefix sharing, the DeltaNet state copies and the final
+   norm of the new request are the ordinary forward pass.
+5. **ARM64 against x86-64, exact mode.** The exact ARM64 build under qemu
+   and the x86-64 engine sent the same HIDDEN bytes for 4 questions (326
+   passes, 82,240 bytes); the x86-64 engine at one thread the same bytes as
+   at two (3 questions). Through the server, 5 questions gave the same
+   logits and answers from both engines, and the README example the same
+   response bytes apart from the time.
+6. **Cost of Q8_0 against Kev's recorded float32 logits**, through
+   `/v1/systemone` on the exact x86-64 engine, the 110 questions:
+
+   | | |
+   |---|---|
+   | same top option as Kev's recording | 107 of 110; in the other three Kev's own top two logits are 0.02 to 0.05 apart |
+   | largest logit difference per question | median 0.083, mean 0.100, 90th percentile 0.178, maximum 0.380 |
+   | largest probability difference per question, at the model's temperature | median 0.0042, mean 0.0057, 90th percentile 0.0129, maximum 0.027 |
+   | accuracy on the 110 | 0.627 here, 0.618 from Kev's recorded logits |
+   | accuracy on the 95 of them that are unmodified items | 0.611 here, 0.611 from Kev's recorded logits (Kev's published figure for all 656 such items: 0.648) |
+   | Brier score, those 95, at the model's temperature | 0.464 here, 0.463 from Kev's recorded logits |
+   | token counts | all 110 equal to Hugging Face's tokenizer |
+
+   For scale: Kev's author measures its own bf16 serving path at up to 0.017
+   to 0.05 in probability from float32, with about one changed answer in 300.
+   Accuracy on 110 questions has a standard error of about 0.046; the
+   published 0.648 was not re-measured on the full suite here.
+7. **Fast ARM64 build** (the default build; other summation order), under
+   qemu, 5 questions: logits within 0.042 to 0.088 of exact mode, the same
+   top option in all; the README example: the same choices, probabilities
+   within 0.007.
+
+Times, two threads: the x86-64 engine natively 34 to 36 ms per pass (one pass
+per token; 52 ms in a run that shared the host with another job), a median
+of 2.9 s per request for these questions (median 86 tokens), 3.3 s for the
+README example (101 tokens). Under qemu the exact ARM64 build took 660 ms
+per pass and the fast build about 350 ms: emulation, not a statement about
+ARM hardware. No batching and no state cache: a 2,000-token state costs
+2,000 passes in every request.
+
+Tests: `go test` (stand-in engine) covers the request rendering and packing
+against expected values generated by a Python implementation of Kev's
+rules (`scripts/kev/gen_go_testdata.py`: Python's number formatting and
+rounding, the labelled text, the `<|name|>` rewrite), the head arithmetic
+and the answers against numpy, the response's key order, validation, engine
+errors, the bearer token, the head file's checks, the POINT frame and the
+supervisor with a stand-in worker. The integration test (`make test-server`,
+`test-server-x86`, and the Qwen3.5 fixtures through `test-q35-server`,
+`test-q35-server-x86`; synthetic models and a made-up head) checks against
+the engine: one pass per token, the state shared between questions, each
+question's logits the same bits alone and with others, the response's
+logits equal to the head on the engine's vectors, a chat completion right
+after, a state longer than the context. The engine's side is the `point`
+group of the worker test (`make test-worker-*`, `test-q35-worker-*`,
+`test-point-cross`).
+
+Not tested: ARM or server hardware; states longer than 356 tokens on the
+real model (the suite's limit is 384) and anything near Kev's 8,192 tokens;
+requests with several questions on the real model beyond the README example
+(the suite has one question per record); the other Kev suites, the locked
+test split, calibration (expected calibration error) and Kev's published
+numbers as such; text with combining marks, non-NFC text or literal
+`<think>`-style strings; Kev's TypeSafe SDK client (not installed here; the
+request above is its wire format as Kev's README shows it); load, many
+clients, the container images.
 
 The unit tests (`go test`, stand-in engine) cover `/v1/decide` validation,
 the prompt it builds, the answer's arithmetic, engine errors, the timeout,

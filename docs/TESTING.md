@@ -102,6 +102,8 @@ These use `.asmbin` v3 synthetic models; the x86 reference is `build/asm-llm-qwe
 | `make test-threads-x86` | automatic thread count with the quota cap |
 | `make test-worker-x86` | worker protocol with the x86 engine |
 | `make test-score-cross` | the `score` and `logprobs` groups of the worker test on the exact A64 build and on the x86 engine, then a byte comparison of every SCORED and LOGPROBS payload of the two; `SCORE_Q35=1` adds the Qwen3.5 fixtures and the Qwen3.5 build |
+| `make test-point-cross` | the `point` group of the worker test (hidden vectors of a POINT request: the LM head applied to them in Python against the CLI's logits) on the exact A64 build and on the x86 engines, Qwen3 and Qwen3.5 fixtures, then a byte comparison of every HIDDEN payload |
+| `make test-kev-export` | the exporter's `--kev` on a fabricated Qwen3.5 checkpoint with a fabricated adapter and head: output equal to an export of the pre-merged checkpoint, the head file, the refusals; the restricted `head.pt` reader against hostile pickles (python3 + numpy, no engine) |
 | `make test-server-x86` | front end with the x86 engine |
 | `make test-q35-worker-x86` | worker protocol with the Qwen3.5 build and a v3 model |
 | `make test-q35-server-x86` | front end with the Qwen3.5 build and a v3 model |
@@ -164,6 +166,29 @@ scripts/verify_qwen35_real.sh -e build/a64/asm-llm -m models/qwen35-2b-q8_0-v3.a
 ```
 
 It exports the model, checks the prompt token ids, the generated ids and the first-token logits against `scripts/qwen35/golden_2b.json` (a Hugging Face float32 run recorded by the upstream author), and prints the hashes that must be equal between machines: exact mode on ARM and `build/asm-llm-qwen35` on x86; all fast kernels with each other.
+
+Kev-0.8B (a decision model: [MODELS.md](MODELS.md#kev-decision-models)) has scripts in `scripts/kev/`, python3 + numpy, that never run Kev's code or unpickle its files:
+
+```bash
+# 1. the float32 reference against Kev's own recorded logits (needs the Kev repository for its suite and rows.json,
+#    and the Hugging Face `tokenizers` package; about 2.2 GB of memory, 1 to 3 s per question)
+python3 scripts/kev/ref_kev.py --base models/qwen3.5-0.8b-base --kev models/kev-0.8b \
+    --suite kev/evals/v4/transfer-v4/development.jsonl --golden kev/runs/r15-08b/00-trial-0/transfer/rows.json \
+    --every 7 --out ref-fp32.jsonl
+# 2. export, then the same rows on the quantized weights, with the hidden vectors
+python3 scripts/export_weights.py --model-dir models/qwen3.5-0.8b-base --kev models/kev-0.8b --out models/kev-0.8b.asmbin
+python3 scripts/kev/ref_kev.py --asmbin models/kev-0.8b.asmbin --head models/kev-0.8b.asmbin.kev \
+    --ids ref-fp32.jsonl --out ref-q8.jsonl --hidden ref-q8-hidden --limit 10
+# 3. an engine against that reference, and against its own CLI; --dump for a byte comparison of two engines
+python3 scripts/kev/check_kev.py engine --engine build/a64/exact/asm-llm --asmbin models/kev-0.8b.asmbin \
+    --head models/kev-0.8b.asmbin.kev --rows ref-q8.jsonl --hidden ref-q8-hidden --cli-check 3 --dump hidden-a64.bin
+# 4. the server against Kev's recorded logits, then the summary
+python3 scripts/kev/check_kev.py server --url http://127.0.0.1:8080 --suite kev/evals/v4/transfer-v4/development.jsonl \
+    --golden kev/runs/r15-08b/00-trial-0/transfer/rows.json --ref ref-fp32.jsonl --out server.jsonl
+python3 scripts/kev/check_kev.py report server.jsonl
+```
+
+What these gave on the development host: [server/README.md](../server/README.md#kev-08b-on-the-engines).
 
 ## Benchmarks
 

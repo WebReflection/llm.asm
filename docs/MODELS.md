@@ -99,6 +99,27 @@ The format, the exporter support and the x86 implementation are an upstream pull
 
 Implementation notes: [aarch64/DESIGN.md](../aarch64/DESIGN.md), "Qwen3.5 (`.asmbin` v3)".
 
+## Kev decision models
+
+[Kev](https://github.com/jaredpalmer/kev) (Jared Palmer, Apache-2.0) is a family of decision models: a LoRA adapter and a trained pointer head over a frozen Qwen3.5 base. A request is a state and typed questions (yes/no, one of several options, a level on a scale); the model runs once over the state and once over each question, and the head turns hidden states into a probability per option. Nothing is generated and the LM head is not used.
+
+| Model | Base | Shape | `.asmbin` v3 + head file | Status |
+|---|---|---|---:|---|
+| [Kev-0.8B](https://huggingface.co/jaredpalmer/kev-0.8b) (Kev 1.0) | [Qwen3.5-0.8B-Base](https://huggingface.co/Qwen/Qwen3.5-0.8B-Base) | dim 1024, hidden 3584, 24 layers: 6 x (3 Gated DeltaNet + 1 gated attention); DeltaNet 16 heads of 128, attention 8 heads / 2 KV heads of 256, rotary 64; vocabulary 248,320 | 813,844,608 B + 2,099,456 B | real weights run on the x86-64 engine natively and on the ARM64 engine under qemu on the development host: on 110 questions of Kev's `transfer-v4` development suite the same top option as Kev's recorded float32 logits in 107, probabilities within 0.027; exact ARM64 and x86-64 the same bytes. Not run on ARM or server hardware |
+| Kev-4B, Kev-9B | Qwen3.5-4B-Base, -9B-Base | - | - | not examined |
+| Kev-27B | Qwen3.8-27B, full weights, untied LM head | - | - | not supported |
+
+How it runs here:
+
+- **Export.** `scripts/export_weights.py --model-dir BASE --kev CHECKPOINT --out M.asmbin` merges the adapter into the base weights, `W + (B @ A) * alpha / r` in float32 before quantizing, and writes an ordinary Qwen3.5 `.asmbin` v3 plus `M.asmbin.kev`, the head (two 256 x 1024 matrices with biases, the temperature, the ids of the five delimiter tokens, hashes of the checkpoint; layout in [scripts/kev/KEVHEAD.md](../scripts/kev/KEVHEAD.md)). The `.asmbin` format is unchanged and the file runs as a plain Qwen3.5 model too. Qwen3.5-0.8B-Base needed no kernel or format change: its shape is inside the limits below. The export of Kev-0.8B has sha256 `6f348552c50c5a609f9f52f3da8e9aa6339ca9843e3f44917b8298a1cebcca09`.
+- **`head.pt` is never unpickled.** It is a PyTorch pickle. `scripts/kev/kevfiles.py` walks the zip archive and interprets the pickle opcodes itself with an allow list: containers, strings, numbers, booleans, and three names (`collections.OrderedDict`, `torch._utils._rebuild_tensor_v2`, `torch.FloatStorage`) that are handled as markers and never imported. Any other name or opcode is refused (`make test-kev-export` feeds it pickles that call `os.system` and the like).
+- **Engine.** A worker request, POINT, returns the final-norm hidden vector at marked tokens of a prefix and of groups that each continue from the end of the prefix: the SCORE request's structure without the LM head ([aarch64/DESIGN.md](../aarch64/DESIGN.md), "Worker mode"). ARM64 exact and fast builds and the x86-64 engine; the exact ARM64 build and the x86-64 engine send the same bytes.
+- **Server.** `POST /v1/systemone` in the request and response shape of Kev's own server; packing, head arithmetic, temperature and answer formulas in Go: [server/README.md](../server/README.md#kev-decision-models-v1systemone), which also lists the differences from Kev's server, the limits and what was measured.
+
+Limits, in short: Kev-0.8B is validated by its author to 8,192 tokens; one request to this server holds about 8,000 bytes of state and questions (the engine's prompt buffer and frame size). Kev-0.8B is the weakest Kev: its author reports accuracy 0.648 / 0.697 (development / test) on sources it was not trained on. The numbers here are those of Q8_0 weights with quantized activations, not Kev's float32 numbers; the difference is measured in the server's README.
+
+License and attribution: Kev's code, adapters and heads are Apache-2.0, "Copyright 2026 Jared Palmer"; Qwen3.5-0.8B-Base is Apache-2.0 as stated on its model page. This repository contains no Kev code and no weights; its Kev support is written from Kev's published format (`kev/model.py`, `kev/api.py`, `kev/checkpoint.py` at commit 556167b). An exported model file is a modified form of both works; distributing one (for example in an image) requires the Apache-2.0 text, both copyright notices and a statement of the changes (LoRA merged, Q8_0, `.asmbin`). The Qwen repository's own LICENSE / NOTICE files were not read here (only the model card's `license: apache-2.0`); read them before shipping weights.
+
 ## GGUF
 
 The ARM64 engine (Linux binary and bare-metal image) loads a GGUF file as it is published, with `-m model.gguf`; no export step, no intermediate file. The x86 engine does not read GGUF.
@@ -258,6 +279,8 @@ The prebuilt images carry exported weights: `qwen3-0.6b`, `qwen3-1.7b` (1.8 GB o
 - It writes `.asmbin` v3 for Qwen3.5, with the same shard and streaming support.
 - It writes Q4_0 and Q4_K files for Qwen3 with the quantizers of upstream pull request #64; every option gives the same bytes as that exporter (`make test-export`).
 - It refuses Q4 on row lengths that do not fit (multiples of 64 for Q4_0, 256 for Q4_K), Q4 with fp32 scales, an importance matrix of another model, and the Q4 options on a Qwen3.5 checkpoint.
+- `--kev DIR` (Qwen3.5 only) merges the LoRA of a Kev checkpoint and writes its head next to the model: [Kev decision models](#kev-decision-models). A plain LoRA only; DoRA, rsLoRA, per-module ranks, biases, trained token rows, an adapter matrix without a base tensor or of another shape, and a head with trained delimiter rows are refused before anything is written. On a fabricated checkpoint the output is byte-identical to an export of the same checkpoint with the adapter merged into its tensors beforehand (`make test-kev-export`).
+- For a Qwen3.5 base model whose `tokenizer.json` lacks `<think>` and `</think>` (Qwen3.5-0.8B-Base), the ids come from `tokenizer_config.json`.
 
 ## Limits checked at load
 
