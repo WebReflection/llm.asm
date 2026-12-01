@@ -47,6 +47,8 @@ type Config struct {
 	TLSKey             string
 	TLSClientCA        string
 	TLSReload          time.Duration
+	APIKey             string // the bearer token itself, from -api-key or the file
+	APIKeyFile         string
 }
 
 func env(name, def string) string {
@@ -103,6 +105,13 @@ func parseConfig(args []string, out io.Writer) (Config, bool, error) {
 	str(&c.TLSCert, "tls-cert", "TLS_CERT", "", "certificate file (PEM, leaf first); with -tls-key the server serves HTTPS")
 	str(&c.TLSKey, "tls-key", "TLS_KEY", "", "private key file (PEM) of -tls-cert")
 	str(&c.TLSClientCA, "tls-client-ca", "TLS_CLIENT_CA", "", "CA file (PEM): require a client certificate signed by it (needs -tls-cert and -tls-key)")
+	str(&c.APIKeyFile, "api-key-file", "API_KEY_FILE", "", "file with the bearer token (its first line); not together with -api-key")
+	// not through str: the usage text shows a default, and the token must not appear there
+	c.APIKey = os.Getenv("API_KEY")
+	fs.Func("api-key", "bearer token: require 'Authorization: Bearer <token>' except on /healthz and /readyz (env API_KEY)", func(v string) error {
+		c.APIKey = v
+		return nil
+	})
 	num(&c.Threads, "threads", "THREADS", 0, "engine threads (-t), 0 = automatic: usable CPUs (affinity mask and cgroup CPU quota) - 1, at most 32")
 	num(&c.CtxLen, "ctx", "CTX_LEN", 2048, "context length (KV cache) in tokens")
 	num(&c.QueueSize, "queue", "QUEUE_SIZE", 4, "requests that may wait for the engine")
@@ -181,6 +190,18 @@ func parseConfig(args []string, out io.Writer) (Config, bool, error) {
 		return c, false, errors.New("tls-client-ca needs tls-cert and tls-key")
 	case c.TLSReload < time.Second:
 		return c, false, errors.New("tls-reload must be >= 1s")
+	case c.APIKey != "" && c.APIKeyFile != "":
+		return c, false, errors.New("api-key and api-key-file must not be given together")
+	}
+	if c.APIKeyFile != "" {
+		key, err := readAPIKey(c.APIKeyFile)
+		if err != nil {
+			return c, false, fmt.Errorf("api-key-file: %v", err)
+		}
+		c.APIKey = key
+	}
+	if strings.ContainsAny(c.APIKey, " \t\r\n") {
+		return c, false, errors.New("api-key must not contain blanks or line breaks")
 	}
 	return c, *healthcheck, nil
 }
@@ -293,7 +314,10 @@ func main() {
 		os.Exit(1)
 	}
 	log.Info("listening", "addr", ln.Addr().String(), "engine", strings.Join(engineArgv(cfg), " "), "pid1", pid1,
-		"tls", tlsConf != nil, "client_certs", cfg.TLSClientCA != "")
+		"tls", tlsConf != nil, "client_certs", cfg.TLSClientCA != "", "api_key", cfg.APIKey != "")
+	if apiKeyInClear(cfg) {
+		log.Warn("the bearer token crosses the network in clear text: API_KEY is set, TLS is off and the listen address is not loopback")
+	}
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- serve(hs, ln) }()
 

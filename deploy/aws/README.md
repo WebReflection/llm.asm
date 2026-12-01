@@ -63,8 +63,6 @@ copy: [docker/README.md](../../docker/README.md#memory)), plus up to about
   `TLS_KEY` with the files mounted
   ([server/README.md](../../server/README.md#tls)) and set the target group
   and its health check to HTTPS; the container health check needs no change.
-  `TLS_CLIENT_CA` does not fit behind an ALB, which presents no client
-  certificate to its targets.
 - ALB idle timeout above the longest gap a client sees: a non-streaming
   request returns only when generation ends, so set it to `REQUEST_TIMEOUT`
   (e.g. 300 s) or use `"stream": true`.

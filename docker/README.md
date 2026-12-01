@@ -228,11 +228,15 @@ HTTPS is off by default. To let the server terminate TLS, mount a
 certificate and key readable by user 65532 and set `TLS_CERT` and `TLS_KEY`
 (optionally `TLS_CLIENT_CA` for client certificates); the port stays 8080
 and the image's health check follows
-([server/README.md](../server/README.md#tls)). Not tested in the images:
+([server/README.md](../server/README.md#tls)). `API_KEY`, or
+`API_KEY_FILE` with a mounted file, requires a bearer token on everything
+except `/healthz` and `/readyz`
+([server/README.md](../server/README.md#bearer-token)). Neither was tested
+in the images:
 
 ```bash
 docker run --rm -p 8443:8080 --read-only --cap-drop ALL -v /etc/asm-llm/tls:/tls:ro \
-    -e TLS_CERT=/tls/tls.crt -e TLS_KEY=/tls/tls.key ghcr.io/jpr5/llm.asm:server-qwen3-0.6b
+    -e TLS_CERT=/tls/tls.crt -e TLS_KEY=/tls/tls.key -e API_KEY_FILE=/tls/api-key ghcr.io/jpr5/llm.asm:server-qwen3-0.6b
 ```
 
 ```bash

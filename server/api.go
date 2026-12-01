@@ -70,6 +70,9 @@ func (s *Server) Handler() http.Handler {
 		writeError(w, http.StatusNotFound, "invalid_request_error", "not_found", "", "unknown path "+r.URL.Path)
 	})
 	var h http.Handler = mux
+	if s.cfg.APIKey != "" {
+		h = requireAPIKey(s.cfg.APIKey, h)
+	}
 	if s.cfg.TLSClientCA != "" {
 		h = requireClientCert(h)
 	}
