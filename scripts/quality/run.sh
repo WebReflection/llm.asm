@@ -12,6 +12,7 @@
 #   LLAMA_PERPLEXITY=       a built llama-perplexity: nothing is cloned or built
 #   WIKI_FILE=              a local wiki.test.raw: nothing is downloaded (the checksum is still checked)
 #   ENGINE_RUN=             prefix for the engine binaries (an emulator); FAST_BIN=, EXACT_BIN=: built engines
+#   LLAMA_ARGS=             more llama-perplexity arguments, e.g. "-b 512" (one chunk per batch: less memory)
 #   INSTALL_DEPS=1          dnf install what is needed first (Amazon Linux 2023)
 #   META=                   one more line for the report (instance type, ...)
 set -euo pipefail
@@ -73,6 +74,8 @@ fi
 echo "$WIKI_SHA256  $WIKI_FILE" | sha256sum -c - >/dev/null || { echo "$WIKI_FILE: not the expected wiki.test.raw (sha256)" >&2; exit 1; }
 
 # ---- every model file ----
+LA=()
+for x in ${LLAMA_ARGS:-}; do LA+=("--llama-arg=$x"); done
 DONE=""
 for M in $MODELS; do
 	say "$M"
@@ -91,7 +94,7 @@ for M in $MODELS; do
 	python3 "$HERE/quality.py" run --gguf "$FILE" --text "$WIKI_FILE" --llama-perplexity "$LLAMA_PERPLEXITY" \
 		--fast "$FAST_BIN" --exact "$EXACT_BIN" --work "$SCRATCH" --out "$OUT/$M.json" \
 		--ctx "$CTX" --tokens "$N_TOKENS" --exact-chunks "$EXACT_CHUNKS" --cross-chunks "$CROSS_CHUNKS" \
-		--budget "$BUDGET_S" --threads "$THREADS" --run "$ENGINE_RUN" > "$OUT/$M.log" 2>&1 \
+		--budget "$BUDGET_S" --threads "$THREADS" --run "$ENGINE_RUN" ${LA[@]+"${LA[@]}"} > "$OUT/$M.log" 2>&1 \
 		|| echo "$M: quality.py failed, see $OUT/$M.log"
 	[ -f "$OUT/$M.json" ] || printf '{"model": "%s", "errors": ["quality.py wrote no result"]}\n' "$M" > "$OUT/$M.json"
 	cp "$SCRATCH"/*.log "$OUT/" 2>/dev/null || true

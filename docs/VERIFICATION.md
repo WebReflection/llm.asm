@@ -293,11 +293,42 @@ Not run on this work: every other target (`test-q35-*` as targets, `test-fast-*`
 
 Not run on this work: `test-e2e-a64` and the other Qwen3 e2e suites (the change to `transformer_forward` is one compare after the final norm; the worker and server suites exercise it), `test-fast-*`, `test-rt-a64`, `test-gguf-a64`, `test-q4*`, `test-compat`, `test-baremetal-*`, `image-test`; anything on ARM or x86 server hardware; Kev-0.8B on its other suites or its test split; Kev-4B and larger.
 
+## Quality comparison with llama.cpp: the rig, not yet the measurement
+
+2026-11-30, development host (x86-64, 2 CPUs), branch `qual` on 172f800. The scripts are in `scripts/quality/` ([TESTING.md](TESTING.md#quality-against-llamacpp)). Nothing here ran on ARM hardware or on EC2: the engine ran under `qemu-aarch64`, llama.cpp (tag b12855, commit 9a278b0, `llama-perplexity` only) natively on x86-64.
+
+| | Result |
+|---|---|
+| `make test-quality LLAMA_PERPLEXITY=<the x86-64 build>` | pass: the script's ln p against the numpy reference on two generated files (largest difference 5e-7 on the Q8_0 file, 4e-3 on the file with mixed types, fast and exact build), the run with the stand-in, the run that a budget cuts, and llama.cpp's own `--kl-divergence` comparison on the generated Q8_0 file equal to the script's numbers |
+| `run.sh` on generated files (context 64, 8 chunks): Q8_0, Q4_K_M-like, Q5_K_M-like, one name that does not exist | reports written; llama.cpp against the engine on the Q8_0 file: mean KL 3.5e-5, mean abs d ln p 0.007; a missing file is one line in the report |
+| `1-run.sh` and `2-cleanup.sh --s3` with stand-ins for `aws` and the launch script, the "instance" being `userdata.sh` run on the host | source uploaded, user data filled in, progress lines printed, results fetched, the instance id terminated, the run's files deleted. `dnf` and `shutdown` were stand-ins too |
+| A generated Qwen3.5-shaped file | llama.cpp refuses it (`qwen35.rope.dimension_sections` missing in the generated file); the report carries the error line. No Qwen3.5 file went through the comparison here |
+| Real `Qwen3-0.6B-Q8_0.gguf`, context 512, 2 chunks (1024 tokens, 510 scored), exact build on the first chunk; 73 minutes, most of it one-thread emulation and waiting for the host | table below; llama.cpp's `--kl-divergence` comparison gives the script's numbers (mean KLD 0.001544, same top 98.431%) |
+
+Real Qwen3-0.6B Q8_0, 510 scored tokens (255 for the pairs with the exact build). A sample this small shows that the pipeline works and the order of magnitude, not more:
+
+| | llama.cpp | fast build | exact build (first chunk) |
+|---|---:|---:|---:|
+| Perplexity, 2 chunks | 18.1990 | 18.0713 | |
+| Perplexity, first chunk | 12.8920 | | 12.8470 |
+
+| Pair | Tokens | Top-1 same | Mean abs d ln p | 99th percentile | Largest | Mean KL | Largest KL |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| llama.cpp : fast | 510 | 98.43% | 0.0400 | 0.247 | 0.373 | 0.00154 | 0.0316 |
+| llama.cpp : exact | 255 | 98.04% | 0.0381 | 0.243 | 0.315 | 0.00151 | 0.0144 |
+| exact : fast | 255 | 98.82% | 0.0357 | 0.196 | 0.464 | 0.00133 | 0.0202 |
+
+On this sample the fast build is as far from the exact build as either is from llama.cpp. The file adds no BOS token (`tokenizer.ggml.add_bos_token` false) and both programs have 151936 logits per position. Two of the 510 reference tokens were under the floor of llama.cpp's logits file and are not in the d ln p columns.
+
+Not run: the comparison on any Graviton or other ARM machine; the default list of nine files (only the Q8_0 file of Qwen3-0.6B, and only 1024 tokens of it); a real Q4_K_S, Q5_K_M, Q6_K or BF16 file in this engine at all; `userdata.sh` on Amazon Linux (its `dnf` package names, the llama.cpp build with that compiler, the download of the text from Hugging Face, which the development host cannot reach: the text came from a copy with the same SHA-256); `1-run.sh` against AWS; the time and cost estimate.
+
 ## Not tested
 
 Deployment and platforms:
 
 - `/v1/systemone` and Kev models: ARM or server hardware (the ARM64 engine ran under qemu only); Kev-0.8B beyond one suite of 764 short questions, with long states, with several questions per request beyond one example; Kev-4B and larger; Kev's SDK client; load. [server/README.md](../server/README.md#kev-08b-on-the-engines) has the list.
+
+- The quality comparison with llama.cpp (`scripts/quality/`): not run on EC2 or any ARM machine; one real file, 510 scored tokens, under emulation ([above](#quality-comparison-with-llamacpp-the-rig-not-yet-the-measurement)).
 - `/v1/decide`: how good or how well calibrated its answers are (fourteen prompts were run on Qwen3-0.6B, [server/README.md](../server/README.md#decide-on-the-real-model)); real Qwen3.5 weights; ARM hardware; load.
 - The ECS deployment in `deploy/aws/`: never applied to an AWS account.
 - Real pre-AVX2 x86 hardware: the CPU check was only exercised under qemu.

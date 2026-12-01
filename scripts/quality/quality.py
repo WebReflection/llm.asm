@@ -430,16 +430,19 @@ def fmt(v, spec):
 
 def table(results):
     L = []
-    L.append("| file | chunks (llama.cpp / fast / exact) | PPL llama.cpp | PPL fast | PPL exact | PPL fast / llama.cpp |")
-    L.append("|---|---|---|---|---|---|")
+    L.append("| file | chunks (llama.cpp / fast / exact) | PPL llama.cpp | PPL fast | fast / llama.cpp "
+             "| PPL llama.cpp, exact's chunks | PPL exact | exact / llama.cpp |")
+    L.append("|---|---|---|---|---|---|---|---|")
     for r in results:
         ll, f, e = r.get("llama", {}), r.get("fast", {}), r.get("exact", {})
-        base = ll.get("ppl_printed_at_fast_chunks") or ll.get("ppl_from_file")
-        ratio = f["ppl"] / base if f.get("ppl") and base else None
-        L.append("| %s | %s / %s / %s | %s | %s ± %s | %s | %s |" % (
+        base = ll.get("ppl_printed_at_fast_chunks")
+        base_e = ll.get("ppl_printed_at_exact_chunks")
+        L.append("| %s | %s / %s / %s | %s | %s ± %s | %s | %s | %s | %s |" % (
             r["model"], ll.get("chunks", "-"), f.get("chunks", "-"), e.get("chunks", "-"),
-            fmt(base, ".4f"), fmt(f.get("ppl"), ".4f"), fmt(f.get("ppl_err"), ".3f"), fmt(e.get("ppl"), ".4f"),
-            fmt(ratio, ".5f")))
+            fmt(base, ".4f"), fmt(f.get("ppl"), ".4f"), fmt(f.get("ppl_err"), ".3f"),
+            fmt(f["ppl"] / base if f.get("ppl") and base else None, ".5f"),
+            fmt(base_e, ".4f"), fmt(e.get("ppl"), ".4f"),
+            fmt(e["ppl"] / base_e if e.get("ppl") and base_e else None, ".5f")))
     L.append("")
     L.append("| file | pair | tokens | top-1 same | mean abs d ln p | p99 | max | mean KL | p99 KL | max KL |")
     L.append("|---|---|---|---|---|---|---|---|---|---|")

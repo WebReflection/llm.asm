@@ -223,9 +223,11 @@ MODEL_SRC=/path/to/ggufs MODELS=Qwen3-0.6B-Q8_0.gguf N_TOKENS=1024 EXACT_CHUNKS=
 
 It needs up to 7 GiB for its logits files, one model at a time, in `/dev/shm` when that has 8 GiB free, else under `WORK` (`SCRATCH=` names another place): 2.9 GiB per Qwen3 file and 4.7 GiB per Qwen3.5 file from llama.cpp, a fifth of that for the cross-check, and one chunk of float32 logits at a time (0.3 and 0.5 GiB). A model file fetched from S3 is deleted after its run.
 
+Time and cost of the default list (nine files) on c7g.4xlarge, estimated, not measured: about 1.5 hours, about $0.90 at $0.58 per hour on demand in us-west-2. Per file, from the decode rates in [BENCHMARKS.md](BENCHMARKS.md) at 16 threads (one forward pass per token, about 230 tok/s for Qwen3-0.6B, 100 for Qwen3-1.7B, 80 to 90 for Qwen3.5-2B; the exact build taken as half of that): the fast build 1.5 to 5 minutes for 20480 tokens, the exact build 0.5 to 2 for 4096, llama.cpp 1 to 3, and 2 to 4 minutes of numpy on one core for the statistics, which is as much as the engines take on the small model. That is about 6 minutes for a Qwen3-0.6B file, 9 for Qwen3-1.7B and 13 for Qwen3.5-2B, plus about 8 minutes to boot, install, build llama.cpp and copy 8 GB of model files. The engine is started once per chunk, and a file of a converted type is converted at every start; that time is not in the estimate. The caps: `BUDGET_S` per file (9 x 25 minutes) and `MAX_HOURS`, at most $3.50.
+
 ### Reading the tables
 
-First table, per file: the perplexity of llama.cpp (the value `llama-perplexity` prints after as many chunks as the fast build ran), of the fast build with the statistical error of the sample, of the exact build (fewer chunks, so compare it with the pair table, not with the other two columns), and fast / llama.cpp. Both sides saw the same tokens, so the ratio is far more exact than the `±`, which says how well 10200 tokens of this text stand for text in general.
+First table, per file: the perplexity of llama.cpp (the value `llama-perplexity` prints after as many chunks as the fast build ran), of the fast build with the statistical error of the sample, and fast / llama.cpp; then the same for the exact build over its fewer chunks. Both sides saw the same tokens, so the ratio is far more exact than the `±`, which says how well 10200 tokens of this text stand for text in general.
 
 Second table, per file and pair `A : B`, over the positions both ran:
 
