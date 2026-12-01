@@ -146,8 +146,18 @@ type ctxKey struct{}
 
 type statusWriter struct {
 	http.ResponseWriter
-	status int
-	bytes  int64
+	status  int
+	bytes   int64
+	timeout time.Duration // limit for one write to the client (WRITE_TIMEOUT)
+}
+
+// arm gives the next write and flush `timeout` to reach the client's socket.
+// Without it a client that stops reading holds its handler, and with it the
+// engine, for as long as it keeps the connection open.
+func (w *statusWriter) arm() {
+	if w.timeout > 0 {
+		_ = http.NewResponseController(w.ResponseWriter).SetWriteDeadline(time.Now().Add(w.timeout))
+	}
 }
 
 func (w *statusWriter) WriteHeader(code int) {
@@ -161,12 +171,14 @@ func (w *statusWriter) Write(b []byte) (int, error) {
 	if w.status == 0 {
 		w.status = http.StatusOK
 	}
+	w.arm()
 	n, err := w.ResponseWriter.Write(b)
 	w.bytes += int64(n)
 	return n, err
 }
 
 func (w *statusWriter) Flush() {
+	w.arm()
 	if f, ok := w.ResponseWriter.(http.Flusher); ok {
 		f.Flush()
 	}
@@ -179,7 +191,7 @@ func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 func (s *Server) logRequests(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		t0 := time.Now()
-		sw := &statusWriter{ResponseWriter: w}
+		sw := &statusWriter{ResponseWriter: w, timeout: s.cfg.WriteTimeout}
 		info := &logInfo{}
 		r = r.WithContext(context.WithValue(r.Context(), ctxKey{}, info))
 		defer func() {

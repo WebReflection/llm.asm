@@ -427,6 +427,12 @@ token and after every generated token, stops, and answers with its final
 frame. If it does not answer within `ENGINE_CANCEL_TIMEOUT` it is killed and
 restarted.
 
+A client that stops reading its answer does not keep the engine: every
+write to a client has `WRITE_TIMEOUT` to reach its socket, after which the
+connection is dropped and the request cancelled like one whose client went
+away. Requests are also limited on the way in: 10 s for the headers, 60 s
+for the whole request, 64 kB of headers, `MAX_BODY_BYTES` of body.
+
 The worker is restarted with exponential backoff (0.5 s up to 30 s) whenever
 it exits; `/readyz` fails while it is down and requests get 503. On SIGTERM or
 SIGINT the server fails readiness, stops accepting connections, lets running
@@ -449,6 +455,7 @@ Every flag has an environment variable; the flag wins.
 | `-ctx` | `CTX_LEN` | 2048 | engine `-c` (capped by the model's max sequence length) |
 | `-queue` | `QUEUE_SIZE` | 4 | waiting requests |
 | `-request-timeout` | `REQUEST_TIMEOUT` | 5m | per request, including the queue |
+| `-write-timeout` | `WRITE_TIMEOUT` | 30s | how long one write of an answer may wait for the client to read |
 | `-shutdown-timeout` | `SHUTDOWN_TIMEOUT` | 25s | drain time on SIGTERM |
 | `-startup-timeout` | `ENGINE_STARTUP_TIMEOUT` | 2m | model load |
 | `-cancel-timeout` | `ENGINE_CANCEL_TIMEOUT` | 10s | cancel acknowledgement |

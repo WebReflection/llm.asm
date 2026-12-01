@@ -36,6 +36,7 @@ type Config struct {
 	ShutdownTimeout    time.Duration
 	StartupTimeout     time.Duration
 	CancelTimeout      time.Duration
+	WriteTimeout       time.Duration
 	MaxBodyBytes       int64
 	MaxMessages        int
 	DefaultMaxTokens   int
@@ -127,6 +128,7 @@ func parseConfig(args []string, out io.Writer) (Config, bool, error) {
 	dur(&c.ShutdownTimeout, "shutdown-timeout", "SHUTDOWN_TIMEOUT", 25*time.Second, "time to finish in-flight requests on SIGTERM")
 	dur(&c.StartupTimeout, "startup-timeout", "ENGINE_STARTUP_TIMEOUT", 2*time.Minute, "time for the engine to load the model")
 	dur(&c.CancelTimeout, "cancel-timeout", "ENGINE_CANCEL_TIMEOUT", 10*time.Second, "time for the engine to stop after a cancel before it is killed")
+	dur(&c.WriteTimeout, "write-timeout", "WRITE_TIMEOUT", 30*time.Second, "time one write of an answer may wait for the client to read; after it the connection is dropped and its request cancelled")
 	dur(&c.TLSReload, "tls-reload", "TLS_RELOAD", 30*time.Second, "how often the certificate and key files are checked for a change")
 	healthcheck := fs.Bool("healthcheck", false, "probe GET /readyz on the listen port and exit 0 (ready) or 1")
 
@@ -182,7 +184,7 @@ func parseConfig(args []string, out io.Writer) (Config, bool, error) {
 		return c, false, errors.New("default-temperature must be 0..2")
 	case !(c.DefaultTopP > 0 && c.DefaultTopP <= 1):
 		return c, false, errors.New("default-top-p must be in (0, 1]")
-	case c.RequestTimeout <= 0 || c.ShutdownTimeout <= 0 || c.StartupTimeout <= 0 || c.CancelTimeout <= 0:
+	case c.RequestTimeout <= 0 || c.ShutdownTimeout <= 0 || c.StartupTimeout <= 0 || c.CancelTimeout <= 0 || c.WriteTimeout <= 0:
 		return c, false, errors.New("timeouts must be positive")
 	case c.LogFormat != "text" && c.LogFormat != "json":
 		return c, false, errors.New("log-format must be text or json")
