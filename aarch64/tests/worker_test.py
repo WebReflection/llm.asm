@@ -28,6 +28,9 @@ CLI and --chat REPL (make test-worker-a64, make test-worker-x86):
              --dump-all-logits of the same token sequences (candidates of one
              and of several tokens, groups over one prefix), the number of
              forward passes, repeatability, text candidates, errors, cancel
+  logprobs   GENERATE with LOGPROBS (a LOGPROBS frame before every TOKEN: the
+             token's log-probability and the top_n ids) and with BIAS, against
+             the CLI's logits; their errors
   fuzz       random malformed / truncated / oversized / mutated frames; the
              process must answer with ERROR/DONE frames or exit 0 or 5,
              never die by a signal or hang
@@ -55,8 +58,8 @@ import time
 
 VERSION = 1
 T_GENERATE, T_CANCEL, T_SCORE = 0x01, 0x02, 0x03
-T_READY, T_TOKEN, T_DONE, T_ERROR, T_SCORED = 0x81, 0x82, 0x83, 0x84, 0x85
-F_RESET, F_THINK, F_SEED = 1, 2, 4
+T_READY, T_TOKEN, T_DONE, T_ERROR, T_SCORED, T_LOGPROBS = 0x81, 0x82, 0x83, 0x84, 0x85, 0x86
+F_RESET, F_THINK, F_SEED, F_LOGPROBS, F_BIAS = 1, 2, 4, 8, 16
 SEG_TOKENS, SEG_TEXT, SEG_CHAT, SEG_GROUP, SEG_CAND = 1, 2, 3, 4, 5
 S_EOS, S_MAX, S_CTX, S_CANCEL, S_ERROR, S_SCORED = 1, 2, 3, 4, 5, 6
 D_CTX_RESET, D_KV_DISCARDED = 1, 2
@@ -103,12 +106,17 @@ def seg_chat(b):
 
 
 def generate_payload(segments, max_tokens=16, temp=0.0, top_p=0.95, seed=None,
-                     reset=True, think=False, flags=None, reserved=0, nseg=None):
+                     reset=True, think=False, flags=None, reserved=0, nseg=None, top_n=None, bias=None):
+    """top_n: LOGPROBS with that many top ids; bias: [(token id, bias)]."""
     if flags is None:
-        flags = (F_RESET if reset else 0) | (F_THINK if think else 0) | (F_SEED if seed is not None else 0)
+        flags = ((F_RESET if reset else 0) | (F_THINK if think else 0) | (F_SEED if seed is not None else 0) |
+                 (F_LOGPROBS if top_n is not None else 0) | (F_BIAS if bias is not None else 0))
     hdr = struct.pack("<IIffQII", flags, max_tokens, temp, top_p, seed or 0,
-                      len(segments) if nseg is None else nseg, reserved)
-    return hdr + b"".join(segments)
+                      len(segments) if nseg is None else nseg, reserved or top_n or 0)
+    tail = b""
+    if bias is not None:
+        tail = struct.pack("<I", len(bias)) + b"".join(struct.pack("<If", t, b) for t, b in bias)
+    return hdr + b"".join(segments) + tail
 
 
 def score_payload(prefix, groups, think=False, flags=None, nseg=None, reserved=0):
@@ -189,7 +197,7 @@ class Worker:
                     raise AssertionError("partial frame header at EOF")
                 return None
         n, ver, ftype, res = struct.unpack("<IBBH", self.buf[:8])
-        if ver != VERSION or res != 0 or ftype not in (T_READY, T_TOKEN, T_DONE, T_ERROR, T_SCORED):
+        if ver != VERSION or res != 0 or ftype not in (T_READY, T_TOKEN, T_DONE, T_ERROR, T_SCORED, T_LOGPROBS):
             raise AssertionError("bad frame from worker: %r" % self.buf[:8])
         while len(self.buf) < 8 + n:
             if not self._fill(deadline):
@@ -213,7 +221,7 @@ class Worker:
 
     def result(self, timeout=None, on_token=None):
         """Read frames of one request -> dict(kind='done'|'error'|'eof', ...)."""
-        toks, data, scores, raw = [], b"", [], b""
+        toks, data, scores, raw, lps = [], b"", [], b"", []
         while True:
             f = self.read_frame(timeout)
             if f is None:
@@ -224,10 +232,25 @@ class Worker:
                     raise AssertionError("SCORED length %d" % len(p))
                 scores.append(struct.unpack("<IIIId", p))
                 raw += p
+            elif ftype == T_LOGPROBS:
+                if len(lps) != len(toks):
+                    raise AssertionError("two LOGPROBS frames for one TOKEN")
+                lp, n, zero = struct.unpack("<dII", p[:16])
+                top, o = [], 16
+                for _ in range(n):
+                    tid, nb, tlp = struct.unpack("<IId", p[o:o + 16])
+                    top.append((tid, tlp, p[o + 16:o + 16 + nb]))
+                    o += 16 + nb
+                if o != len(p) or zero:
+                    raise AssertionError("LOGPROBS frame of %d bytes, parsed %d" % (len(p), o))
+                lps.append((lp, top))
+                raw += p
             elif ftype == T_TOKEN:
                 tid, nb = struct.unpack("<II", p[:8])
                 if len(p) != 8 + nb:
                     raise AssertionError("TOKEN length mismatch")
+                if lps and len(lps) != len(toks) + 1:
+                    raise AssertionError("TOKEN without its LOGPROBS frame")
                 toks.append(tid)
                 data += p[8:]
                 if on_token:
@@ -238,7 +261,9 @@ class Worker:
                 stop, flags, npr, ngen, pre, dec, pos, mseq = struct.unpack("<IIIIQQII", p)
                 if ngen != len(toks) + len(scores):
                     raise AssertionError("DONE n_gen %d != %d TOKEN / SCORED frames" % (ngen, len(toks) + len(scores)))
-                return dict(kind="done", ids=toks, text=data, scores=scores, raw=raw, stop=stop, flags=flags, n_prompt=npr,
+                if lps and len(lps) != len(toks):
+                    raise AssertionError("%d LOGPROBS frames for %d tokens" % (len(lps), len(toks)))
+                return dict(kind="done", ids=toks, text=data, scores=scores, raw=raw, lps=lps, stop=stop, flags=flags, n_prompt=npr,
                             n_gen=ngen, prefill_ns=pre, decode_ns=dec, pos=pos, max_seq=mseq)
             elif ftype == T_ERROR:
                 code, ln = struct.unpack("<II", p[:8])
@@ -632,6 +657,7 @@ def g_fuzz(cfg):
         generate_payload(template_segments(b"Hi there"), max_tokens=3, temp=0.7, seed=9),
         generate_payload([seg_tokens([1, 2, 3, 151644]), seg_text(b"abc")], max_tokens=2, reset=False),
         generate_payload([seg_text("ü".encode() * 5), seg_chat(b"x")], max_tokens=1, think=True),
+        generate_payload([seg_chat(b"Hello!")], max_tokens=2, top_n=3, bias=[(5, 1.0), (6, -2.0)]),
     ]
     sbases = [
         score_payload([seg_tokens([1, 2, 3])], [([], [[seg_tokens([4])], [seg_text(b"ab")]])]),
@@ -861,6 +887,110 @@ def g_score(cfg):
         print("  score: %d SCORED payload bytes -> %s" % (len(out), cfg.score_out))
 
 
+def g_logprobs(cfg):
+    out = b""
+    for model in (S1, S2):
+        limit = MODEL_IDS[model]["argmax_limit"] if model in MODEL_IDS else VOCAB
+        w = Worker(cfg, model).start()
+        segs = [seg_chat(b"What is the capital of France?")]
+        plain = w.request(segs, max_tokens=6)
+        prompt = cli(cfg, model, ["-p", "What is the capital of France?", "-n", "1"])["prompts"][0]
+        r = w.request(segs, max_tokens=6, top_n=5)
+        check(r["kind"] == "done" and r["ids"] == plain["ids"] and r["text"] == plain["text"],
+              "logprobs %s: same tokens with LOGPROBS" % model)
+        check(len(r.get("lps", [])) == len(r["ids"]) > 0, "logprobs %s: one frame per token" % model)
+        out += r.get("raw", b"")
+        seq = prompt + r["ids"][:-1]
+        ref = ref_logprobs(cfg, model, seq, limit)
+        for j, (tok, (lp, top)) in enumerate(zip(r["ids"], r.get("lps", []))):
+            pos = len(prompt) - 1 + j
+            check(abs(lp - ref(pos, tok)) <= SCORE_TOL, "logprobs %s token %d: %.6f, reference %.6f"
+                  % (model, j, lp, ref(pos, tok)))
+            want = sorted(range(limit), key=lambda t: (-ref(pos, t), t))[:5]
+            check([t[0] for t in top] == want, "logprobs %s token %d: top ids %r, reference %r"
+                  % (model, j, [t[0] for t in top], want))
+            check(all(abs(t[1] - ref(pos, t[0])) <= SCORE_TOL for t in top), "logprobs %s token %d: top values" % (model, j))
+            check(top[0][0] == tok and top[0][1] == lp, "logprobs %s token %d: greedy token is the first of the top" % (model, j))
+        # the top entries carry the token text
+        one = w.request(segs, max_tokens=6, top_n=1)
+        texts = b"".join(t[1][0][2] for t in one.get("lps", []))
+        check(one.get("ids") == plain["ids"] and texts == plain["text"], "logprobs %s: top-1 text == output" % model)
+        z = w.request(segs, max_tokens=6, top_n=0)
+        check(z.get("ids") == plain["ids"] and all(not t[1] for t in z["lps"]) and
+              [t[0] for t in z["lps"]] == [t[0] for t in r["lps"]], "logprobs %s: top_n 0" % model)
+        t20 = w.request(segs, max_tokens=2, top_n=20)
+        check(t20.get("kind") == "done" and all(len(t[1]) == 20 for t in t20["lps"]) and
+              all(t[1] == sorted(t[1], key=lambda e: -e[1]) for t in t20["lps"]) and
+              [e[:2] for e in t20["lps"][0][1][:5]] == [e[:2] for e in r["lps"][0][1]],
+              "logprobs %s: top_n 20, falling order" % model)
+        out += t20.get("raw", b"")
+        # sampling is not disturbed by the frames
+        sa = w.request(segs, max_tokens=8, temp=0.9, top_p=0.9, seed=77)
+        sb = w.request(segs, max_tokens=8, temp=0.9, top_p=0.9, seed=77, top_n=3)
+        check(sa["ids"] == sb.get("ids") and len(sb.get("lps", [])) == len(sa["ids"]), "logprobs %s: sampled tokens unchanged" % model)
+        out += sb.get("raw", b"")
+        # a bias of +100 on one id makes it the answer; -100 on the greedy first token removes it
+        forced = 4242
+        b = w.request(segs, max_tokens=4, bias=[(forced, 100.0)], top_n=2)
+        check(b.get("ids") == [forced] * 4, "bias %s: +100 forces the token (%r)" % (model, b.get("ids")))
+        first = plain["ids"][0]
+        nb = w.request(segs, max_tokens=1, bias=[(first, -100.0)], top_n=2)
+        second = r["lps"][0][1][1][0]
+        check(nb.get("ids") == [second], "bias %s: -100 on the first choice gives the second (%r, %r)" % (model, nb.get("ids"), second))
+        # the frames describe the biased logits: reference with the bias added
+        bias = [(first, -3.5), (second, 1.25), (7, 0.5)]
+        bb = w.request(segs, max_tokens=1, bias=bias, top_n=4)
+        check(bb.get("kind") == "done", "bias %s: request (%r)" % (model, bb))
+        if bb.get("lps"):
+            pos = len(prompt) - 1
+            raw = {t: ref(pos, t) for t in range(limit)}
+            for t, v in bias:
+                raw[t] += v
+            m = max(raw.values())
+            z2 = m + math.log(math.fsum(math.exp(x - m) for x in raw.values()))
+            lp, top = bb["lps"][0]
+            want = sorted(range(limit), key=lambda t: (-raw[t], t))[:4]
+            check([t[0] for t in top] == want and bb["ids"] == want[:1], "bias %s: top ids %r, reference %r" % (model, top, want))
+            check(all(abs(t[1] - (raw[t[0]] - z2)) <= SCORE_TOL for t in top), "bias %s: top values" % model)
+            out += bb.get("raw", b"")
+        # no bias left behind
+        after = w.request(segs, max_tokens=6)
+        check(after.get("ids") == plain["ids"], "bias %s: the next request has none" % model)
+        check(w.stop() == 0, "logprobs %s: clean exit" % model)
+
+    w = Worker(cfg, S1).start()
+    c = [seg_chat(b"x")]
+    nan = struct.unpack("<f", struct.pack("<I", 0x7FC00000))[0]
+    blk = lambda n, body: generate_payload(c, max_tokens=1, flags=F_RESET | F_BIAS) + struct.pack("<I", n) + body
+    bad = [
+        ("top_n 21", generate_payload(c, top_n=21), E_FIELD),
+        ("top_n without LOGPROBS", generate_payload(c, reserved=3), E_FIELD),
+        ("unknown flag 32", generate_payload(c, flags=32), E_FIELD),
+        ("bias: no block", generate_payload(c, flags=F_RESET | F_BIAS), E_SEGMENT),
+        ("bias: zero entries", blk(0, b""), E_FIELD),
+        ("bias: 1025 entries", blk(1025, struct.pack("<If", 1, 1.0) * 1025), E_FIELD),
+        ("bias: short block", blk(2, struct.pack("<If", 1, 1.0)), E_SEGMENT),
+        ("bias: trailing bytes", blk(1, struct.pack("<If", 1, 1.0) + b"\0"), E_SEGMENT),
+        ("bias: id past the vocabulary", generate_payload(c, bias=[(1, 1.0), (VOCAB, 1.0)]), E_TOKEN),
+        ("bias: 100.5", generate_payload(c, bias=[(1, 100.5)]), E_FIELD),
+        ("bias: -101", generate_payload(c, bias=[(1, -101.0)]), E_FIELD),
+        ("bias: NaN", generate_payload(c, bias=[(1, nan)]), E_FIELD),
+        ("bias: infinity", generate_payload(c, bias=[(1, float("inf"))]), E_FIELD),
+        ("block without BIAS", generate_payload(c) + struct.pack("<IIf", 1, 1, 1.0), E_SEGMENT),
+    ]
+    for name, payload, code in bad:
+        w.send(frame(T_GENERATE, payload))
+        r = w.result()
+        check(r["kind"] == "error" and r["code"] == code, "logprobs error: %s -> ERROR %d (%r)" % (name, code, r))
+    r = w.request(c, max_tokens=2, bias=[(i, 100.0 if i == 9 else -100.0) for i in range(1024)], top_n=1)
+    check(r.get("ids") == [9, 9], "bias: 1024 entries (%r)" % (r.get("ids"),))
+    check(w.stop() == 0, "logprobs errors: clean exit")
+    if cfg.score_out:
+        with open(cfg.score_out, "ab" if "score" in cfg.ran else "wb") as f:
+            f.write(out)
+        print("  logprobs: %d LOGPROBS payload bytes -> %s" % (len(out), cfg.score_out))
+
+
 Q4_MODELS = ("synth-q1-q4k.asmbin", "synth-q2-mix0.asmbin", "synth-q0-q40e.asmbin")
 
 
@@ -896,7 +1026,8 @@ def g_q4(cfg):
 
 
 GROUPS = [("ready", g_ready), ("single", g_single), ("session", g_session), ("continue", g_continue),
-          ("limits", g_limits), ("cancel", g_cancel), ("errors", g_errors), ("score", g_score), ("fuzz", g_fuzz),
+          ("limits", g_limits), ("cancel", g_cancel), ("errors", g_errors), ("score", g_score), ("logprobs", g_logprobs),
+          ("fuzz", g_fuzz),
           ("q4", g_q4)]
 
 
@@ -937,9 +1068,11 @@ def main():
         if not os.path.exists(os.path.join(cfg.models, m)):
             ap.error("%s not found in %s (gen_synth_model.py --out DIR)" % (m, cfg.models))
     t0 = time.monotonic()
+    cfg.ran = []
     for name, fn in GROUPS:
         if want and name not in want:
             continue
+        cfg.ran.append(name)
         n0 = len(FAILS)
         t = time.monotonic()
         print("[%s]" % name, flush=True)

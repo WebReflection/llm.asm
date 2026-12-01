@@ -1420,24 +1420,24 @@ test-worker-x86: $(TARGET) $(WORKER_DEP)
 	$(PYTHON) $(A64_DIR)/tests/worker_test.py --bin $(TARGET) --models $(WORKER_MODELS) \
 		--run "$(X86_RUN)" $(WORKER_ARGS)
 
-# SCORE frames: the exact A64 build and the x86 build give the same SCORED
-# bytes (x86_64 host). SCORE_Q35=1 adds the Qwen3.5 fixtures and build.
+# SCORE and LOGPROBS frames: the exact A64 build and the x86 build give the same
+# payload bytes (x86_64 host). SCORE_Q35=1 adds the Qwen3.5 fixtures and build.
 .PHONY: test-score-cross
 test-score-cross: $(A64_EXACT_TARGET) $(TARGET) $(WORKER_DEP) $(if $(SCORE_Q35),$(Q35_TARGET) $(GOLDEN_Q35_DEP))
 	@test "$(HOST_ARCH)" = x86_64 || { echo "$@ runs the x86 binary: x86_64 host only"; exit 1; }
 	$(PYTHON) $(A64_DIR)/tests/worker_test.py --bin $(A64_EXACT_TARGET) --models $(WORKER_MODELS) \
-		--run "$(A64_RUN)" --group score --score-out $(BUILD)/score-a64.bin
+		--run "$(A64_RUN)" --group score,logprobs --score-out $(BUILD)/score-a64.bin
 	$(PYTHON) $(A64_DIR)/tests/worker_test.py --bin $(TARGET) --models $(WORKER_MODELS) \
-		--run "$(X86_RUN)" --group score --score-out $(BUILD)/score-x86.bin
+		--run "$(X86_RUN)" --group score,logprobs --score-out $(BUILD)/score-x86.bin
 	cmp $(BUILD)/score-a64.bin $(BUILD)/score-x86.bin
 ifneq ($(SCORE_Q35),)
 	$(PYTHON) $(A64_DIR)/tests/worker_test.py --arch qwen35 --bin $(A64_EXACT_TARGET) --models $(GOLDEN_Q35)/models \
-		--run "$(A64_RUN)" --group score --score-out $(BUILD)/score35-a64.bin
+		--run "$(A64_RUN)" --group score,logprobs --score-out $(BUILD)/score35-a64.bin
 	$(PYTHON) $(A64_DIR)/tests/worker_test.py --arch qwen35 --bin $(Q35_TARGET) --models $(GOLDEN_Q35)/models \
-		--run "$(X86_RUN)" --group score --score-out $(BUILD)/score35-x86.bin
+		--run "$(X86_RUN)" --group score,logprobs --score-out $(BUILD)/score35-x86.bin
 	cmp $(BUILD)/score35-a64.bin $(BUILD)/score35-x86.bin
 endif
-	@echo "test-score-cross: SCORED bytes identical"
+	@echo "test-score-cross: SCORED and LOGPROBS bytes identical"
 
 # Default thread count of the x86 engine (aarch64/tests/x86_threads_test.py):
 # fake cgroup trees, --cpus and taskset against the harness rule.

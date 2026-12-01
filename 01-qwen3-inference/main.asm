@@ -36,11 +36,17 @@ default rel
 %define WT_DONE             0x83
 %define WT_ERROR            0x84
 %define WT_SCORED           0x85
+%define WT_LOGPROBS         0x86
+%define W_MAX_TOP           20          ; top_logprobs of a GENERATE
+%define W_MAX_BIAS          1024        ; logit bias entries of a GENERATE
+%define W_LP_BYTES          255         ; longest token text in a LOGPROBS frame
 %define W_SCORE_FIXED       16          ; fixed part of a SCORE payload
 %define W_MAX_MARKS         1024        ; GROUP + CAND segments of one SCORE
 %define WF_RESET            1           ; GENERATE flags
 %define WF_THINK            2
 %define WF_SEED             4
+%define WF_LOGPROBS         8
+%define WF_BIAS             16
 %define SEG_TOKENS          1           ; segment kinds
 %define SEG_TEXT            2
 %define SEG_CHAT            3
@@ -837,13 +843,14 @@ worker_main:
     cmp     ecx, WT_GENERATE
     jne     .err
     mov     dword [rel w_mode], 0
+    mov     dword [rel w_nbias], 0
 
     ; ---- GENERATE: validate the fixed part ----
     mov     edi, WE_FIELD
     cmp     r12d, W_REQ_FIXED
     jb      .err
     lea     rbx, [rel w_rx]
-    test    dword [rbx], ~(WF_RESET | WF_THINK | WF_SEED)
+    test    dword [rbx], ~(WF_RESET | WF_THINK | WF_SEED | WF_LOGPROBS | WF_BIAS)
     jnz     .err
     cmp     dword [rbx + 4], MAX_GEN_TOKENS
     ja      .err
@@ -858,8 +865,14 @@ worker_main:
     jbe     .err                        ; p <= 0 or NaN
     vucomiss xmm0, [rel w_one]
     ja      .err
-    cmp     dword [rbx + 28], 0         ; reserved
-    jne     .err
+    mov     eax, [rbx + 28]             ; top_n with LOGPROBS, else 0
+    test    dword [rbx], WF_LOGPROBS
+    jnz     .top_n
+    test    eax, eax
+    jnz     .err
+.top_n:
+    cmp     eax, W_MAX_TOP
+    ja      .err
     mov     edi, WE_SEGMENT
     mov     r15d, [rbx + 24]            ; n_segments
     test    r15d, r15d
@@ -991,6 +1004,47 @@ worker_main:
     dec     r15
     jmp     .seg
 .seg_done:
+    ; GENERATE with BIAS: {u32 n, n x {u32 token id, f32 bias}} after the
+    ; segments; |bias| <= 100. The entries stay in w_rx.
+    cmp     dword [rel w_mode], 0
+    jne     .bias_done
+    test    dword [rbx], WF_BIAS
+    jz      .bias_done
+    mov     edi, WE_SEGMENT
+    lea     rax, [r13 + 4]
+    cmp     rax, r12
+    ja      .err
+    mov     edx, [rbx + r13]            ; n
+    mov     r13, rax
+    mov     edi, WE_FIELD
+    test    edx, edx
+    jz      .err
+    cmp     edx, W_MAX_BIAS
+    ja      .err
+    mov     edi, WE_SEGMENT
+    lea     rax, [r13 + rdx*8]
+    cmp     rax, r12
+    ja      .err
+    lea     rsi, [rbx + r13]
+    mov     [rel w_bias_ptr], rsi
+    mov     r13, rax
+    mov     r9, [rbp + CTX_VOCAB_SIZE]
+    mov     r8d, edx
+.bias_lp:
+    mov     ecx, [rsi]
+    mov     eax, [rsi + 4]
+    add     rsi, 8
+    mov     edi, WE_TOKEN
+    cmp     rcx, r9
+    jae     .err
+    mov     edi, WE_FIELD
+    and     eax, 0x7FFFFFFF             ; NaN and infinity are larger
+    cmp     eax, 0x42C80000             ; 100.0f
+    ja      .err
+    dec     r8d
+    jnz     .bias_lp
+    mov     [rel w_nbias], edx
+.bias_done:
     mov     edi, WE_SEGMENT
     cmp     r13, r12                    ; no trailing bytes
     jne     .err
@@ -1010,6 +1064,13 @@ worker_main:
     mov     [rel opt_temp], eax
     mov     eax, [rbx + 12]
     mov     [rel opt_topp], eax
+    xor     eax, eax                    ; LOGPROBS: top_n + 1
+    test    dword [rbx], WF_LOGPROBS
+    jz      .lp_set
+    mov     eax, [rbx + 28]
+    inc     eax
+.lp_set:
+    mov     [rel w_lp_on], eax
     test    dword [rbx], WF_SEED        ; reseed (0 -> 1, as --seed)
     jz      .no_seed
     mov     rax, [rbx + 16]
@@ -1258,6 +1319,11 @@ run_tokens:
     call    tok_write_stdout
     jmp     .emitted
 .emit_worker:
+    cmp     dword [rel w_lp_on], 0
+    je      .emit_tok
+    call    w_emit_logprobs
+    mov     rdi, r14
+.emit_tok:
     call    w_emit_token
     test    eax, eax
     jnz     .decode_done_unfed          ; cancelled; w_stop already set
@@ -1547,6 +1613,20 @@ read_stdin_line:
 ; ----------------------------------------------------------------------------
 pick_next_token:
     lea     rax, [rel g_ctx]
+    mov     ecx, [rel w_nbias]          ; worker requests with a logit bias
+    test    ecx, ecx
+    jz      .nobias
+    mov     rsi, [rel w_bias_ptr]
+    mov     rdi, [rax + CTX_BUF_LOGITS]
+.bias:
+    mov     edx, [rsi]
+    vmovss  xmm0, [rdi + rdx*4]
+    vaddss  xmm0, xmm0, [rsi + 4]
+    vmovss  [rdi + rdx*4], xmm0
+    add     rsi, 8
+    dec     ecx
+    jnz     .bias
+.nobias:
     vmovss  xmm0, [rel opt_temp]
     vxorps  xmm1, xmm1, xmm1
     vucomiss xmm0, xmm1
@@ -2151,7 +2231,8 @@ rs_prep:
     pop     rbx
     ret
 
-; double rs_lp(token in edi) -> xmm0 = ln p(token), after rs_prep
+; double rs_lp(token in edi) -> xmm0 = ln p(token), after rs_prep.
+; Clobbers only rax, rdi, xmm0, xmm1.
 rs_lp:
     lea     rax, [rel g_ctx]
     mov     rax, [rax + CTX_BUF_LOGITS]
@@ -2162,6 +2243,102 @@ rs_lp:
     vcvtss2sd xmm1, xmm1, xmm1
     vsubsd  xmm0, xmm0, xmm1
     vaddsd  xmm0, xmm0, [rel rs_logz]
+    ret
+
+; void w_emit_logprobs(token in rdi): LOGPROBS frame for the token about to be
+; sent: {f64 ln p(token), u32 n, u32 0, n x {u32 id, u32 nbytes, f64 ln p,
+; bytes}}, the n = top_n most likely ids in falling order (argmax_f32 with the
+; ids already listed masked out, so ties go to the lower id). Over the ids the
+; engine can generate, from the logits the token was picked from (after the
+; bias, before the temperature). A token text over W_LP_BYTES bytes is sent
+; as 0 bytes. Frame: [rsp] = top_n x {u32 id, u32 logit}.
+w_emit_logprobs:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 168                    ; 6 pushes + 168 + ret(8) = 224 -> 16B aligned
+    mov     r12, rdi
+    lea     rbp, [rel g_ctx]
+    lea     rbx, [rel w_lpb]
+    call    rs_prep
+    mov     edi, r12d
+    call    rs_lp
+    vmovsd  [rbx + 8], xmm0
+    mov     r13d, [rel w_lp_on]
+    dec     r13d                        ; top_n
+    mov     [rbx + 16], r13d
+    mov     dword [rbx + 20], 0
+    mov     r14d, 24                    ; bytes in w_lpb
+    xor     r15d, r15d
+.top:
+    cmp     r15, r13
+    jae     .restore
+    mov     rdi, [rbp + CTX_BUF_LOGITS]
+    mov     rsi, [rbp + CTX_SCORE_N]
+    call    argmax_f32
+    mov     rcx, [rbp + CTX_BUF_LOGITS]
+    mov     edx, [rcx + rax*4]
+    mov     [rsp + r15*8], eax
+    mov     [rsp + r15*8 + 4], edx
+    lea     r8, [rbx + r14]             ; entry
+    mov     [r8], eax
+    mov     rcx, [rbp + CTX_TOK_OFFS_PTR]
+    mov     esi, [rcx + rax*4]          ; text offset
+    mov     ecx, [rcx + rax*4 + 4]
+    xor     edx, edx                    ; text length
+    cmp     ecx, esi
+    jbe     .text
+    mov     edx, ecx
+    sub     edx, esi
+    cmp     edx, W_LP_BYTES
+    jbe     .text
+    xor     edx, edx
+.text:
+    mov     [r8 + 4], edx
+    add     rsi, [rbp + CTX_TOK_BYTES_PTR]
+    lea     rdi, [r8 + 16]
+    mov     ecx, edx
+    cld
+    rep movsb
+    lea     r14, [r14 + rdx + 16]
+    mov     edi, eax
+    call    rs_lp                       ; keeps r8
+    vmovsd  [r8 + 8], xmm0
+    mov     eax, [rsp + r15*8]
+    mov     rcx, [rbp + CTX_BUF_LOGITS]
+    mov     dword [rcx + rax*4], 0xFF800000     ; -inf: not picked again
+    inc     r15
+    jmp     .top
+.restore:
+    mov     rcx, [rbp + CTX_BUF_LOGITS] ; put the logits back, last first
+.restore_lp:
+    test    r15, r15
+    jz      .send
+    dec     r15
+    mov     eax, [rsp + r15*8]
+    mov     edx, [rsp + r15*8 + 4]
+    mov     [rcx + rax*4], edx
+    jmp     .restore_lp
+.send:
+    lea     eax, [r14 - 8]
+    mov     [rbx], eax
+    mov     dword [rbx + 4], W_VERSION | (WT_LOGPROBS << 8)
+    mov     edi, 1
+    mov     rsi, rbx
+    mov     rdx, r14
+    call    sys_write_all
+    test    rax, rax
+    jnz     w_write_failed
+    add     rsp, 168
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
     ret
 
 ; void rs_state_copy(slot in edi, restore in esi): the DeltaNet state and conv
@@ -2333,12 +2510,16 @@ w_flags:          resd 1
 w_exit:           resd 1
 w_mode:           resd 1                ; 0 GENERATE, 1 SCORE
 w_nmarks:         resd 1
+w_nbias:          resd 1
+w_lp_on:          resd 1                ; 0, or top_n + 1 of the running GENERATE
 rs_gidx:          resd 1
 rs_cidx:          resd 1
 rs_lmax:          resd 1
 rs_g0e:           resd 1
 rs_multi:         resd 1
 alignb 8
+w_bias_ptr:       resq 1
+w_lpb:            resb 8192             ; LOGPROBS frame
 w_snap:           resq 1                ; 2 x CTX_DN_ZERO_BYTES, mapped at the first SCORE
 rs_plen:          resq 1
 rs_end:           resq 1

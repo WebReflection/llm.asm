@@ -59,11 +59,17 @@
         .equ    WT_DONE,        0x83
         .equ    WT_ERROR,       0x84
         .equ    WT_SCORED,      0x85
+        .equ    WT_LOGPROBS,    0x86
+        .equ    W_MAX_TOP,      20              // top_logprobs of a GENERATE
+        .equ    W_MAX_BIAS,     1024            // logit bias entries of a GENERATE
+        .equ    W_LP_BYTES,     255             // longest token text in a LOGPROBS frame
         .equ    W_SCORE_FIXED,  16              // fixed part of a SCORE payload
         .equ    W_MAX_MARKS,    1024            // GROUP + CAND segments of one SCORE
         .equ    WF_RESET,       1               // GENERATE flags
         .equ    WF_THINK,       2
         .equ    WF_SEED,        4
+        .equ    WF_LOGPROBS,    8
+        .equ    WF_BIAS,        16
         .equ    SEG_TOKENS,     1               // segment kinds
         .equ    SEG_TEXT,       2
         .equ    SEG_CHAT,       3
@@ -845,6 +851,12 @@ run_tokens:
         bl      tok_write_stdout
         b       .Ldec_emitted
 .Ldec_emit_w:
+        LDQ     w10, w_lp_on
+        cbz     w10, 1f
+        mov     x0, x22
+        bl      w_emit_logprobs
+1:
+        mov     x0, x22
         bl      w_emit_token
         cbnz    x0, .Ldec_done_unfed            // cancelled; w_stop already set
 .Ldec_emitted:
@@ -1125,6 +1137,19 @@ read_stdin_line:
         .type pick_next_token, %function
 pick_next_token:
         ADDR    x10, g_ctx
+        LDQ     w11, w_nbias                    // worker requests with a logit bias
+        cbz     w11, 2f
+        LDQ     x12, w_bias_ptr
+        ldr     x13, [x10, #CTX_BUF_LOGITS]
+3:
+        ldr     w14, [x12], #4
+        ldr     s1, [x12], #4
+        ldr     s0, [x13, x14, lsl #2]
+        fadd    s0, s0, s1
+        str     s0, [x13, x14, lsl #2]
+        subs    w11, w11, #1
+        b.ne    3b
+2:
         LDQ     s0, opt_temp
         fcmp    s0, #0.0
         b.gt    1f
@@ -1289,6 +1314,7 @@ worker_main:
         cmp     w21, #WT_GENERATE
         b.ne    .Lw_err
         STQ     wzr, w_mode
+        STQ     wzr, w_nbias
 
         // ---- GENERATE: validate the fixed part ----
         mov     w0, #WE_FIELD
@@ -1296,7 +1322,7 @@ worker_main:
         b.lo    .Lw_err
         ADDR    x24, w_rx
         ldr     w10, [x24, #0]                  // flags
-        tst     w10, #0xFFFFFFF8
+        tst     w10, #0xFFFFFFE0
         b.ne    .Lw_err
         ldr     w10, [x24, #4]                  // max_tokens
         cmp     w10, #MAX_GEN_TOKENS
@@ -1314,8 +1340,13 @@ worker_main:
         fmov    s1, #1.0
         fcmp    s0, s1
         b.gt    .Lw_err
-        ldr     w10, [x24, #28]                 // reserved
+        ldr     w10, [x24, #28]                 // top_n with LOGPROBS, else 0
+        ldr     w11, [x24, #0]
+        tbnz    w11, #3, 13f
         cbnz    w10, .Lw_err
+13:
+        cmp     w10, #W_MAX_TOP
+        b.hi    .Lw_err
         mov     w0, #WE_SEGMENT
         ldr     w27, [x24, #24]                 // n_segments
         cbz     w27, .Lw_err
@@ -1442,6 +1473,45 @@ worker_main:
         sub     x27, x27, #1
         b       .Lw_seg
 .Lw_seg_done:
+        // GENERATE with BIAS: {u32 n, n x {u32 token id, f32 bias}} after
+        // the segments; |bias| <= 100. The entries stay in w_rx.
+        LDQ     w10, w_mode
+        cbnz    w10, 16f
+        ldr     w10, [x24, #0]
+        tbz     w10, #4, 16f
+        mov     w0, #WE_SEGMENT
+        add     x10, x25, #4
+        cmp     x10, x19
+        b.hi    .Lw_err
+        ldr     w11, [x24, x25]                 // n
+        mov     x25, x10
+        mov     w0, #WE_FIELD
+        cbz     w11, .Lw_err
+        cmp     w11, #W_MAX_BIAS
+        b.hi    .Lw_err
+        mov     w0, #WE_SEGMENT
+        add     x10, x25, x11, lsl #3
+        cmp     x10, x19
+        b.hi    .Lw_err
+        add     x12, x24, x25
+        STQ     x12, w_bias_ptr
+        mov     x25, x10
+        ldr     x14, [x23, #CTX_VOCAB_SIZE]
+        mov     w16, #0x42C80000                // 100.0f
+        mov     x13, x11
+14:
+        ldp     w15, w17, [x12], #8
+        mov     w0, #WE_TOKEN
+        cmp     x15, x14
+        b.hs    .Lw_err
+        mov     w0, #WE_FIELD
+        and     w17, w17, #0x7FFFFFFF           // NaN and infinity are larger
+        cmp     w17, w16
+        b.hi    .Lw_err
+        subs    x13, x13, #1
+        b.ne    14b
+        STQ     w11, w_nbias
+16:
         mov     w0, #WE_SEGMENT
         cmp     x25, x19                        // no trailing bytes
         b.ne    .Lw_err
@@ -1462,6 +1532,12 @@ worker_main:
         STQ     w10, opt_temp
         ldr     w10, [x24, #12]
         STQ     w10, opt_topp
+        mov     w10, #0                         // LOGPROBS: top_n + 1
+        tbz     w20, #3, 15f
+        ldr     w10, [x24, #28]
+        add     w10, w10, #1
+15:
+        STQ     w10, w_lp_on
         tbz     w20, #2, 10f                    // WF_SEED: reseed (0 -> 1, as --seed)
         ldr     x10, [x24, #16]
         cbnz    x10, 11f
@@ -2116,7 +2192,8 @@ rs_prep:
         ret
         .size rs_prep, . - rs_prep
 
-// double rs_lp(token in w0) -> d0 = ln p(token), after rs_prep
+// double rs_lp(token in w0) -> d0 = ln p(token), after rs_prep.
+// Clobbers only x9, x10, v0, v1.
         .type rs_lp, %function
 rs_lp:
         ADDR    x10, g_ctx
@@ -2130,6 +2207,108 @@ rs_lp:
         fadd    d0, d0, d1
         ret
         .size rs_lp, . - rs_lp
+
+// void w_emit_logprobs(token in x0): LOGPROBS frame for the token about to be
+// sent: {f64 ln p(token), u32 n, u32 0, n x {u32 id, u32 nbytes, f64 ln p,
+// bytes}}, the n = top_n most likely ids in falling order (argmax_f32 with
+// the ids already listed masked out, so ties go to the lower id). Over the
+// ids the engine can generate, from the logits the token was picked from
+// (after the bias, before the temperature). A token text over W_LP_BYTES
+// bytes is sent as 0 bytes. Frame: [sp + 64] = top_n x {u32 id, u32 logit}.
+        .type w_emit_logprobs, %function
+w_emit_logprobs:
+        stp     x29, x30, [sp, #-224]!
+        mov     x29, sp
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        mov     x19, x0
+        ADDR    x20, g_ctx
+        ADDR    x21, w_lpb
+        bl      rs_prep
+        mov     w0, w19
+        bl      rs_lp
+        str     d0, [x21, #8]
+        LDQ     w22, w_lp_on
+        sub     w22, w22, #1                    // top_n
+        str     w22, [x21, #16]
+        str     wzr, [x21, #20]
+        mov     x23, #24                        // bytes in w_lpb
+        mov     x24, #0
+1:
+        cmp     x24, x22
+        b.hs    4f
+        ldr     x0, [x20, #CTX_BUF_LOGITS]
+        ldr     x1, [x20, #CTX_SAMPLE_N]
+        bl      argmax_f32
+        ldr     x10, [x20, #CTX_BUF_LOGITS]
+        ldr     w11, [x10, x0, lsl #2]
+        add     x12, sp, #64
+        add     x12, x12, x24, lsl #3
+        stp     w0, w11, [x12]
+        add     x13, x21, x23                   // entry
+        str     w0, [x13]
+        mov     x14, #0                         // text offset, length
+        mov     x15, #0
+        ldr     x16, [x20, #CTX_TOK_OFFS_PTR]
+        add     x16, x16, x0, lsl #2
+        ldp     w16, w17, [x16]
+        cmp     w17, w16
+        b.ls    2f
+        mov     x14, x16
+        sub     x15, x17, x16
+        cmp     x15, #W_LP_BYTES
+        b.ls    2f
+        mov     x15, #0
+2:
+        str     w15, [x13, #4]
+        ldr     x16, [x20, #CTX_TOK_BYTES_PTR]
+        add     x16, x16, x14
+        add     x17, x13, #16
+        mov     x11, x15
+3:
+        cbz     x11, 5f
+        ldrb    w8, [x16], #1
+        strb    w8, [x17], #1
+        sub     x11, x11, #1
+        b       3b
+5:
+        add     x23, x23, #16
+        add     x23, x23, x15
+        bl      rs_lp                           // w0 = id; keeps x12, x13
+        str     d0, [x13, #8]
+        ldr     x10, [x20, #CTX_BUF_LOGITS]
+        ldr     w0, [x12]
+        mov     w11, #0xFF800000                // -inf: not picked again
+        str     w11, [x10, x0, lsl #2]
+        add     x24, x24, #1
+        b       1b
+4:
+        ldr     x10, [x20, #CTX_BUF_LOGITS]     // put the logits back, last first
+6:
+        cbz     x24, 7f
+        sub     x24, x24, #1
+        add     x12, sp, #64
+        add     x12, x12, x24, lsl #3
+        ldp     w0, w11, [x12]
+        str     w11, [x10, x0, lsl #2]
+        b       6b
+7:
+        sub     x10, x23, #8
+        str     w10, [x21]
+        mov     w10, #(W_VERSION | (WT_LOGPROBS << 8))
+        str     w10, [x21, #4]
+        mov     x0, #1
+        mov     x1, x21
+        mov     x2, x23
+        bl      sys_write_all
+        cbnz    x0, w_write_failed
+        ldp     x19, x20, [sp, #16]
+        ldp     x21, x22, [sp, #32]
+        ldp     x23, x24, [sp, #48]
+        ldp     x29, x30, [sp], #224
+        ret
+        .size w_emit_logprobs, . - w_emit_logprobs
 
 // void rs_state_copy(slot in x0, restore in x1): the DeltaNet state and conv
 // history to (0) or from (1) copy `slot` of w_snap. Nothing to do for a model
@@ -2320,10 +2499,14 @@ w_flags:          .skip 4
 w_exit:           .skip 4
 w_mode:           .skip 4                       // 0 GENERATE, 1 SCORE
 w_nmarks:         .skip 4
+w_nbias:          .skip 4
+w_lp_on:          .skip 4                       // 0, or top_n + 1 of the running GENERATE
 rs_gidx:          .skip 4
 rs_cidx:          .skip 4
 rs_lmax:          .skip 4
                   .balign 8
+w_bias_ptr:       .skip 8
+w_lpb:            .skip 8192                    // LOGPROBS frame
 w_snap:           .skip 8                       // 2 x CTX_DN_ZERO_BYTES, mapped at the first SCORE
 rs_gpos:          .skip 8
 rs_logz:          .skip 8
