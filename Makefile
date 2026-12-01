@@ -768,6 +768,7 @@ test-math-a64: $(A64_TESTMATH)
 GOLDEN_E2E  ?= $(BUILD)/golden-e2e
 E2E         ?=
 E2E_JOBS    ?=
+E2E_FLAGS   ?=
 ifeq ($(strip $(A64_RUN)),)
 E2E_TIMEOUT ?= 40
 else
@@ -800,7 +801,7 @@ endif
 
 test-e2e-a64: $(A64_EXACT_TARGET) $(GOLDEN_E2E_DEP)
 	$(PYTHON) $(E2E_PY) compare --bin $(A64_EXACT_TARGET) --run "$(A64_RUN)" --golden $(GOLDEN_E2E) \
-		--filter "$(E2E)" --timeout $(E2E_TIMEOUT) $(if $(E2E_JOBS),-j $(E2E_JOBS))
+		--filter "$(E2E)" --timeout $(E2E_TIMEOUT) $(if $(E2E_JOBS),-j $(E2E_JOBS)) $(E2E_FLAGS)
 
 test-e2e-a64-list:
 	$(PYTHON) $(E2E_PY) list --golden $(GOLDEN_E2E)
@@ -926,7 +927,7 @@ inference-a64-tiny: $(A64_TINY)/asm-llm
 # Whole e2e matrix with the tiny-spin binary (futex path on almost every job).
 test-e2e-a64-tiny: $(A64_TINY)/asm-llm $(GOLDEN_E2E_DEP)
 	$(PYTHON) $(E2E_PY) compare --bin $(A64_TINY)/asm-llm --run "$(A64_RUN)" --golden $(GOLDEN_E2E) \
-		--filter "$(E2E)" --timeout $(E2E_TIMEOUT) $(if $(E2E_JOBS),-j $(E2E_JOBS))
+		--filter "$(E2E)" --timeout $(E2E_TIMEOUT) $(if $(E2E_JOBS),-j $(E2E_JOBS)) $(E2E_FLAGS)
 
 # Pool stress driver (aarch64/tests/tp_stress.s). Parameters:
 #   TP_THREADS  pool size (default 8)        TP_SECONDS  duration (default 10)

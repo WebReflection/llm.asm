@@ -91,6 +91,7 @@ X86_USAGE_T = A64_USAGE_T = b"  -t <threads>         Thread count (default: auto
 X86_DEFAULT_THREADS = None
 X86_MAX_DEFAULT = 32
 MAX_THREADS = 64
+IGNORE_THREADS = False
 
 
 def load_manifest(golden):
@@ -424,7 +425,8 @@ def build_matrix():
     add("s2v1-n2", ["-m", s2, "-n", "2", "-t", "1", "--print-tokens"])
     add("s1v1-n-huge-stops-at-ctx", ["-m", s1, "-c", "96", "-n", "100000", "-t", "2", "--print-tokens"])
     # -n is clamped to the generated-token buffer (MAX_GEN_TOKENS = 8192): the
-    # context (8448) would allow 8192 + 256 tokens
+    # context (8448) would allow 8192 + 256 tokens. Recording this case under
+    # qemu-x86_64 takes ~25 minutes; use a large E2E_TIMEOUT there.
     add("long-n-above-gen-buffer", ["-m", LONG_MODEL, "-c", "8448", "-p", "Hi", "-n", "8193", "-t", "2"],
         timeout_scale=4, slow=True)
     add("s3v2-n-200", ["-m", s3b, "-p", "Tell me a long story.", "-n", "200", "-t", "2", "--print-tokens"],
@@ -941,6 +943,8 @@ def show(b, i):
 
 
 def cmd_compare(a):
+    global IGNORE_THREADS
+    IGNORE_THREADS = a.ignore_threads
     man = load_manifest(a.golden)
     if man.get("format") != FORMAT:
         sys.exit("compare: unsupported manifest format")
@@ -1008,7 +1012,7 @@ def check_case(c, r, cdir, golden_case=None, soak_threads=None):
     am_err, a_nm = mask_timing(r["stderr"])
     problems = []
     # rule 3: default -t, only for cases that use the automatic -t
-    if default_t(gc["args"]):
+    if default_t(gc["args"]) and not IGNORE_THREADS:
         gm_err, n_rw, n_dec = set_decode_threads(gm_err, X86_DEFAULT_THREADS, a64_default_threads())
         if n_rw != n_dec:
             problems.append(f"default-threads rule: rewrote {n_rw} of {n_dec} decode lines")
@@ -1018,6 +1022,12 @@ def check_case(c, r, cdir, golden_case=None, soak_threads=None):
                                                  effective_threads(soak_threads))
         if n_rw != n_dec:
             problems.append(f"soak threads rewrite: rewrote {n_rw} of {n_dec} decode lines")
+    if IGNORE_THREADS:
+        # Cross-emulation recordings: the x86 pool cannot create threads under
+        # qemu-user and always reports threads=1. The requested/effective pool
+        # size is still checked by cpus_test and by the tdet groups.
+        gm_err = DECODE_THREADS_RE.sub(rb"\1*", gm_err)
+        am_err = DECODE_THREADS_RE.sub(rb"\1*", am_err)
     if r["rc"] != gc["rc"]:
         problems.append(f"exit code {r['rc']} != {gc['rc']}")
     for what, g, x in (("stdout", g_out, r["stdout"]), ("stderr", gm_err, am_err)):
@@ -1143,6 +1153,9 @@ def main():
         p.add_argument("--timeout", type=float, default=40.0, help="seconds per invocation (x timeout_scale)")
         if name == "compare":
             p.add_argument("--verify-models", action="store_true", help="also check model sha256")
+            p.add_argument("--ignore-threads", action="store_true",
+                           help="ignore the threads= field in decode statistics (goldens recorded "
+                                "under qemu-user, where the x86 pool reports 1)")
         else:
             p.add_argument("--matrix", choices=["qwen3", "qwen35"], default="qwen3",
                            help="qwen35: the .asmbin v3 fixtures (reference: the x86 Qwen3.5 build)")
