@@ -1,0 +1,35 @@
+# Licence texts and notices for shipped artifacts
+
+Every container image and every raw disk image carries the licence texts
+and one notice file for what is inside it. `scripts/dist/licenses.sh ROW
+FORM OUTDIR` assembles them from this directory for one row of
+`scripts/dist/models.tsv`; the container build copies the result to
+`/licenses`, the raw image gets it as `\LICENSES` on its FAT partition.
+
+| File here | Shipped as | Covers |
+|---|---|---|
+| `MIT-llm.asm.txt` | `MIT-LLMASM.TXT` | the engine, the bare-metal platform, the server: a copy of the repository's `LICENSE` |
+| `Apache-2.0.txt` | `APACHE-2.0.TXT` | Qwen3 and Qwen3.5 weights, Kev adapters and heads: the Apache License 2.0 text as Debian ships it in `/usr/share/common-licenses` |
+| `BSD-3-Clause-Go.txt` | `GO-LICENSE.TXT` | the Go runtime and standard library linked into `/server`: the `LICENSE` file of the Go distribution |
+| `notices/*.txt` | parts of `NOTICE.TXT` | one fragment per work, with `@FIELDS@` filled in by the script |
+
+What the fragments state, and where it was read (2026-12-01):
+
+- Qwen3 (`Qwen/Qwen3-0.6B`, `-1.7B`, `-4B` on Hugging Face): each
+  repository has a `LICENSE` file, the Apache License 2.0 with the
+  appendix line "Copyright 2024 Alibaba Cloud", and no `NOTICE` file.
+- Qwen3.5 (`Qwen/Qwen3.5-2B`, `Qwen/Qwen3.5-0.8B-Base`): the same with
+  "Copyright 2026 Alibaba Cloud"; no `NOTICE` file.
+- Unsloth's GGUF repositories (`unsloth/Qwen3-1.7B-GGUF`,
+  `unsloth/Qwen3.5-2B-GGUF`): the card says `license: apache-2.0` and links
+  to Qwen's `LICENSE`. There is no licence file and no statement about the
+  conversion itself.
+- Kev (`jaredpalmer/kev` on GitHub): `LICENSE` is the Apache License 2.0
+  with "Copyright 2026 Jared Palmer"; no `NOTICE` file. The Hugging Face
+  repository `jaredpalmer/kev-0.8b` has no licence file, only
+  `license: apache-2.0` in its card.
+- llm.asm upstream: MIT, the `LICENSE` at the root of this repository.
+
+The licence files were read through a summarising fetch, not compared byte
+for byte with the Apache text here. Open questions are listed in
+[docs/DISTRIBUTION.md](../docs/DISTRIBUTION.md#licences-of-what-is-shipped).

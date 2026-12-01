@@ -1,0 +1,6 @@
+Changes made to the weights (Apache License 2.0, section 4(b)):
+  The file in this image is not the publisher's file. It was produced by
+  scripts/export_weights.py of this project: the matrices were quantized
+  (@QUANT@; int8 or 4-bit codes with per-block scales), the tensors and the
+  tokenizer tables were rewritten in the .asmbin layout. No training or
+  fine-tuning was done.

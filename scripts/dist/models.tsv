@@ -1,0 +1,14 @@
+row	model	quant	kind	arch	upstream	revision	extra_upstream	platforms	forms	ship
+qwen3-0.6b-q8_0	qwen3-0.6b	q8_0	export	qwen3	Qwen/Qwen3-0.6B	c1899de289a04d12100db370d81485cdf75e47ca	-	linux/amd64,linux/arm64	server,eval,raw	yes
+qwen3-1.7b-q8_0	qwen3-1.7b	q8_0	export	qwen3	Qwen/Qwen3-1.7B	70d244cc86ccca08cf5af4e1e306ecf908b1ad5e	-	linux/amd64,linux/arm64	server,eval,raw	yes
+qwen3-4b-q8_0	qwen3-4b	q8_0	export	qwen3	Qwen/Qwen3-4B	unpinned	-	linux/amd64,linux/arm64	server,eval	yes
+qwen3-0.6b-q4_k	qwen3-0.6b	q4_k	export	qwen3	Qwen/Qwen3-0.6B	c1899de289a04d12100db370d81485cdf75e47ca	-	linux/amd64,linux/arm64	server,eval,raw	hold
+qwen3-1.7b-q4_k	qwen3-1.7b	q4_k	export	qwen3	Qwen/Qwen3-1.7B	70d244cc86ccca08cf5af4e1e306ecf908b1ad5e	-	linux/amd64,linux/arm64	server,eval,raw	hold
+qwen3-4b-q4_k	qwen3-4b	q4_k	export	qwen3	Qwen/Qwen3-4B	unpinned	-	linux/amd64,linux/arm64	server,eval,raw	hold
+qwen3-0.6b-q4_k_m	qwen3-0.6b	q4_k_m	gguf	qwen3	Qwen/Qwen3-0.6B	unpinned	unsloth/Qwen3-0.6B-GGUF	linux/arm64	server,eval,raw	hold
+qwen3-1.7b-q4_k_m	qwen3-1.7b	q4_k_m	gguf	qwen3	Qwen/Qwen3-1.7B	unpinned	unsloth/Qwen3-1.7B-GGUF	linux/arm64	server,eval,raw	hold
+qwen3-4b-q4_k_m	qwen3-4b	q4_k_m	gguf	qwen3	Qwen/Qwen3-4B	unpinned	unsloth/Qwen3-4B-GGUF	linux/arm64	server,eval,raw	hold
+qwen3.5-2b-q8_0	qwen3.5-2b	q8_0	export	qwen35	Qwen/Qwen3.5-2B	unpinned	-	linux/amd64,linux/arm64	server,eval,raw	hold
+qwen3.5-2b-q4_k_m	qwen3.5-2b	q4_k_m	gguf	qwen35	Qwen/Qwen3.5-2B	unpinned	unsloth/Qwen3.5-2B-GGUF	linux/arm64	server,eval,raw	hold
+kev-0.8b-q8_0	kev-0.8b	q8_0	kev	qwen35	Qwen/Qwen3.5-0.8B-Base	dc7cdfe2ee4154fa7e30f5b51ca41bfa40174e68	jaredpalmer/kev-0.8b	linux/amd64,linux/arm64	server	hold
+kev-4b-q8_0	kev-4b	q8_0	kev	qwen35	Qwen/Qwen3.5-4B-Base	unpinned	unknown	linux/amd64,linux/arm64	server	no

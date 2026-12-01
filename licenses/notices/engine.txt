@@ -1,0 +1,9 @@
+Inference engine, bare-metal platform, exporter
+  License: MIT (MIT-LLMASM.TXT)
+  Upstream: llm.asm by alesha-pro, https://github.com/alesha-pro/llm.asm
+            Copyright (c) 2026 Alexey Fateev (alesha-pro)
+  The Qwen3.5 format and x86 kernel are by tcsenpai (upstream pull requests
+  #5 and #6); the Q4 format and x86 kernels come from upstream pull
+  request #64. Both were contributed to that MIT-licensed project.
+  ARM64 engine, bare-metal platform and changes to the above:
+            @COPYRIGHT_NOTICE@
