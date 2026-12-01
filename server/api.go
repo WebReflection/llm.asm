@@ -69,7 +69,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "invalid_request_error", "not_found", "", "unknown path "+r.URL.Path)
 	})
-	return s.logRequests(mux)
+	var h http.Handler = mux
+	if s.cfg.TLSClientCA != "" {
+		h = requireClientCert(h)
+	}
+	return s.logRequests(h)
 }
 
 func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {

@@ -5,10 +5,12 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	stdlog "log"
 	"log/slog"
 	"net"
 	"net/http"
@@ -41,6 +43,10 @@ type Config struct {
 	DefaultTopP        float64
 	RetryAfter         int
 	LogFormat          string
+	TLSCert            string
+	TLSKey             string
+	TLSClientCA        string
+	TLSReload          time.Duration
 }
 
 func env(name, def string) string {
@@ -94,6 +100,9 @@ func parseConfig(args []string, out io.Writer) (Config, bool, error) {
 	str(&c.ModelPath, "model", "MODEL_PATH", "/model/model.asmbin", ".asmbin model")
 	str(&c.ModelName, "model-name", "MODEL_NAME", "qwen3-0.6b", "model id served by the API")
 	str(&c.LogFormat, "log-format", "LOG_FORMAT", "text", "log format: text or json")
+	str(&c.TLSCert, "tls-cert", "TLS_CERT", "", "certificate file (PEM, leaf first); with -tls-key the server serves HTTPS")
+	str(&c.TLSKey, "tls-key", "TLS_KEY", "", "private key file (PEM) of -tls-cert")
+	str(&c.TLSClientCA, "tls-client-ca", "TLS_CLIENT_CA", "", "CA file (PEM): require a client certificate signed by it (needs -tls-cert and -tls-key)")
 	num(&c.Threads, "threads", "THREADS", 0, "engine threads (-t), 0 = automatic: usable CPUs (affinity mask and cgroup CPU quota) - 1, at most 32")
 	num(&c.CtxLen, "ctx", "CTX_LEN", 2048, "context length (KV cache) in tokens")
 	num(&c.QueueSize, "queue", "QUEUE_SIZE", 4, "requests that may wait for the engine")
@@ -107,6 +116,7 @@ func parseConfig(args []string, out io.Writer) (Config, bool, error) {
 	dur(&c.ShutdownTimeout, "shutdown-timeout", "SHUTDOWN_TIMEOUT", 25*time.Second, "time to finish in-flight requests on SIGTERM")
 	dur(&c.StartupTimeout, "startup-timeout", "ENGINE_STARTUP_TIMEOUT", 2*time.Minute, "time for the engine to load the model")
 	dur(&c.CancelTimeout, "cancel-timeout", "ENGINE_CANCEL_TIMEOUT", 10*time.Second, "time for the engine to stop after a cancel before it is killed")
+	dur(&c.TLSReload, "tls-reload", "TLS_RELOAD", 30*time.Second, "how often the certificate and key files are checked for a change")
 	healthcheck := fs.Bool("healthcheck", false, "probe GET /readyz on the listen port and exit 0 (ready) or 1")
 
 	// environment for the numeric settings, before flags override them
@@ -165,6 +175,12 @@ func parseConfig(args []string, out io.Writer) (Config, bool, error) {
 		return c, false, errors.New("timeouts must be positive")
 	case c.LogFormat != "text" && c.LogFormat != "json":
 		return c, false, errors.New("log-format must be text or json")
+	case (c.TLSCert == "") != (c.TLSKey == ""):
+		return c, false, errors.New("tls-cert and tls-key must be given together")
+	case c.TLSClientCA != "" && c.TLSCert == "":
+		return c, false, errors.New("tls-client-ca needs tls-cert and tls-key")
+	case c.TLSReload < time.Second:
+		return c, false, errors.New("tls-reload must be >= 1s")
 	}
 	return c, *healthcheck, nil
 }
@@ -184,8 +200,11 @@ func engineArgv(c Config) []string {
 }
 
 // probe implements -healthcheck for container HEALTHCHECK without a shell.
-func probe(listen string) int {
-	host, port, err := net.SplitHostPort(listen)
+// With TLS it asks over HTTPS without verifying the certificate: the probe
+// goes to this host's own listener, sends nothing secret and only reads the
+// status, and the certificate need not name the loopback address.
+func probe(c Config) int {
+	host, port, err := net.SplitHostPort(c.Listen)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "healthcheck:", err)
 		return 1
@@ -194,7 +213,12 @@ func probe(listen string) int {
 		host = "127.0.0.1"
 	}
 	client := &http.Client{Timeout: 3 * time.Second}
-	resp, err := client.Get("http://" + net.JoinHostPort(host, port) + "/readyz")
+	scheme := "http"
+	if c.TLSCert != "" {
+		scheme = "https"
+		client.Transport = &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
+	}
+	resp, err := client.Get(scheme + "://" + net.JoinHostPort(host, port) + "/readyz")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "healthcheck:", err)
 		return 1
@@ -207,6 +231,23 @@ func probe(listen string) int {
 	return 0
 }
 
+func newHTTPServer(cfg Config, h http.Handler, tlsConf *tls.Config, baseCtx context.Context, log *slog.Logger) *http.Server {
+	hs := &http.Server{
+		Addr:              cfg.Listen,
+		Handler:           h,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       60 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    64 << 10,
+		BaseContext:       func(net.Listener) context.Context { return baseCtx },
+		TLSConfig:         tlsConf,
+	}
+	if tlsConf != nil {
+		hs.ErrorLog = stdlog.New(tlsErrorLog{log}, "", 0)
+	}
+	return hs
+}
+
 func main() {
 	cfg, healthcheck, err := parseConfig(os.Args[1:], os.Stderr)
 	if err != nil {
@@ -217,13 +258,19 @@ func main() {
 		os.Exit(2)
 	}
 	if healthcheck {
-		os.Exit(probe(cfg.Listen))
+		os.Exit(probe(cfg))
 	}
 	var handler slog.Handler = slog.NewTextHandler(os.Stderr, nil)
 	if cfg.LogFormat == "json" {
 		handler = slog.NewJSONHandler(os.Stderr, nil)
 	}
 	log := slog.New(handler)
+
+	tlsConf, reloader, err := newTLSConfig(cfg, log)
+	if err != nil {
+		log.Error("tls", "err", err)
+		os.Exit(1)
+	}
 
 	pid1 := os.Getpid() == 1
 	reaper := NewReaper(pid1)
@@ -236,23 +283,19 @@ func main() {
 
 	srv := NewServer(cfg, sup, log)
 	baseCtx, cancelAll := context.WithCancel(context.Background())
-	hs := &http.Server{
-		Addr:              cfg.Listen,
-		Handler:           srv.Handler(),
-		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       60 * time.Second,
-		IdleTimeout:       120 * time.Second,
-		MaxHeaderBytes:    64 << 10,
-		BaseContext:       func(net.Listener) context.Context { return baseCtx },
+	hs := newHTTPServer(cfg, srv.Handler(), tlsConf, baseCtx, log)
+	if reloader != nil {
+		go reloader.watch(baseCtx, cfg.TLSReload)
 	}
 	ln, err := net.Listen("tcp", cfg.Listen)
 	if err != nil {
 		log.Error("listen", "err", err)
 		os.Exit(1)
 	}
-	log.Info("listening", "addr", ln.Addr().String(), "engine", strings.Join(engineArgv(cfg), " "), "pid1", pid1)
+	log.Info("listening", "addr", ln.Addr().String(), "engine", strings.Join(engineArgv(cfg), " "), "pid1", pid1,
+		"tls", tlsConf != nil, "client_certs", cfg.TLSClientCA != "")
 	serveErr := make(chan error, 1)
-	go func() { serveErr <- hs.Serve(ln) }()
+	go func() { serveErr <- serve(hs, ln) }()
 
 	sigs := make(chan os.Signal, 2)
 	signal.Notify(sigs, syscall.SIGTERM, syscall.SIGINT)
