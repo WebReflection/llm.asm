@@ -1796,22 +1796,35 @@ test-gguf-real-a64: $(A64_EXACT_TARGET) $(A64_FAST_TARGET)
 
 # --pretok against the reference tokenizer (Hugging Face `tokenizers`, a Python
 # package the test needs; without it the test prints SKIP): the generated GGUF
-# file's vocabulary, hand-written cases and scripts/eval_texts. Defaults and
-# switches of both builds on the hand-written cases (exact: off; fast: on).
-#   make test-pretok-a64 [PRETOK_GGUF=file.gguf]
-PRETOK_GGUF ?= $(GGUF_DIR)/synth-g1.gguf
+# files' vocabulary, hand-written cases and scripts/eval_texts, once on a
+# Qwen3-shaped file (Qwen3's expression) and once on a Qwen3.5-shaped one
+# (Qwen3.5's: combining marks are letters). Defaults and switches of both
+# builds on the hand-written cases.
+#   make test-pretok-a64 [PRETOK_GGUF=file.gguf] [PRETOK_GGUF35=file.gguf]
+#   make test-pretok-a64 PRETOK_GGUF35=small.gguf PRETOK_JSON35=tokenizer.json
+#       a real tokenizer.json as the Qwen3.5 reference; small.gguf from
+#       gen_gguf.py --tokenizer-from a real Qwen3.5 GGUF (PRETOK_JSON: the same for Qwen3)
+PRETOK_GGUF ?= $(GGUF_DIR)/synth-p1.gguf
+PRETOK_GGUF35 ?= $(GGUF_DIR)/synth-p35.gguf
+PRETOK_TEXTS := --texts $(wildcard scripts/eval_texts/*.txt)
 .PHONY: test-pretok-a64
 test-pretok-a64: $(A64_EXACT_TARGET) $(A64_FAST_TARGET) $(GGUF_DIR)/gguf.json
 	$(PYTHON) $(A64_DIR)/tests/pretok_test.py --bin $(A64_EXACT_TARGET) --fast $(A64_FAST_TARGET) \
-		--gguf $(PRETOK_GGUF) --run "$(A64_RUN)" \
-		--texts $(wildcard scripts/eval_texts/*.txt)
+		--gguf $(PRETOK_GGUF) $(if $(PRETOK_JSON),--tokenizer-json $(PRETOK_JSON)) --run "$(A64_RUN)" $(PRETOK_TEXTS)
+	$(PYTHON) $(A64_DIR)/tests/pretok_test.py --bin $(A64_EXACT_TARGET) --fast $(A64_FAST_TARGET) \
+		--gguf $(PRETOK_GGUF35) $(if $(PRETOK_JSON35),--tokenizer-json $(PRETOK_JSON35)) --run "$(A64_RUN)" $(PRETOK_TEXTS)
+	$(PYTHON) $(A64_DIR)/tests/pretok_test.py --bin $(A64_EXACT_TARGET) \
+		--gguf $(PRETOK_GGUF35) $(if $(PRETOK_JSON35),--tokenizer-json $(PRETOK_JSON35)) --run "$(A64_RUN)" --asmbin
 
-# The x86 engine's --pretok against the same reference, on the .asmbin made of
-# the same GGUF file (x86-64 hosts)
+# The x86 engines' --pretok against the same references, on the .asmbin made of
+# the same GGUF files (x86-64 hosts): the default build on the Qwen3 file, the
+# Qwen3.5 build on the Qwen3.5 file
 .PHONY: test-pretok-x86
-test-pretok-x86: $(TARGET) $(GGUF_DIR)/gguf.json
+test-pretok-x86: $(TARGET) $(Q35_TARGET) $(GGUF_DIR)/gguf.json
 	$(PYTHON) $(A64_DIR)/tests/pretok_test.py --bin $(TARGET) --gguf $(PRETOK_GGUF) --asmbin \
-		--texts $(wildcard scripts/eval_texts/*.txt)
+		$(if $(PRETOK_JSON),--tokenizer-json $(PRETOK_JSON)) $(PRETOK_TEXTS)
+	$(PYTHON) $(A64_DIR)/tests/pretok_test.py --bin $(Q35_TARGET) --gguf $(PRETOK_GGUF35) --asmbin \
+		$(if $(PRETOK_JSON35),--tokenizer-json $(PRETOK_JSON35)) $(PRETOK_TEXTS)
 
 # The load step: models streamed into the layouts of forced kernels, files the
 # engine refuses, and a case the load step leaves to the engine.

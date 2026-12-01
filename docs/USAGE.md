@@ -70,7 +70,7 @@ The x86-64 engine (`01-qwen3-inference/`, `shared/`) is upstream's, with these c
 - Exact mode (`make inference-a64 A64_EXACT=1`) produces byte-identical output to the x86 `FAST_Q8=1` binary for the same model, prompt and seed.
 - Fast mode sums the same integer block products in a different floating-point order, so its output differs from exact mode: logits are within a derived error bound, and greedy output can differ at near ties.
 - Both modes give identical output at every thread count, and all fast kernels give identical output to each other.
-- Both engines cut prompt text with the reference tokenizer's pre-tokenizer before BPE ([MODELS.md](MODELS.md#tokenizer)), in every build; `--no-pretok` gives upstream's tokenization (the text as one piece), `--pretok` is the default spelled out.
+- Both engines cut prompt text with the reference tokenizer's pre-tokenizer before BPE ([MODELS.md](MODELS.md#tokenizer)), in every build; `--no-pretok` gives upstream's tokenization (the text as one piece), `--pretok` is the default spelled out. The expression is the one of the model's architecture: Qwen3.5's counts combining marks as letters.
 
 Fast mode has five int8 matmul kernels, a `clone()` + `futex()` thread pool, weights placed interleaved across nodes on NUMA machines, and a default thread count taken from a container's CPU quota. The sections below describe each.
 

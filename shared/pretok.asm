@@ -8,7 +8,10 @@
 ;   | ?[^\s\p{L}\p{N}]+[\r\n]* | \s*[\r\n]+ | \s+(?!\S) | \s+
 ;
 ; and merges never cross a piece. Without this step code, indentation and
-; digits can get other token ids than the reference gives.
+; digits can get other token ids than the reference gives. Qwen3.5's
+; expression counts combining marks as letters ([\p{L}\p{M}]+ for \p{L}+, and
+; \p{M} excluded from the punctuation run): class M mapped to LETTER, in the
+; Qwen3.5 build (-DQWEN35=1, the only x86 build that reads Qwen3.5 files).
 ;
 ;   pretok_next(rdi text, rsi length > 0) -> rax = bytes of the first piece
 ;
@@ -174,6 +177,12 @@ pt_class:
     lea     r11, [rel uc_space_end]
     call    pt_in
     jc      .space
+%ifdef QWEN35
+    lea     r10, [rel uc_mark]          ; Qwen3.5: \p{M} with the letters
+    lea     r11, [rel uc_mark_end]
+    call    pt_in
+    jc      .letter
+%endif
     jmp     .other
 
 ; pt_in(r9d code point, r10 table, r11 its end) -> CF = 1 if a range holds it.

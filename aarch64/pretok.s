@@ -7,7 +7,14 @@
 //   (?i:'s|'t|'re|'ve|'m|'ll|'d) | [^\r\n\p{L}\p{N}]?\p{L}+ | \p{N}
 //   | ?[^\s\p{L}\p{N}]+[\r\n]* | \s*[\r\n]+ | \s+(?!\S) | \s+
 //
-// and merges never cross a piece. Without this step (the engine's default,
+// and merges never cross a piece. Qwen3.5's expression counts combining marks
+// as letters: [\p{L}\p{M}]+ for \p{L}+ and \p{M} added to the classes the
+// punctuation run excludes. That is this matcher with class M mapped to
+// LETTER (a mark taken as the optional first character of the second
+// alternative gives the same piece), which pt_class does when g_tok_marks is
+// set. The loader sets it by the model's architecture (an .asmbin v3 with a
+// layer table, or a GGUF file of architecture qwen35), not by the file format.
+// Qwen3: marks are in no class, as before. Without this step (the engine's default,
 // as upstream) code, indentation and digits can get other token ids than
 // the reference gives.
 //
@@ -27,6 +34,7 @@
 
         .text
         .global pretok_next
+        .global g_tok_marks
 
         .equ    C_OTHER,  0
         .equ    C_LETTER, 1
@@ -172,6 +180,14 @@ pt_class:
         bl      pt_in
         mov     x30, x15
         cbnz    x13, .Lpc_space
+        ADDR    x11, g_tok_marks                // Qwen3.5: \p{M} with the letters
+        ldr     x11, [x11]
+        cbz     x11, .Lpc_other
+        ADDR    x11, uc_mark
+        ADDR    x12, uc_mark_end
+        bl      pt_in
+        mov     x30, x15
+        cbnz    x13, .Lpc_letter
         b       .Lpc_other
 
 // pt_in(w9 code point, x11 table, x12 its end) -> x13 = 1 if a range holds it.
@@ -368,6 +384,11 @@ pretok_next:
         ldp     x29, x30, [sp], #64
         ret
         .size pretok_next, . - pretok_next
+
+        .data
+        .balign 8
+g_tok_marks:                                    // 1 = combining marks are letters (Qwen3.5); set at load
+        .quad   0
 
         .section .rodata
         .include "unicode.inc"

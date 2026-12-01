@@ -37,6 +37,9 @@ Further files of dim 256 hold the types the loader turns into Q8_0 at load
 Q4_K_S files), and Qwen3.5-shaped files (synth-q*.gguf, bad35-*.gguf, with
 qwen35_chat_template.jinja); the comments in main() list them.
 
+synth-p1.gguf and synth-p35.gguf are synth-g1 and synth-q1 with a vocabulary
+made for the pre-tokenizer test (PIECE_TEXTS below).
+
 DIR/gguf.json lists them. The container is written by this script (python3 +
 numpy), in the layout of GGUF version 3: header, key / value table, tensor
 table, padding to 32 bytes, tensor data.
@@ -72,8 +75,23 @@ def b2u():
     return {b: chr(c).encode() for b, c in zip(bs, cs)}
 
 
-def vocabulary(rng, q35=False):
-    """tokens, types, merges: byte tokens at 1000 + b (newline at 198), words at fixed ids, merges from 2000."""
+# Short texts for the pre-tokenizer test (pretok_test.py). The vocabulary of synth-p1.gguf and
+# synth-p35.gguf has every substring of each as a token and every way of joining two neighbouring
+# substrings as a merge, so whatever piece the pre-tokenizer cuts comes out as one token: the ids show
+# the cuts themselves, where a real vocabulary shows only the cuts some merge would have crossed.
+# Mostly combining marks (in no class for Qwen3, letters for Qwen3.5) after each kind of character.
+PIECE_TEXTS = [
+    "\u0301abc", " \u0301", "  \u0301", "\u0301\u0302", "\u0301 a", " \u0301a", "a \u0301b", "a\u0301b c",
+    "1\u0301 2\u0308", "!\u0301?", ".\u0301a", "(\u0301a)", "-\u0301- \u0301", "\n\u0301x", "a\u0301\n\u0301\n",
+    "\r\n\u0301 \u0301", "it'\u0301s", "it's\u0301", "'\u0301ll", "e\u0301 a\u0308e", "x\ufe0fy", "\u2603\ufe0f ok",
+    "1\ufe0f\u20e3", "#\ufe0f\u20e3 ", "\u0915\u093f \u0967", "\u0928\u094d\u0926", "\u0e19\u0e49\u0e33", "\u0633\u0651\u064e ",
+    "a\u200d\u0301", "\u00e9\u0301.", "it's", "a  b", "x\n\ny", "ab12", " !?a", "a.b,c", " \t x", "'ve'd",
+]
+
+
+def vocabulary(rng, q35=False, pieces=()):
+    """tokens, types, merges: byte tokens at 1000 + b (newline at 198), words at fixed ids, merges from 2000.
+    pieces: texts whose substrings all become tokens (ids from 10000 on) with all their merges."""
     enc = b2u()
     n, specials, user_def, user, assistant = (
         (VOCAB35, SPECIALS35, USER_DEF35, 846, 74455) if q35 else (VOCAB, SPECIALS, USER_DEF, 872, 77091))
@@ -111,6 +129,21 @@ def vocabulary(rng, q35=False):
         merge(a, b, nxt)
         pool.append(nxt)
         nxt += 1
+    ids = {text: i for i, text in raw.items()}
+    nxt = 10000
+    for text in (t.encode() for t in pieces):
+        for size in range(2, len(text) + 1):
+            for at in range(len(text) - size + 1):
+                sub = text[at:at + size]
+                if sub not in ids:
+                    ids[sub] = nxt
+                    put(nxt, sub)
+                    nxt += 1
+                for cut in range(1, size):
+                    m = tokens[ids[sub[:cut]]] + b" " + tokens[ids[sub[cut:]]]
+                    if m not in seen:
+                        seen.add(m)
+                        merges.append(m)
     return tokens, types, merges
 
 
@@ -488,13 +521,21 @@ def main():
         tpl = kw.pop("template", template35)
         open(os.path.join(a.out, name + ".gguf"), "wb").write(build35(np.random.default_rng(a.seed + 2), tpl, **kw))
         files["bad"][name + ".gguf"] = line
+    # The pre-tokenizer test's files: g1 and q1 with the vocabulary of PIECE_TEXTS
+    files["pretok"] = ["synth-p1.gguf", "synth-p35.gguf"]
+    blob, _ = build(np.random.default_rng(a.seed), template,
+                    vocab=vocabulary(np.random.default_rng(a.seed), pieces=PIECE_TEXTS))
+    open(os.path.join(a.out, "synth-p1.gguf"), "wb").write(blob)
+    open(os.path.join(a.out, "synth-p35.gguf"), "wb").write(build35(
+        np.random.default_rng(a.seed + 2), template35,
+        vocab=vocabulary(np.random.default_rng(a.seed + 2), q35=True, pieces=PIECE_TEXTS)))
     bad.update(bad35)
     open(os.path.join(a.out, "bad-cut-meta.gguf"), "wb").write(good[:meta // 2])
     files["bad"]["bad-cut-meta.gguf"] = "error: GGUF metadata is malformed, or the file ends inside it"
     open(os.path.join(a.out, "bad-cut-data.gguf"), "wb").write(good[:len(good) - 4096])
     files["bad"]["bad-cut-data.gguf"] = "error: a tensor in the model header lies outside the file"
     json.dump(files, open(os.path.join(a.out, "gguf.json"), "w"), indent=1)
-    print("wrote %d files to %s (synth-g1.gguf: %d bytes)" % (2 + len(bad) + 17, a.out, len(good)))
+    print("wrote %d files to %s (synth-g1.gguf: %d bytes)" % (2 + len(bad) + 19, a.out, len(good)))
 
 
 if __name__ == "__main__":

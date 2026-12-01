@@ -332,6 +332,9 @@ model_load:
         str     x9, [x19, #CTX_SAMPLE_N]
         add     x12, x23, #HDR_TOK_IM_START     // v3: header ids (0 -> Qwen3 id)
         cmp     w25, #ASMBIN_VERSION_V3
+        cset    x9, eq                          // Qwen3.5's pre-tokenizer takes combining marks
+        ADDR    x13, g_tok_marks                // as letters (pretok.s); .asmbin and GGUF alike
+        str     x9, [x13]
         b.eq    4f
         ADDR    x12, mi_tok_zero                // v1 / v2: every id is the Qwen3 one
 4:
