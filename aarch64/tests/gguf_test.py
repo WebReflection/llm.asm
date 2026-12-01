@@ -9,8 +9,9 @@ scripts/gguf_to_asmbin.py turns the GGUF into the .asmbin it amounts to, and
 the engine must print the same stdout (text, prompt and generated token
 ids), the same stderr (timing masked) and write the same logits file for the
 GGUF as for that .asmbin, over several prompts, thread counts and, for a
-build with kernel selection, every kernel. Every bad file must end the
-engine with exit status 2 and its one line.
+build with kernel selection, every kernel (files of the "conv" list, whose
+tensors are converted to Q8_0 at load: one prompt, two kernels). Every bad
+file must end the engine with exit status 2 and its one line.
 
 --real: the same comparison on a real file (slow under emulation), with one
 kernel per build. --real-asmbin: the project's own export of the same model;
@@ -91,6 +92,11 @@ def main():
             files = json.load(open(os.path.join(a.dir, "gguf.json")))
             for f in files["good"]:
                 for _ in pair(os.path.join(a.dir, f), PROMPTS, (1, 3), KERNELS, a.n):
+                    pass
+            # types converted at load: the conversion does not depend on the prompt or the thread count, so
+            # one prompt, with a kernel that reads the rows as converted and one that repacks them
+            for f in files.get("conv", []):
+                for _ in pair(os.path.join(a.dir, f), PROMPTS[1:2], (2,), [[], ["--kernel", "il16sdot"]], a.n):
                     pass
             # tensor types that change from layer to layer: no .asmbin to compare with, a numpy forward pass
             for f in files.get("mixed", []):

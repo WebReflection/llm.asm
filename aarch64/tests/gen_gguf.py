@@ -32,6 +32,11 @@ and three files of dim 256 with other tensor types: synth-g2-q4k.gguf (every
 projection Q4_K), synth-g3-q6k.gguf (every matrix Q6_K), synth-g4-mix.gguf
 (types changing from layer to layer, as in a Q4_K_M file).
 
+Further files of dim 256 hold the types the loader turns into Q8_0 at load
+(Q5_K, Q3_K, Q2_K, F32, F16, BF16, alone and mixed, shaped as Q5_K_M and
+Q4_K_S files), and Qwen3.5-shaped files (synth-q*.gguf, bad35-*.gguf, with
+qwen35_chat_template.jinja); the comments in main() list them.
+
 DIR/gguf.json lists them. The container is written by this script (python3 +
 numpy), in the layout of GGUF version 3: header, key / value table, tensor
 table, padding to 32 bytes, tensor data.
@@ -45,7 +50,7 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 VOCAB = 151936
-T_F32, T_Q8_0, T_Q4_K, T_Q6_K = 0, 8, 12, 14
+T_F32, T_F16, T_Q8_0, T_Q2_K, T_Q3_K, T_Q4_K, T_Q5_K, T_Q6_K, T_BF16 = 0, 1, 8, 10, 11, 12, 13, 14, 30
 U32, I32, F32, BOOL, STR, ARR = 4, 5, 6, 7, 8, 9
 SPECIALS = {151643: b"<|endoftext|>", 151644: b"<|im_start|>", 151645: b"<|im_end|>"}
 USER_DEF = {151667: b"<think>", 151668: b"</think>"}
@@ -133,7 +138,48 @@ def q6k_tensor(rng, M, K):
     return np.concatenate([body, d.view(np.uint8).reshape(M, n, 2)], axis=2).tobytes()
 
 
-MAKE = {T_Q8_0: q8_tensor, T_Q4_K: q4k_tensor}
+def q5k_tensor(rng, M, K):
+    """Random Q5_K super-blocks: w = d * sc * q - dmin * m with sc, m up to 63 and q up to 31."""
+    n = K // 256
+    d = (rng.uniform(0.5, 1.5, (M, n, 1)) / (63 * 16 * np.sqrt(K))).astype(np.float16)
+    dmin = (d.astype(np.float32) * rng.uniform(8, 16, (M, n, 1))).astype(np.float16)
+    rest = rng.integers(0, 256, (M, n, 172), dtype=np.uint8)
+    return np.concatenate([d.view(np.uint8).reshape(M, n, 2), dmin.view(np.uint8).reshape(M, n, 2), rest],
+                          axis=2).tobytes()
+
+
+def q3k_tensor(rng, M, K):
+    """Random Q3_K super-blocks: w = d * (scale - 32) * (q - 4 or q), scale 6 bits, q 2 bits."""
+    n = K // 256
+    body = rng.integers(0, 256, (M, n, 108), dtype=np.uint8)
+    d = (rng.uniform(0.5, 1.5, (M, n, 1)) / (16 * 2 * np.sqrt(K))).astype(np.float16)
+    return np.concatenate([body, d.view(np.uint8).reshape(M, n, 2)], axis=2).tobytes()
+
+
+def q2k_tensor(rng, M, K):
+    """Random Q2_K super-blocks: w = d * sc * q - dmin * m with sc, m up to 15 and q up to 3."""
+    n = K // 256
+    body = rng.integers(0, 256, (M, n, 80), dtype=np.uint8)
+    d = (rng.uniform(0.5, 1.5, (M, n, 1)) / (15 * 2 * np.sqrt(K))).astype(np.float16)
+    dmin = (d.astype(np.float32) * rng.uniform(1, 2, (M, n, 1))).astype(np.float16)
+    return np.concatenate([body, d.view(np.uint8).reshape(M, n, 2), dmin.view(np.uint8).reshape(M, n, 2)],
+                          axis=2).tobytes()
+
+
+def float_tensor(dtype):
+    """Normal weights of deviation 1 / sqrt(K), a few blocks of zeros and one very small block per tensor."""
+    def make(rng, M, K):
+        w = (rng.standard_normal((M, K)) / np.sqrt(K)).astype(np.float32)
+        w[0, :32] = 0
+        w[M - 1, K - 32:] *= np.float32(1e-9)       # its scale is below the smallest fp16
+        if dtype == "bf16":                         # the high 16 bits of the float32
+            return (w.view(np.uint32) >> 16).astype("<u2").tobytes()
+        return w.astype(dtype).tobytes()
+    return make
+
+
+MAKE = {T_Q8_0: q8_tensor, T_Q4_K: q4k_tensor, T_Q5_K: q5k_tensor, T_Q3_K: q3k_tensor, T_Q2_K: q2k_tensor,
+        T_F32: float_tensor("<f4"), T_F16: float_tensor("<f2"), T_BF16: float_tensor("bf16")}
 
 
 def s(b):
@@ -196,7 +242,7 @@ def build(rng, template, version=3, arch=b"qwen3", drop_key=None, key_as_string=
     for name, t, dims in tens:
         data += b"\0" * (-len(data) % 32)
         off = len(data)
-        if t == T_F32:
+        if len(dims) == 1:
             data += rng.uniform(0.5, 1.5, dims[0]).astype(np.float32).tobytes()
         else:
             for key, ty in (mtypes or {}).items():
@@ -216,10 +262,12 @@ def build(rng, template, version=3, arch=b"qwen3", drop_key=None, key_as_string=
 
 
 def build35(rng, template, drop_key=None, extra_key=None, drop_tensor=None, no_gate_rows=False, drop_token=None,
-            interval=2, ab=T_Q8_0, shape=(64, 96, 4, 2, 1, 32), lin_heads=2, rot=16, vocab=None):
+            interval=2, ab=T_Q8_0, shape=(64, 96, 4, 2, 1, 32), lin_heads=2, rot=16, vocab=None, mtypes=None):
     """A Qwen3.5-shaped file: layer l is full attention with an output gate when l + 1 is a multiple of
-    `interval`, else Gated DeltaNet (lin_heads heads of 128). ab: type of ssm_alpha / ssm_beta."""
+    `interval`, else Gated DeltaNet (lin_heads heads of 128). ab: type of ssm_alpha / ssm_beta; mtypes as
+    in build()."""
     dim, hidden, layers, heads, kv_heads, head_dim = shape
+    MAKE[T_Q6_K] = q6k_tensor
     tokens, types, merges = vocab or vocabulary(rng, q35=True)
     if len(tokens) != VOCAB35:
         raise SystemExit("a Qwen3.5 test file needs a vocabulary of %d entries" % VOCAB35)
@@ -277,11 +325,12 @@ def build35(rng, template, drop_key=None, extra_key=None, drop_tensor=None, no_g
             data += rng.uniform(-4, 4, n).astype(np.float32).tobytes()
         elif name.endswith("ssm_conv1d.weight"):
             data += rng.uniform(-0.6, 0.6, n).astype(np.float32).tobytes()
-        elif t == T_F32 and len(dims) == 2:         # ssm_alpha / ssm_beta as floats
-            data += (rng.uniform(-1, 1, n) / np.sqrt(dims[0])).astype(np.float32).tobytes()
-        elif t == T_F32:
+        elif len(dims) == 1:
             data += rng.uniform(0.5, 1.5, n).astype(np.float32).tobytes()
         else:
+            for key, ty in (mtypes or {}).items():
+                if name == key or (not key.startswith("blk.") and name.endswith("." + key)):
+                    t = ty
             data += MAKE[t](rng, dims[1], dims[0])
         infos += s(name.encode()) + struct.pack("<I", len(dims)) + b"".join(struct.pack("<Q", d) for d in dims)
         infos += struct.pack("<IQ", t, off)
@@ -356,6 +405,31 @@ def main():
         blob, _ = build(np.random.default_rng(a.seed + 1), template, shape=big, mtypes=types)
         open(os.path.join(a.out, name), "wb").write(blob)
         files[kind].append(name)
+    # Types the loader turns into Q8_0 at load ("conv": compared with the .asmbin made of them on one
+    # prompt; "mixed": against the numpy forward pass):
+    #   g5  as a Q5_K_M file: projections Q5_K, attn_v and ffn_down Q6_K in layer 0, embedding Q6_K
+    #   g6  as a Q4_K_S file: projections Q4_K, attn_v and ffn_down Q5_K in layer 0, embedding Q6_K
+    #   g7  every matrix Q3_K     g8  every matrix Q2_K     g9  every matrix F16
+    #   g10 projections F32       g11 projections BF16      g12 one type per projection, all nine
+    files["conv"] = []
+    emb = "token_embd.weight"
+    for name, kind, types in (
+            ("synth-g5-q5km.gguf", "conv", dict({p: T_Q5_K for p in proj}, **{
+                emb: T_Q6_K, "blk.0.attn_v.weight": T_Q6_K, "blk.0.ffn_down.weight": T_Q6_K})),
+            ("synth-g6-q4ks.gguf", "mixed", dict({p: T_Q4_K for p in proj}, **{
+                emb: T_Q6_K, "blk.0.attn_v.weight": T_Q5_K, "blk.0.ffn_down.weight": T_Q5_K})),
+            ("synth-g7-q3k.gguf", "conv", dict({p: T_Q3_K for p in proj}, **{emb: T_Q3_K})),
+            ("synth-g8-q2k.gguf", "conv", dict({p: T_Q2_K for p in proj}, **{emb: T_Q2_K})),
+            ("synth-g9-f16.gguf", "conv", dict({p: T_F16 for p in proj}, **{emb: T_F16})),
+            ("synth-g10-f32.gguf", "conv", {p: T_F32 for p in proj}),
+            ("synth-g11-bf16.gguf", "conv", {p: T_BF16 for p in proj}),
+            ("synth-g12-all.gguf", "conv", {
+                "attn_q.weight": T_Q5_K, "attn_k.weight": T_Q2_K, "attn_v.weight": T_F16,
+                "attn_output.weight": T_Q3_K, "ffn_gate.weight": T_BF16, "ffn_up.weight": T_Q6_K,
+                "ffn_down.weight": T_F32, emb: T_Q5_K})):
+        blob, _ = build(np.random.default_rng(a.seed + 3), template, shape=big, mtypes=types)
+        open(os.path.join(a.out, name), "wb").write(blob)
+        files[kind].append(name)
     bad["bad-mixed"] = (dict(shape=big, mtypes=dict({p: T_Q4_K for p in proj}, **{"blk.1.attn_k.weight": T_Q6_K})),
                         "error: GGUF tensors that the engine runs as one matrix (attn_q with attn_k, ffn_gate "
                         "with ffn_up) have different types")
@@ -373,6 +447,27 @@ def main():
     for name, kw in (("synth-q1.gguf", {}), ("synth-q2-f32ab.gguf", dict(ab=T_F32))):
         open(os.path.join(a.out, name), "wb").write(build35(np.random.default_rng(a.seed + 2), template35, **kw))
         files["good"].append(name)
+    # Qwen3.5 with other types, dim 256 (every matrix becomes Q8_0, Q4_K too; ssm_alpha / ssm_beta become
+    # floats of the file's values):
+    #   q3  as a Q4_K_M file: Q4_K, attn_v / ffn_down / ssm_out of layers 0 and 1 and the embedding Q6_K
+    #   q4  as a Q5_K_M file: Q5_K, the same tensors Q6_K, ssm_alpha / ssm_beta F16
+    #   q5  one type per tensor kind: Q3_K, Q2_K, F16, BF16, F32, Q5_K, Q6_K, Q4_K
+    big35 = dict(shape=(256, 512, 4, 2, 1, 128), rot=32)
+    proj35 = proj + ("attn_qkv.weight", "attn_gate.weight", "ssm_out.weight")
+    more = {emb: T_Q6_K, "blk.0.ffn_down.weight": T_Q6_K, "blk.1.ffn_down.weight": T_Q6_K,
+            "blk.1.attn_v.weight": T_Q6_K, "blk.0.ssm_out.weight": T_Q6_K}
+    for name, kw in (
+            ("synth-q3-q4km.gguf", dict(ab=T_Q4_K, mtypes=dict({p: T_Q4_K for p in proj35}, **more))),
+            ("synth-q4-q5km.gguf", dict(ab=T_F16, mtypes=dict({p: T_Q5_K for p in proj35}, **more))),
+            ("synth-q5-all.gguf", dict(ab=T_Q3_K, mtypes={
+                "attn_q.weight": T_Q3_K, "attn_k.weight": T_Q2_K, "attn_v.weight": T_F16,
+                "attn_output.weight": T_BF16, "ffn_gate.weight": T_F32, "ffn_up.weight": T_Q5_K,
+                "ffn_down.weight": T_Q6_K, "attn_qkv.weight": T_Q4_K, "attn_gate.weight": T_Q2_K,
+                "ssm_out.weight": T_Q3_K, "blk.2.ssm_alpha.weight": T_Q6_K, "blk.2.ssm_beta.weight": T_Q2_K,
+                "blk.0.ssm_alpha.weight": T_BF16, "blk.0.ssm_beta.weight": T_Q5_K, emb: T_Q4_K}))):
+        open(os.path.join(a.out, name), "wb").write(
+            build35(np.random.default_rng(a.seed + 4), template35, **dict(big35, **kw)))
+        files["conv"].append(name)
     bad35 = {
         "bad35-template": (dict(template=template), "error: the chat template in the GGUF file is not a known Qwen template"),
         "bad35-nokey": (dict(drop_key="qwen35.block_count"), K + "qwen35.block_count is missing or has an unexpected type"),
@@ -399,7 +494,7 @@ def main():
     open(os.path.join(a.out, "bad-cut-data.gguf"), "wb").write(good[:len(good) - 4096])
     files["bad"]["bad-cut-data.gguf"] = "error: a tensor in the model header lies outside the file"
     json.dump(files, open(os.path.join(a.out, "gguf.json"), "w"), indent=1)
-    print("wrote %d files to %s (synth-g1.gguf: %d bytes)" % (2 + len(bad) + 6, a.out, len(good)))
+    print("wrote %d files to %s (synth-g1.gguf: %d bytes)" % (2 + len(bad) + 17, a.out, len(good)))
 
 
 if __name__ == "__main__":

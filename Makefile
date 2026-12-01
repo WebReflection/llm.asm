@@ -1722,14 +1722,19 @@ test-baremetal-models-a64: $(BM_BUILD)/asmllm-fast/BOOTAA64.EFI $(A64_FAST_TARGE
 # the .asmbin scripts/gguf_to_asmbin.py makes of it (exact build, fast build
 # with every kernel), and to refuse the broken ones with their one line.
 #   make test-gguf-a64
+#   make test-gguf-quant     the script's conversions against the gguf package and export_weights.py
+#                            (python3 + numpy only; part of test-gguf-a64)
 #   make test-gguf-real-a64 GGUF=x.gguf [GGUF_ASMBIN=export.asmbin]   a real file (slow under emulation)
 GGUF_DIR ?= $(BUILD)/gguf
-.PHONY: test-gguf-a64 test-gguf-real-a64
+.PHONY: test-gguf-a64 test-gguf-real-a64 test-gguf-quant
 $(GGUF_DIR)/gguf.json: $(A64_DIR)/tests/gen_gguf.py $(A64_DIR)/tests/qwen3_chat_template.jinja \
                        $(A64_DIR)/tests/qwen35_chat_template.jinja
 	$(PYTHON) $(A64_DIR)/tests/gen_gguf.py --out $(GGUF_DIR)
 
-test-gguf-a64: $(A64_EXACT_TARGET) $(A64_FAST_TARGET) $(GGUF_DIR)/gguf.json
+test-gguf-quant:
+	$(PYTHON) $(A64_DIR)/tests/gguf_quant_test.py
+
+test-gguf-a64: $(A64_EXACT_TARGET) $(A64_FAST_TARGET) $(GGUF_DIR)/gguf.json test-gguf-quant
 	$(PYTHON) $(A64_DIR)/tests/gguf_test.py --dir $(GGUF_DIR) --run "$(A64_RUN)" \
 		--bin exact=$(A64_EXACT_TARGET) --bin fast=$(A64_FAST_TARGET)
 
