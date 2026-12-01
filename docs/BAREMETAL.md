@@ -1210,8 +1210,11 @@ below; the rows above were run again with it):
 - Sustained load, long uptimes, many clients. Requests are answered one at a
   time; a request behind a long one waits without being told; at most 8
   connections are open at once; one request per connection.
-- No TLS. The bearer token crosses the network in clear text; put the
-  instance behind a load balancer or in a private subnet.
+- No TLS. The image's HTTP server is not the Go server of `server/`, and
+  the bearer token crosses the network in clear text. Keep the instance in
+  a private network and put the cloud's load balancer in front for anything
+  external. The Linux and container builds can terminate TLS themselves
+  (`-tls-cert`, `-tls-key`, [server/README.md](../server/README.md#tls)).
 - TCP has no congestion control, no out-of-order reassembly and no window
   scaling; packet loss and reordering are untested beyond what the EC2 runs
   met. DHCP renewal has not been observed (it comes at half the lease).

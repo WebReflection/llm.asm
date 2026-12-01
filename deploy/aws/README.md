@@ -58,6 +58,13 @@ copy: [docker/README.md](../../docker/README.md#memory)), plus up to about
 - Target group: target type `ip`, protocol HTTP, port 8080, health check path
   `/readyz`, matcher 200, deregistration delay at least `SHUTDOWN_TIMEOUT`
   (e.g. 30 s), so draining tasks finish their requests.
+- The templates use plain HTTP between the ALB and the task, with TLS ending
+  at the ALB. For TLS up to the task, give the container `TLS_CERT` and
+  `TLS_KEY` with the files mounted
+  ([server/README.md](../../server/README.md#tls)) and set the target group
+  and its health check to HTTPS; the container health check needs no change.
+  `TLS_CLIENT_CA` does not fit behind an ALB, which presents no client
+  certificate to its targets.
 - ALB idle timeout above the longest gap a client sees: a non-streaming
   request returns only when generation ends, so set it to `REQUEST_TIMEOUT`
   (e.g. 300 s) or use `"stream": true`.

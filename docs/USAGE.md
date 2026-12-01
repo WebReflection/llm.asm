@@ -158,6 +158,8 @@ make server
 build/server/server -engine build/asm-llm -model models/qwen3-0.6b-q8_0.asmbin
 ```
 
+The server can terminate TLS itself: `-tls-cert` and `-tls-key` (`TLS_CERT`, `TLS_KEY`) switch it to HTTPS (TLS 1.2 or later, HTTP/1.1 and HTTP/2), and `-tls-client-ca` (`TLS_CLIENT_CA`) requires client certificates. Renewed certificate files are picked up without a restart. Without these it serves plain HTTP. Details: [server/README.md](../server/README.md#tls). The bare-metal image has no TLS ([BAREMETAL.md](BAREMETAL.md#not-tested-and-limits)).
+
 ## Images and AWS
 
 Prebuilt images (linux/amd64 and linux/arm64 under one tag, Qwen3-0.6B Q8_0 weights included):

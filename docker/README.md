@@ -224,6 +224,17 @@ is a flag or an environment variable; the ones most often changed are
 `ENGINE_PATH=/asm-llm` and `MODEL_PATH=/model/model.asmbin`. Full table:
 [server/README.md](../server/README.md#configuration).
 
+HTTPS is off by default. To let the server terminate TLS, mount a
+certificate and key readable by user 65532 and set `TLS_CERT` and `TLS_KEY`
+(optionally `TLS_CLIENT_CA` for client certificates); the port stays 8080
+and the image's health check follows
+([server/README.md](../server/README.md#tls)). Not tested in the images:
+
+```bash
+docker run --rm -p 8443:8080 --read-only --cap-drop ALL -v /etc/asm-llm/tls:/tls:ro \
+    -e TLS_CERT=/tls/tls.crt -e TLS_KEY=/tls/tls.key ghcr.io/jpr5/llm.asm:server-qwen3-0.6b
+```
+
 ```bash
 docker run --rm -p 8080:8080 --read-only --cap-drop ALL \
   --security-opt no-new-privileges --cpus=8 asm-llm:latest-server
