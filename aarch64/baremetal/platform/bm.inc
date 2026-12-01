@@ -250,7 +250,9 @@
 .equ    T_RX_LEN,       72
 .equ    T_TX,           80              // bytes from T_SND_UNA on, T_TX_LEN of them
 .equ    T_TX_LEN,       88
-.equ    T_APP,          96              // 32 bytes for the application
+.equ    T_APP,          96              // 16 bytes for the application
+.equ    T_STALL_NS,     112             // time tcp_send_all has waited for this peer's window
+.equ    T_CLOSED_AT,    120             // when the application closed it (ns), 0 = not yet
 .equ    T_SIZE,         128
 .equ    TS_FREE,        0
 .equ    TS_SYN_RCVD,    1

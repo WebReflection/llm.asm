@@ -1243,6 +1243,17 @@ below; the rows above were run again with it):
 - Sustained load, long uptimes, many clients. Requests are answered one at a
   time; a request behind a long one waits without being told; at most 8
   connections are open at once; one request per connection.
+- Time limits on a connection, so that one client cannot hold the image
+  (`platform/http.s`, `platform/tcp.s`): a request has 30 s from the moment
+  the server first looks at its connection to arrive completely, however
+  it trickles in; a client that leaves the 64 kB send buffer full for 10 s
+  in all (everything else waits while an answer is being sent) is reset;
+  a connection the server has closed is given up 10 s later if the peer
+  has not taken what was queued, or after 5 s of silence. What they do not
+  prevent: eight connections opened again every 30 s, or a flood of SYNs,
+  still fill the table of eight records (there are no SYN cookies); keep
+  the port reachable only from the load balancer
+  ([SECURITY.md](SECURITY.md)).
 - No TLS. The image's HTTP server is not the Go server of `server/`, and
   the bearer token crosses the network in clear text. Keep the instance in
   a private network and put the cloud's load balancer in front for anything

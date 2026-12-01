@@ -8,6 +8,12 @@ script is the whole network). Cases:
                is required while serving everyone, and the power routes must
                stay closed (own boot)
   path_log     control characters in the request path never reach the console
+  slowloris    a request sent a byte at a time is dropped at the read deadline
+               and does not keep its connection record
+  slow_reader  a client that takes its answer a byte at a time is dropped;
+               other requests are answered again afterwards
+  linger       a closed connection whose peer acknowledges a byte at a time
+               gives its record back
   malformed    truncated and inconsistent Ethernet / ARP / IPv4 / TCP headers,
                options that run past the header, fragments, bad lengths
   http         malformed request lines, headers, lengths and JSON bodies
@@ -121,10 +127,114 @@ def case_path_log(t, m):
     t.healthy("path_log")
 
 
+def case_slowloris(t, m):
+    """One byte every 3 s keeps the peer 'seen'; the request must still end at the deadline."""
+    conns = []
+    for _ in range(8):                              # every connection record
+        c = Conn(t.net, t.port())
+        if not c.open():
+            t.check(False, "slowloris: connection opened")
+            return
+        c.write(b"GET /healthz HTTP/1.1\r\n")
+        conns.append(c)
+    t0 = time.time()
+    dropped = None
+    text = b"X-Pad: " + b"a" * 200
+    i = 0
+    while time.time() - t0 < 50:
+        for c in conns:
+            c.write(text[i % len(text):i % len(text) + 1])
+        i += 1
+        end = time.time() + 3
+        while time.time() < end:
+            for c in conns:
+                s = t.net.recv(c.port, 0.05)
+                if s and s.flags & RST:
+                    c.reset = True
+        if all(c.reset for c in conns):
+            dropped = time.time() - t0
+            break
+    t.check(dropped is not None and dropped < 45,
+            "8 trickling connections are reset at the read deadline (%s)" %
+            ("%.0f s" % dropped if dropped else "still open after 50 s"))
+    for c in conns:
+        if not c.reset:
+            c.rst()
+    time.sleep(0.2)
+    t.net.drain()
+    t.healthy("slowloris", limit=1.0)
 
 
+def big_request(n):
+    text = ("line of the big message. " * (n // 25 + 1))[:n]
+    return post_raw(json.dumps({"messages": [{"role": "user", "content": text}], "max_tokens": 32768}).encode())
 
 
+def case_slow_reader(t, m):
+    """The answer is taken one byte per probe; the image may not wait for ever."""
+    c = Conn(t.net, t.port())
+    if not c.open():
+        return t.check(False, "slow_reader: connection opened")
+    if not send_all(t.net, c, big_request(150000)):
+        return t.check(False, "slow_reader: request sent")
+    t0 = time.time()
+    got = 0
+    while time.time() - t0 < 60 and not c.reset:
+        s = t.net.recv(c.port, 0.5)
+        if s is None:
+            continue
+        if s.flags & RST:
+            c.reset = True
+            break
+        if s.seq == c.rcv and s.data:               # take one byte, close the window
+            c.rcv = (c.rcv + 1) & 0xFFFFFFFF
+            got += 1
+        t.net.send(c.port, c.snd, c.rcv, ACK, win=0)
+    dt = time.time() - t0
+    t.check(c.reset and dt < 40, "a reader taking one byte per probe is reset (%s, %d bytes taken)" %
+            ("%.0f s" % dt if c.reset else "not within 60 s", got))
+    dt, body = get(t.net, t.port(), timeout=2.0)    # before we let go of it ourselves
+    t.check(body == b"ok\n", "another request is answered by then (%s)" % ("%.3f s" % dt if body else "no answer in 2 s"))
+    if not c.reset:
+        c.rst()
+    time.sleep(0.2)
+    t.net.drain()
+    t.healthy("slow_reader", limit=1.0)
+
+
+def case_linger(t, m):
+    """After the image's close: acknowledge one byte per retransmission, for ever."""
+    held = []
+    for _ in range(8):
+        c = Conn(t.net, t.port())
+        if not c.open():
+            return t.check(False, "linger: connection opened")
+        c.write(tcp_test.request("/v1/internal/boot"))
+        held.append(c)
+    t0 = time.time()
+    while time.time() - t0 < 40 and not all(c.reset for c in held):
+        for c in held:
+            if c.reset:
+                continue
+            s = t.net.recv(c.port, 0.05)
+            if s is None:
+                continue
+            if s.flags & RST:
+                c.reset = True
+            elif s.seq == c.rcv and s.data:
+                c.rcv = (c.rcv + 1) & 0xFFFFFFFF
+                t.net.send(c.port, c.snd, c.rcv, ACK, win=0)
+            else:
+                t.net.send(c.port, c.snd, c.rcv, ACK, win=0)
+    dt = time.time() - t0
+    n = sum(c.reset for c in held)
+    t.check(n == 8 and dt < 30, "8 closed connections with a trickling peer are given up (%d of 8 after %.0f s)" % (n, dt))
+    for c in held:
+        if not c.reset:
+            c.rst()
+    time.sleep(0.2)
+    t.net.drain()
+    t.healthy("linger", limit=1.0)
 
 
 def case_malformed(t, m):
@@ -426,7 +536,9 @@ def token_empty(args):
     return t.fails
 
 
-CASES = [("path_log", case_path_log), ("malformed", case_malformed), ("http", case_http), ("fuzz", case_fuzz)]
+CASES = [("path_log", case_path_log), ("malformed", case_malformed), ("http", case_http),
+         ("slowloris", case_slowloris), ("slow_reader", case_slow_reader), ("linger", case_linger),
+         ("fuzz", case_fuzz)]
 
 
 def main():

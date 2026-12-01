@@ -23,6 +23,7 @@
 
         .equ    H_STATE,        T_APP + 0       // 1 = "100 Continue" sent, 2 = waits
                                                 // for the power event
+        .equ    H_START,        T_APP + 8       // when this connection was first looked at (ns)
         .equ    MAX_WAITERS,    2
         .equ    HDR_MAX,        16384
         .equ    READ_TIMEOUT_S, 30
@@ -177,6 +178,10 @@ http_conn:
         b.ne    1f
         tbnz    w9, #0, .Lhc_close              // a waiter that went away
         b       .Lhc_ret
+1:      ldr     x9, [x19, #H_START]             // the request has READ_TIMEOUT_S from the
+        cbnz    x9, 1f                          // first look, however slowly it trickles in
+        bl      plat_clock_ns
+        str     x0, [x19, #H_START]
 1:      ldr     x20, [x19, #T_RX]
         ldr     x21, [x19, #T_RX_LEN]
         // end of the header block
@@ -298,7 +303,7 @@ http_conn:
         ldr     w9, [x19, #T_FLAGS]
         tbnz    w9, #0, .Lhc_close              // peer closed before finishing
         bl      plat_clock_ns
-        ldr     x9, [x19, #T_SEEN_AT]
+        ldr     x9, [x19, #H_START]
         sub     x0, x0, x9
         ldr     x9, =READ_TIMEOUT_S * 1000000000
         cmp     x0, x9

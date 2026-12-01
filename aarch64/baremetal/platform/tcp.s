@@ -31,6 +31,8 @@
         .equ    LATE_SYN,       0x100000        // a SYN this far or less behind T_RCV_NXT is a copy of the first
         .equ    LINGER_NS,      1000000000      // a closed connection silent this long gives way to a new SYN
         .equ    IP_TCP_HDR,     40              // segment size = g_nic_mtu (nic.s) less this
+        .equ    SEND_STALL_NS,  10000000000     // tcp_send_all waits this long in all for one peer's window
+        .equ    CLOSE_MAX_NS,   10000000000     // a closed connection has this long to take what is queued
 
         .text
         .global tcp_init, tcp_input, tcp_timers, tcp_write, tcp_send_all
@@ -687,8 +689,14 @@ tcp_timers:
         tbz     w23, #5, 3f                     // (the application times out its own waits)
         ldr     x10, =5000000000                // closed by us, peer silent for 5 s
         cmp     x9, x10
+        b.hs    2f
+        ldr     x9, [x19, #T_CLOSED_AT]         // or still not done CLOSE_MAX_NS after the
+        cbz     x9, 3f                          // close, however often it acknowledges
+        sub     x9, x20, x9
+        ldr     x10, =CLOSE_MAX_NS
+        cmp     x9, x10
         b.lo    3f
-        NSTAT   NS_TCP_GIVEN_UP
+2:      NSTAT   NS_TCP_GIVEN_UP
         mov     x0, x19
         bl      tcp_reset
         b       .Ltt_next
@@ -792,9 +800,19 @@ tcp_close:
         mov     w10, #(TF_FIN_QUEUED | TF_APP_DONE)
         orr     w9, w9, w10
         str     w9, [x0, #T_FLAGS]
-        tbz     w9, #4, tcp_flush
+        tbz     w9, #4, 1f
         str     wzr, [x0, #T_STATE]             // already dead: free it now
         ret
+1:      stp     x29, x30, [sp, #-32]!
+        mov     x29, sp
+        str     x19, [sp, #16]
+        mov     x19, x0
+        bl      plat_clock_ns
+        str     x0, [x19, #T_CLOSED_AT]
+        mov     x0, x19
+        ldr     x19, [sp, #16]
+        ldp     x29, x30, [sp], #32
+        b       tcp_flush
         .size tcp_close, . - tcp_close
 
 // tcp_write(x0 = tcb, x1 = data, x2 = length) -> x0 = bytes queued (maybe 0)
@@ -827,16 +845,18 @@ tcp_write:
 
 // tcp_send_all(x0 = tcb, x1 = data, x2 = length) -> x0 = 0, or 1 if the
 // connection died or a stop request is overdue (power.s). Polls the network
-// while the send buffer is full.
+// while the send buffer is full; a peer that has kept it full for
+// SEND_STALL_NS in all is reset.
         .type tcp_send_all, %function
 tcp_send_all:
         stp     x29, x30, [sp, #-48]!
         mov     x29, sp
         stp     x19, x20, [sp, #16]
-        str     x21, [sp, #32]
+        stp     x21, x22, [sp, #32]
         mov     x19, x0
         mov     x20, x1
         mov     x21, x2
+        mov     x22, #0                         // time of the last look while waiting
 1:      ldr     w9, [x19, #T_FLAGS]
         tbnz    w9, #4, 8f
         cbz     x21, 7f
@@ -847,6 +867,23 @@ tcp_send_all:
         add     x20, x20, x0
         sub     x21, x21, x0
         cbz     x21, 7f
+        // The send buffer is full and everything else waits with us. A peer
+        // gets SEND_STALL_NS of that over the life of its connection, however
+        // it spends them (a window it opens a byte at a time counts too).
+        bl      plat_clock_ns
+        cbz     x22, 2f
+        sub     x9, x0, x22
+        ldr     x10, [x19, #T_STALL_NS]
+        add     x10, x10, x9
+        str     x10, [x19, #T_STALL_NS]
+        ldr     x11, =SEND_STALL_NS
+        cmp     x10, x11
+        b.lo    2f
+        NSTAT   NS_TCP_GIVEN_UP
+        mov     x0, x19
+        bl      tcp_reset
+        b       8f
+2:      mov     x22, x0
         bl      net_poll
         bl      power_late                      // stopping and the client stalls
         cbz     x0, 1b
@@ -855,10 +892,11 @@ tcp_send_all:
         b       9f
 8:      mov     x0, #1
 9:      ldp     x19, x20, [sp, #16]
-        ldr     x21, [sp, #32]
+        ldp     x21, x22, [sp, #32]
         ldp     x29, x30, [sp], #48
         ret
         .size tcp_send_all, . - tcp_send_all
+        .ltorg
 
         .bss
         .balign 16
