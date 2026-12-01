@@ -20,11 +20,13 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"runtime"
 	"strconv"
@@ -280,5 +282,154 @@ func TestIntegrationEngine(t *testing.T) {
 	}
 	if resp, m = post(t, ts, `{"messages":[{"role":"user","content":"Hello!"}],"max_tokens":3}`); resp.StatusCode != 200 {
 		t.Fatalf("after restart: %d %v", resp.StatusCode, m)
+	}
+}
+
+// promptTokens: how many tokens the engine makes of the segments (one
+// generated token is asked for and ignored).
+func promptTokens(t *testing.T, sup *Supervisor, segs []Segment) int {
+	t.Helper()
+	if len(segs) == 0 {
+		return 0
+	}
+	d, err := sup.Generate(context.Background(), &GenRequest{Segments: segs, MaxTokens: 0, TopP: 1, Reset: true},
+		func(uint32, []byte) error { return nil })
+	if err != nil {
+		t.Fatalf("counting prompt tokens: %v", err)
+	}
+	return int(d.NPrompt)
+}
+
+func TestIntegrationDecide(t *testing.T) {
+	e := integrationEnv(t)
+	sup, srv, ts := startReal(t, e, 512)
+
+	// passes the engine should need: every prompt token once, and one more
+	// for every option token after the first
+	passes := func(req *decideRequest, ds []any) int {
+		p, ae := srv.parseDecide(req)
+		if ae != nil {
+			t.Fatalf("parseDecide: %v", ae)
+		}
+		n := promptTokens(t, sup, p.score.Prefix)
+		for i, g := range p.score.Groups {
+			n += promptTokens(t, sup, g.Own)
+			for _, v := range ds[i].(map[string]any)["tokens"].(map[string]any) {
+				n += int(v.(float64)) - 1
+			}
+		}
+		return n
+	}
+	sum := func(d any) float64 {
+		var s float64
+		for _, v := range d.(map[string]any)["probabilities"].(map[string]any) {
+			s += v.(float64)
+		}
+		return s
+	}
+	input := "The package arrived two weeks late and the box was crushed."
+	spam := decideQuestion{ID: "late", Prompt: "Is the customer complaining about a delay?", Type: "bool"}
+	mood := decideQuestion{ID: "mood", Prompt: "What is the sentiment?", Options: []string{"positive", "negative", "neutral"}}
+	long := decideQuestion{ID: "long", Prompt: "Pick one.", Options: []string{"a refund is due", "no refund is due"}}
+
+	one := func(q decideQuestion) (map[string]any, map[string]any) {
+		body, _ := json.Marshal(map[string]any{"input": input, "questions": []decideQuestion{q}})
+		resp, m := postDecide(t, ts, string(body))
+		if resp.StatusCode != 200 {
+			t.Fatalf("decide %s: %d %v", q.ID, resp.StatusCode, m)
+		}
+		ds := m["decisions"].([]any)
+		if math.Abs(sum(ds[0])-1) > 1e-9 {
+			t.Fatalf("decide %s: probabilities sum to %v", q.ID, sum(ds[0]))
+		}
+		want := passes(&decideRequest{Input: &input, Questions: []decideQuestion{q}}, ds)
+		if got := int(m["usage"].(map[string]any)["forward_passes"].(float64)); got != want {
+			t.Fatalf("decide %s: %d forward passes, expected %d", q.ID, got, want)
+		}
+		return m, ds[0].(map[string]any)
+	}
+	_, dSpam := one(spam)
+	_, dMood := one(mood)
+	_, dLong := one(long)
+	multi := false
+	for _, v := range dLong["tokens"].(map[string]any) {
+		multi = multi || v.(float64) > 1
+	}
+	if !multi {
+		t.Fatalf("the long options are single tokens: %v", dLong["tokens"])
+	}
+
+	// the three questions in one request: the same log-probabilities bit for
+	// bit (same tokens at the same positions), with the input run once
+	qs := []decideQuestion{spam, mood, long}
+	body, _ := json.Marshal(map[string]any{"input": input, "questions": qs})
+	resp, m := postDecide(t, ts, string(body))
+	if resp.StatusCode != 200 {
+		t.Fatalf("decide x3: %d %v", resp.StatusCode, m)
+	}
+	ds := m["decisions"].([]any)
+	for i, single := range []map[string]any{dSpam, dMood, dLong} {
+		d := ds[i].(map[string]any)
+		if !reflect.DeepEqual(d["logprobs"], single["logprobs"]) || d["choice"] != single["choice"] || d["id"] != qs[i].ID {
+			t.Fatalf("question %s: alone %v, with others %v", qs[i].ID, single["logprobs"], d["logprobs"])
+		}
+	}
+	want := passes(&decideRequest{Input: &input, Questions: qs}, ds)
+	if got := int(m["usage"].(map[string]any)["forward_passes"].(float64)); got != want {
+		t.Fatalf("decide x3: %d forward passes, expected %d", got, want)
+	}
+
+	// a chat completion right after a decide starts from an empty context
+	wantText, _, _ := e.cli(t, "-p", "Hello!", "-n", "8")
+	_, cm := post(t, ts, `{"messages":[{"role":"user","content":"Hello!"}],"max_tokens":8}`)
+	if got, _ := chatContent(t, cm); got != validUTF8([]byte(wantText)) {
+		t.Fatalf("chat after decide %q\nCLI               %q", got, wantText)
+	}
+
+	// logprobs: same text, one entry per token, the greedy token first in its top list
+	_, lm := post(t, ts, `{"messages":[{"role":"user","content":"Hello!"}],"max_tokens":8,"logprobs":true,"top_logprobs":3}`)
+	got, _ := chatContent(t, lm)
+	entries := chatLogprobs(t, lm)
+	if got != validUTF8([]byte(wantText)) || len(entries) != int(lm["usage"].(map[string]any)["completion_tokens"].(float64)) {
+		t.Fatalf("logprobs: content %q, %d entries", got, len(entries))
+	}
+	var raw []byte
+	for i, en := range entries {
+		x := en.(map[string]any)
+		top := x["top_logprobs"].([]any)
+		lp := x["logprob"].(float64)
+		if len(top) != 3 || lp > 0 || !reflect.DeepEqual(top[0].(map[string]any)["bytes"], x["bytes"]) ||
+			top[0].(map[string]any)["logprob"] != lp || top[1].(map[string]any)["logprob"].(float64) > lp {
+			t.Fatalf("logprobs entry %d: %v", i, x)
+		}
+		for _, b := range x["bytes"].([]any) {
+			raw = append(raw, byte(b.(float64)))
+		}
+	}
+	if string(raw) != wantText {
+		t.Fatalf("logprobs bytes %q, CLI %q", raw, wantText)
+	}
+
+	// logit_bias: +100 on one token id makes it every token
+	_, bm := post(t, ts, `{"messages":[{"role":"user","content":"Hello!"}],"max_tokens":4,"logprobs":true,"logit_bias":{"4242":100}}`)
+	be := chatLogprobs(t, bm)
+	if len(be) != 4 {
+		t.Fatalf("logit_bias: %d tokens: %v", len(be), bm)
+	}
+	for _, en := range be {
+		x := en.(map[string]any)
+		if !reflect.DeepEqual(x["bytes"], be[0].(map[string]any)["bytes"]) || x["logprob"].(float64) < -0.01 {
+			t.Fatalf("logit_bias: %v", be)
+		}
+	}
+
+	// an input longer than the context
+	big := strings.Repeat("abc ", 400)
+	body, _ = json.Marshal(map[string]any{"input": big, "questions": []decideQuestion{spam}})
+	if resp, m = postDecide(t, ts, string(body)); resp.StatusCode != 400 || errCode(m) != "context_length_exceeded" {
+		t.Fatalf("long input: %d %v", resp.StatusCode, m)
+	}
+	if sup.Restarts() != 0 {
+		t.Fatalf("engine restarted %d times", sup.Restarts())
 	}
 }
