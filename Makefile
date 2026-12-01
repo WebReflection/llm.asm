@@ -1769,8 +1769,11 @@ test-baremetal-echo-a64: $(BM_BUILD)/echo/BOOTAA64.EFI
 
 # TCP against a peer driven by hand (tests/tcp_test.py): lost and repeated
 # segments, port scans, abandoned handshakes, port reuse, resets, bursts
-test-baremetal-tcp-a64: $(BM_BUILD)/echo/BOOTAA64.EFI
+# and, with the real engine at work on an answer, connections opened meanwhile
+test-baremetal-tcp-a64: $(BM_BUILD)/echo/BOOTAA64.EFI $(BM_BUILD)/asmllm-fast/BOOTAA64.EFI $(WORKER_DEP)
 	$(PYTHON) $(BM_DIR)/tests/tcp_test.py --efi $(BM_BUILD)/echo/BOOTAA64.EFI
+	$(PYTHON) $(BM_DIR)/tests/tcp_test.py --efi $(BM_BUILD)/asmllm-fast/BOOTAA64.EFI \
+		--model $(firstword $(BM_TEST_MODELS)) busy
 
 # the stop request (power button over QMP, HTTP route) on the GED and PL061 machines
 test-baremetal-power-a64: $(BM_BUILD)/echo/BOOTAA64.EFI $(BM_BUILD)/asmllm-fast/BOOTAA64.EFI test-power-scan-a64

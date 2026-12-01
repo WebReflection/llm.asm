@@ -484,9 +484,50 @@ def case_burst(t):
     t.healthy("burst")
 
 
+def case_busy(t):
+    """While the engine answers one request: SYNs are answered, the next
+    request waits its turn, and the card is looked at all the while."""
+    body = json.dumps({"messages": [{"role": "user", "content": "word " * 12}], "max_tokens": 400}).encode()
+    a = Conn(t.net, t.port())
+    a.open()
+    a.write(b"POST /v1/chat/completions HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\n"
+            b"Content-Length: %d\r\n\r\n" % len(body) + body)
+    t0 = time.time()
+    worst, n = 0, 0
+    others = []
+    while time.time() - t0 < 60 and not a.fin:
+        a.pump(0.05)
+        if a.fin or len(others) >= 6:
+            continue
+        c = Conn(t.net, t.port())
+        t1 = time.time()
+        c.syn()
+        if not c.synack(3.0):
+            return t.check(False, "SYN during the answer: no SYN-ACK in 3 s")
+        worst = max(worst, time.time() - t1)
+        c.ack()
+        c.write(request())
+        others.append(c)
+    took = time.time() - t0
+    a.close()
+    ok = a.fin and b" 200 " in a.data[:16]
+    for c in others:
+        c.pump(3.0)
+        ok = ok and c.fin and c.data.endswith(b"ok\n")
+        c.close()
+    if not ok:
+        print("     answer: %r" % a.data[:300])
+    t.check(ok and others, "chat answer in %.1f s; %d connections opened meanwhile (slowest SYN-ACK %.3f s) answered after it"
+            % (took, len(others), worst))
+    n = counters(t.net, t.port())
+    t.check(n and n["poll_gap_max_ms"] < 1000, "longest time the card went unpolled: %s ms" % (n and n["poll_gap_max_ms"]))
+    t.healthy("busy engine")
+
+
 CASES = [("arp", case_arp), ("plain", case_plain), ("synack-lost", case_synack_lost),
          ("syn-twice", case_syn_twice), ("scan", case_scan), ("half-open", case_half_open),
-         ("reuse", case_reuse), ("client-resets", case_client_resets), ("burst", case_burst)]
+         ("reuse", case_reuse), ("client-resets", case_client_resets), ("burst", case_burst),
+         ("busy", case_busy)]
 
 
 def main():
@@ -496,11 +537,13 @@ def main():
     ap.add_argument("--mem", default="1G")
     ap.add_argument("--smp", type=int, default=1)
     ap.add_argument("--timeout", type=int, default=180)
+    ap.add_argument("--model", help=".asmbin for an image with the real engine (the busy case needs it)")
     ap.add_argument("--keep-going", action="store_true", help="run the remaining cases after a failure")
     ap.add_argument("cases", nargs="*", help="default: all (%s)" % " ".join(n for n, _ in CASES))
     args = ap.parse_args()
     net = Net()
-    m = bm_test.Machine(args, CFG, args.smp, None, "virt",
+    cfg = CFG.replace("model=LLM.CFG", "model=model.bin\nthreads=1") if args.model else CFG
+    m = bm_test.Machine(args, cfg, args.smp, args.model, "virt",
                         netdev="socket,id=n0,udp=127.0.0.1:%d,localaddr=127.0.0.1:%d" % (net.port, net.qemu_port))
     t = T(net)
     try:
@@ -509,6 +552,8 @@ def main():
             sys.exit("FAIL: no ARP answer from the image")
         for name, fn in CASES:
             if args.cases and name not in args.cases:
+                continue
+            if fn is case_busy and not args.model:
                 continue
             print("-- %s" % name, flush=True)
             before = t.fails
