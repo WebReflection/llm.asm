@@ -1,0 +1,23 @@
+macos-arm64 — native Apple Silicon port of llm.asm Phase 01
+=========================================================
+
+The AArch64 kernels and engine logic in macos-arm64/vendor/aarch64/ are
+vendored, unmodified, from the MIT-licensed AArch64 port:
+
+    https://github.com/jpr5/llm.asm        (aarch64/)
+    Copyright (c) 2026 Alexey Fateev (alesha-pro) and contributors
+    MIT License — see vendor/aarch64/LICENSE
+
+That port is itself a port of the upstream x86-64 project:
+
+    https://github.com/alesha-pro/llm.asm
+    Copyright (c) 2026 Alexey Fateev (alesha-pro)
+    MIT License — see ../LICENSE
+
+macos-arm64/tools/prepare.py only translates the vendored GNU-as source from
+ELF to Mach-O syntax and patches the platform seams; the macOS platform layer
+is macos-arm64/src/{syscalls_darwin,threads_pthread}.s.  No kernel, tokenizer,
+loader or transformer arithmetic was rewritten.
+
+Vendored files: 18,010 lines of A64 assembly (math, matmul, tokenizer,
+transformer, loader, GGUF, Q4/Q8 kernels).

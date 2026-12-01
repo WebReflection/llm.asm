@@ -1,0 +1,2520 @@
+// ============================================================================
+// main.s -- AArch64 port of 01-qwen3-inference/main.asm (FAST_Q8=1).
+// Pure A64 Linux ELF entrypoint (_start), CLI and generation loop.
+//
+// Zero libc, zero libm, zero dynamic libraries. Same CLI flags, same --chat
+// REPL and byte-identical stdout/stderr as the x86 binary, except:
+//   - the usage banner names the architecture ("pure AArch64 NEON");
+//   - a startup CPU feature check (AT_HWCAP: ASIMDDP + ATOMICS) that prints
+//     msg_err_cpu and exits 4 on CPUs lacking dotprod or LSE.
+//   - default -t (no -t, or -t 0): x86's auto rule, min(32, max(1, U - 1))
+//     with U = usable CPUs (affinity mask and cgroup CPU quota,
+//     tp_default_threads), computed before tp_init for the kernel choice.
+//     --cpus <n> (replaces U),
+//     --cgroup-root <dir> (quota files under dir instead of /sys/fs/cgroup)
+//     and --proc-cgroup <file> (instead of /proc/self/cgroup) are test hooks.
+//   - fast default build only: --kernel <name> forces a Q8 kernel,
+//     --q4-kernel <name> the kernel for Q4_0 / Q4_K matrices, and the
+//     decode statistics line ends with ", kernel=<name>" (q8sel.inc), plus
+//     ", q4=<name>" when the model holds Q4 tensors; other
+//     builds reject --kernel and print no kernel name. --midr <hex> replaces
+//     the MIDR_EL1 value read from sysfs (test hook for the selection table).
+//     --numa-interleave=0|1 turns the interleaved placement of the weights
+//     off / on (default: on when more than one NUMA node is online and
+//     -t >= 3, Q8_NUMA_MIN_THREADS in q8sel.inc; --numa-online
+//     <list> replaces the sysfs node list, a test hook).
+//   - --no-pretok / --pretok: do not / do cut text into the pieces of the
+//     reference tokenizer's pre-tokenizer before BPE (pretok.s). Default: on,
+//     in both builds and in the x86 engine (shared/pretok.asm).
+//     None of these options is in the usage text (the usage cases compare it).
+// ============================================================================
+
+        .arch   armv8.2-a+dotprod
+        .include "constants.inc"
+
+        // AT_HWCAP (include/uapi/linux/auxvec.h) and the arm64 bits we need
+        // (arch/arm64/include/uapi/asm/hwcap.h: HWCAP_ATOMICS = 1 << 8,
+        //  HWCAP_ASIMDDP = 1 << 20).
+        .equ    AT_NULL,        0
+        .equ    AT_HWCAP,       16
+        .equ    AT_HWCAP2,      26              // include/uapi/linux/auxvec.h
+        .equ    HWCAP_ATOMICS_BIT, 8
+        .equ    HWCAP_ASIMDDP_BIT, 20
+        .equ    EXIT_CPU,       4
+
+        // ---- Worker mode (--worker): framed protocol on stdin/stdout ----
+        // Specified in aarch64/DESIGN.md, "Worker mode". All integers are
+        // little-endian. Frame = 8-byte header {u32 payload_len, u8 version,
+        // u8 type, u16 reserved = 0} + payload.
+        .equ    SYS_ppoll,      73              // asm-generic
+        .equ    W_VERSION,      1
+        .equ    W_MAX_PAYLOAD,  65536
+        .equ    W_MAX_SEGMENTS, 4096
+        .equ    W_REQ_FIXED,    32              // fixed part of a GENERATE payload
+        .equ    WT_GENERATE,    0x01            // front end -> engine
+        .equ    WT_CANCEL,      0x02
+        .equ    WT_SCORE,       0x03
+        .equ    WT_READY,       0x81            // engine -> front end
+        .equ    WT_TOKEN,       0x82
+        .equ    WT_DONE,        0x83
+        .equ    WT_ERROR,       0x84
+        .equ    WT_SCORED,      0x85
+        .equ    WT_LOGPROBS,    0x86
+        .equ    W_MAX_TOP,      20              // top_logprobs of a GENERATE
+        .equ    W_MAX_BIAS,     1024            // logit bias entries of a GENERATE
+        .equ    W_LP_BYTES,     255             // longest token text in a LOGPROBS frame
+        .equ    W_SCORE_FIXED,  16              // fixed part of a SCORE payload
+        .equ    W_MAX_MARKS,    1024            // GROUP + CAND segments of one SCORE
+        .equ    WF_RESET,       1               // GENERATE flags
+        .equ    WF_THINK,       2
+        .equ    WF_SEED,        4
+        .equ    WF_LOGPROBS,    8
+        .equ    WF_BIAS,        16
+        .equ    SEG_TOKENS,     1               // segment kinds
+        .equ    SEG_TEXT,       2
+        .equ    SEG_CHAT,       3
+        .equ    SEG_GROUP,      4               // SCORE only: a group starts (no data)
+        .equ    SEG_CAND,       5               // SCORE only: a candidate starts (no data)
+        .equ    WS_EOS,         1               // DONE stop reasons
+        .equ    WS_MAX_TOKENS,  2
+        .equ    WS_CTX_FULL,    3
+        .equ    WS_CANCELLED,   4
+        .equ    WS_ERROR,       5
+        .equ    WS_SCORED,      6
+        .equ    WD_CTX_RESET,   1               // DONE flags
+        .equ    WD_KV_DISCARDED, 2
+        .equ    WE_FRAME,       1               // ERROR codes (index into w_err_tab)
+        .equ    WE_VERSION,     2
+        .equ    WE_TOO_LARGE,   3
+        .equ    WE_TYPE,        4
+        .equ    WE_FIELD,       5
+        .equ    WE_SEGMENT,     6
+        .equ    WE_TOKEN,       7
+        .equ    WE_PROMPT_LEN,  8
+        .equ    WE_EMPTY,       9
+        .equ    WE_PROTOCOL,    10
+        .equ    WE_TRUNCATED,   11
+        .equ    WE_NOMEM,       12
+        .equ    EXIT_WORKER,    5               // exit code after a fatal protocol error
+
+        .text
+        .global _start
+
+.macro  ADDR reg, sym
+        adrp    \reg, \sym
+        add     \reg, \reg, :lo12:\sym
+.endm
+
+// x0 = fd, write NUL-terminated string at sym
+.macro  PUTS fd, sym
+        mov     x0, #\fd
+        ADDR    x1, \sym
+        bl      write_cstr
+.endm
+
+// store 64-bit / 32-bit value reg into global sym (x9 scratch)
+.macro  STQ reg, sym
+        adrp    x9, \sym
+        str     \reg, [x9, :lo12:\sym]
+.endm
+.macro  LDQ reg, sym
+        adrp    x9, \sym
+        ldr     \reg, [x9, :lo12:\sym]
+.endm
+
+// if (str_eq(x22, flag) == 0) goto next
+.macro  FLAG sym, next
+        mov     x0, x22
+        ADDR    x1, \sym
+        bl      str_eq
+        cbz     x0, \next
+.endm
+
+// ++idx; if idx >= argc goto usage; x0 = argv[idx]
+.macro  NEXTARG
+        add     x21, x21, #1
+        cmp     x21, x19
+        b.hs    .Lusage
+        ldr     x0, [x20, x21, lsl #3]
+.endm
+
+_start:
+        // Linux AArch64 initial stack: [sp] = argc, [sp+8] = argv[0], ...,
+        // NULL, envp..., NULL, auxv pairs. sp is 16-byte aligned at entry.
+        ldr     x19, [sp]                       // argc
+        add     x20, sp, #8                     // argv
+
+        // ---- CPU feature check: walk past argv and envp to the auxv ----
+        add     x9, x20, x19, lsl #3
+        add     x9, x9, #8                      // envp
+1:
+        ldr     x10, [x9], #8
+        cbnz    x10, 1b                         // x9 -> auxv
+        mov     x11, #0                         // hwcap (0 if absent)
+        mov     x13, #0                         // hwcap2 (0 if absent)
+2:
+        ldp     x10, x12, [x9], #16
+        cbz     x10, 3f                         // AT_NULL
+        cmp     x10, #AT_HWCAP2
+        csel    x13, x12, x13, eq
+        cmp     x10, #AT_HWCAP
+        b.ne    2b
+        mov     x11, x12
+        b       2b
+3:
+        STQ     x13, g_hwcap2
+        tbz     x11, #HWCAP_ASIMDDP_BIT, .Lerr_cpu
+        tbz     x11, #HWCAP_ATOMICS_BIT, .Lerr_cpu
+
+        // ---- default CLI options ----
+        STQ     xzr, opt_model
+        ADDR    x10, def_prompt
+        STQ     x10, opt_prompt
+        mov     x10, #128
+        STQ     x10, opt_max_tok
+        STQ     xzr, opt_threads                // 0 = auto: set after parsing
+        mov     x10, #2048
+        STQ     x10, opt_ctx_len
+        STQ     wzr, opt_think
+        STQ     wzr, opt_raw
+        STQ     wzr, opt_chat
+        STQ     wzr, opt_has_prompt
+        STQ     wzr, opt_print_toks
+        STQ     wzr, opt_worker
+        STQ     xzr, g_chat_pos
+        STQ     xzr, opt_tokens_csv
+        STQ     xzr, opt_dump_logits
+        STQ     xzr, opt_kernel
+        STQ     xzr, opt_midr
+        STQ     xzr, opt_numa_online
+        STQ     xzr, opt_cpus
+        STQ     xzr, opt_cg_root
+        STQ     xzr, opt_proc_cg
+        mov     x10, #-1
+        STQ     x10, opt_numa                   // -1: by NUMA node count
+        STQ     wzr, opt_temp                   // 0.0f = greedy argmax
+        movz    w10, #0x3333
+        movk    w10, #0x3F73, lsl #16           // 0.95f
+        STQ     w10, opt_topp
+        mov     x10, #42
+        STQ     x10, opt_rng
+
+        // ---- parse argv[1 .. argc-1] ----
+        mov     x21, #1
+.Larg_lp:
+        cmp     x21, x19
+        b.hs    .Largs_done
+        ldr     x22, [x20, x21, lsl #3]         // arg
+
+        FLAG    flg_m, .Lchk_p
+        NEXTARG
+        STQ     x0, opt_model
+        b       .Larg_next
+.Lchk_p:
+        FLAG    flg_p, .Lchk_n
+        NEXTARG
+        STQ     x0, opt_prompt
+        mov     w10, #1
+        STQ     w10, opt_has_prompt
+        b       .Larg_next
+.Lchk_n:
+        FLAG    flg_n, .Lchk_t
+        NEXTARG
+        bl      parse_u64
+        mov     x10, #MAX_GEN_TOKENS            // capacity of CTX_BUF_GEN (as x86)
+        cmp     x0, x10
+        csel    x0, x10, x0, hi
+        STQ     x0, opt_max_tok
+        b       .Larg_next
+.Lchk_t:
+        FLAG    flg_t, .Lchk_c
+        NEXTARG
+        bl      parse_u64
+        STQ     x0, opt_threads
+        b       .Larg_next
+.Lchk_c:
+        FLAG    flg_c, .Lchk_think
+        NEXTARG
+        bl      parse_u64
+        STQ     x0, opt_ctx_len
+        b       .Larg_next
+.Lchk_think:
+        FLAG    flg_think, .Lchk_raw
+        mov     w10, #1
+        STQ     w10, opt_think
+        b       .Larg_next
+.Lchk_raw:
+        FLAG    flg_raw, .Lchk_tokens
+        mov     w10, #1
+        STQ     w10, opt_raw
+        b       .Larg_next
+.Lchk_tokens:
+        FLAG    flg_tokens, .Lchk_temp
+        NEXTARG
+        STQ     x0, opt_tokens_csv
+        b       .Larg_next
+.Lchk_temp:
+        FLAG    flg_temp, .Lchk_topp
+        NEXTARG
+        bl      parse_f32
+        STQ     s0, opt_temp
+        b       .Larg_next
+.Lchk_topp:
+        FLAG    flg_topp, .Lchk_seed
+        NEXTARG
+        bl      parse_f32
+        STQ     s0, opt_topp
+        b       .Larg_next
+.Lchk_seed:
+        FLAG    flg_seed, .Lchk_dump
+        NEXTARG
+        bl      parse_u64
+        cbnz    x0, 4f
+        mov     x0, #1                          // xorshift64* state must be non-zero
+4:
+        STQ     x0, opt_rng
+        b       .Larg_next
+.Lchk_dump:
+        FLAG    flg_dump_all, .Lchk_dump1
+        NEXTARG
+        STQ     x0, opt_dump_all
+        b       .Larg_next
+.Lchk_dump1:
+        FLAG    flg_dump, .Lchk_ptoks
+        NEXTARG
+        STQ     x0, opt_dump_logits
+        b       .Larg_next
+.Lchk_ptoks:
+        FLAG    flg_ptoks, .Lchk_chat
+        mov     w10, #1
+        STQ     w10, opt_print_toks
+        b       .Larg_next
+.Lchk_chat:
+        FLAG    flg_chat, .Lchk_worker
+        mov     w10, #1
+        STQ     w10, opt_chat
+        b       .Larg_next
+.Lchk_worker:
+        FLAG    flg_worker, .Lchk_kernel
+        mov     w10, #1
+        STQ     w10, opt_worker
+        b       .Larg_next
+.Lchk_kernel:
+        FLAG    flg_kernel, .Lchk_q4kernel
+        NEXTARG
+        STQ     x0, opt_kernel
+        b       .Larg_next
+.Lchk_q4kernel:
+        FLAG    flg_q4kernel, .Lchk_midr
+        NEXTARG
+        STQ     x0, opt_q4_kernel
+        b       .Larg_next
+.Lchk_midr:
+        FLAG    flg_midr, .Lchk_numa0
+        NEXTARG
+        STQ     x0, opt_midr
+        b       .Larg_next
+.Lchk_numa0:
+        FLAG    flg_numa0, .Lchk_numa1
+        STQ     xzr, opt_numa
+        b       .Larg_next
+.Lchk_numa1:
+        FLAG    flg_numa1, .Lchk_numa_online
+        mov     x10, #1
+        STQ     x10, opt_numa
+        b       .Larg_next
+.Lchk_numa_online:
+        FLAG    flg_numa_online, .Lchk_cpus
+        NEXTARG
+        STQ     x0, opt_numa_online
+        b       .Larg_next
+.Lchk_cpus:
+        FLAG    flg_cpus, .Lchk_cg_root
+        NEXTARG
+        bl      parse_u64
+        STQ     x0, opt_cpus
+        b       .Larg_next
+.Lchk_cg_root:
+        FLAG    flg_cg_root, .Lchk_proc_cg
+        NEXTARG
+        STQ     x0, opt_cg_root
+        b       .Larg_next
+.Lchk_proc_cg:
+        FLAG    flg_proc_cg, .Lchk_pretok
+        NEXTARG
+        STQ     x0, opt_proc_cg
+        b       .Larg_next
+.Lchk_pretok:
+        FLAG    flg_pretok, .Lchk_nopretok
+        mov     x10, #1
+        STQ     x10, g_tok_pretok
+        b       .Larg_next
+.Lchk_nopretok:
+        FLAG    flg_nopretok, .Lchk_help
+        STQ     xzr, g_tok_pretok
+        b       .Larg_next
+.Lchk_help:
+        mov     x0, x22
+        ADDR    x1, flg_h
+        bl      str_eq
+        cbnz    x0, .Lusage
+        mov     x0, x22
+        ADDR    x1, flg_help
+        bl      str_eq
+        cbnz    x0, .Lusage
+.Larg_next:
+        add     x21, x21, #1
+        b       .Larg_lp
+
+.Largs_done:
+        LDQ     x0, opt_model
+        cbz     x0, .Lusage
+
+        // Usable CPUs (affinity mask and cgroup CPU quota; --cpus,
+        // --cgroup-root and --proc-cgroup are test hooks). They set the
+        // pool's spin budgets and, without -t or with -t 0, the thread count:
+        // tp_default_threads (x86's auto rule, max 32). See DESIGN.md.
+        LDQ     x0, opt_cpus
+        bl      tp_set_cpus
+        LDQ     x0, opt_cg_root
+        bl      tp_set_cgroup_root
+        LDQ     x0, opt_proc_cg
+        bl      tp_set_proc_cgroup
+        LDQ     x0, opt_threads
+        cbnz    x0, 1f
+        bl      tp_default_threads
+        STQ     x0, opt_threads
+1:
+
+        // Q8 kernel: forced (--kernel) or chosen from MIDR_EL1 and the thread
+        // count (fast default build; a no-op stub in the others). Before
+        // model_init: the loader lays the weights out for the selected kernels.
+        mov     x24, #-1
+        LDQ     x0, opt_kernel
+        cbz     x0, 1f
+        bl      q8_kernel_lookup
+        cmn     x0, #2
+        b.eq    .Lerr_kernel_build
+        tbnz    x0, #63, .Lerr_kernel_name
+        mov     x24, x0
+1:
+        mov     x0, #-1                         // Q4 kernel: forced (--q4-kernel) or from the table
+        STQ     x0, opt_q4_id
+        LDQ     x0, opt_q4_kernel
+        cbz     x0, 1f
+        bl      q4_kernel_lookup
+        cmn     x0, #2
+        b.eq    .Lerr_q4kernel_build
+        tbnz    x0, #63, .Lerr_q4kernel_name
+        STQ     x0, opt_q4_id
+1:
+        LDQ     x1, opt_threads                 // clamp as tp_init (signed)
+        cmp     x1, #1
+        b.ge    2f
+        mov     x1, #1
+2:
+        cmp     x1, #MAX_THREADS
+        b.le    3f
+        mov     x1, #MAX_THREADS
+3:
+        LDQ     x0, g_hwcap2
+        mov     x2, x24
+        LDQ     x3, opt_midr
+        LDQ     x4, opt_q4_id
+        bl      q8_rt_init
+        cbnz    x0, .Lerr_kernel_cpu
+        LDQ     x2, opt_threads                 // clamp as tp_init (signed)
+        cmp     x2, #1
+        b.ge    4f
+        mov     x2, #1
+4:
+        cmp     x2, #MAX_THREADS
+        b.le    5f
+        mov     x2, #MAX_THREADS
+5:
+        LDQ     x0, opt_numa                    // NUMA weight copy (fast default build)
+        LDQ     x1, opt_numa_online
+        bl      q8_numa_init
+        cbnz    x0, .Lerr_numa_build
+        LDQ     x0, opt_model
+
+        // Load the model
+        LDQ     x1, opt_ctx_len
+        bl      model_init
+        tbnz    x0, #63, .Lerr_model
+
+        // Start thread pool
+        LDQ     x0, opt_threads
+        bl      tp_init
+        STQ     x0, opt_threads                 // threads in the pool (as x86)
+
+        ADDR    x23, g_ctx
+        LDQ     w10, opt_worker
+        cbnz    w10, worker_main
+        LDQ     w10, opt_chat
+        cbnz    w10, .Lenter_chat
+
+        // ====================================================================
+        // SINGLE-SHOT MODE
+        // ====================================================================
+        LDQ     x10, opt_tokens_csv
+        cbnz    x10, .Lparse_csv
+
+        LDQ     x0, opt_prompt
+        ldr     x1, [x23, #CTX_BUF_PROMPT]
+        mov     x2, #MAX_PROMPT_TOKENS
+        LDQ     w3, opt_raw
+        LDQ     w4, opt_think
+        bl      tok_build_chat_prompt
+        mov     x19, x0                         // n_prompt
+        b       .Lhave_prompt
+
+.Lparse_csv:
+        // x10 = csv ptr, x11 = prompt buffer, x19 = count
+        ldr     x11, [x23, #CTX_BUF_PROMPT]
+        mov     x19, #0
+        mov     x14, #10
+.Lcsv_lp:
+        ldrb    w12, [x10]
+        cbz     w12, .Lhave_prompt
+        cmp     x19, #MAX_PROMPT_TOKENS
+        b.hs    .Lhave_prompt
+        mov     x13, #0
+.Lcsv_num:
+        ldrb    w12, [x10]
+        sub     w12, w12, #'0'
+        cmp     w12, #9
+        b.hi    .Lcsv_sep
+        madd    x13, x13, x14, x12              // rax = rax*10 + digit (mod 2^64)
+        add     x10, x10, #1
+        b       .Lcsv_num
+.Lcsv_sep:
+        str     w13, [x11, x19, lsl #2]
+        add     x19, x19, #1
+        ldrb    w12, [x10]
+        cmp     w12, #','
+        b.ne    .Lcsv_chk_end
+        add     x10, x10, #1
+        b       .Lcsv_lp
+.Lcsv_chk_end:
+        cbz     w12, .Lhave_prompt
+        add     x10, x10, #1
+        b       .Lcsv_lp
+
+.Lhave_prompt:
+        cbz     x19, .Lerr_prompt
+        mov     x0, x19
+        bl      run_tokens
+        b       .Lshutdown
+
+        // ====================================================================
+        // INTERACTIVE MULTI-TURN CHAT MODE (--chat, raw stdin/stdout)
+        // ====================================================================
+.Lenter_chat:
+        PUTS    2, msg_chat_help
+
+        // -p "..." with --chat: run it as turn 1 and keep its KV-cache
+        LDQ     w10, opt_has_prompt
+        cbz     w10, .Lchat_loop
+        LDQ     x0, opt_prompt
+        ldr     x1, [x23, #CTX_BUF_PROMPT]
+        mov     x2, #MAX_PROMPT_TOKENS
+        LDQ     w3, opt_raw
+        LDQ     w4, opt_think
+        bl      tok_build_chat_prompt
+        cbz     x0, .Lchat_loop
+        bl      run_tokens
+
+.Lchat_loop:
+        PUTS    2, msg_chat_prompt
+
+        ADDR    x0, g_line_buf
+        mov     x1, #4096
+        bl      read_stdin_line
+        tbnz    x0, #63, .Lshutdown             // EOF / Ctrl-D
+
+        // Trim leading spaces / tabs
+        ADDR    x19, g_line_buf
+5:
+        ldrb    w10, [x19]
+        cmp     w10, #' '
+        b.eq    6f
+        cmp     w10, #9
+        b.ne    7f
+6:
+        add     x19, x19, #1
+        b       5b
+7:
+        mov     x0, x19
+        bl      str_len
+        cbz     x0, .Lchat_loop                 // empty line
+        add     x10, x19, x0
+        sub     x10, x10, #1
+8:
+        cmp     x10, x19
+        b.lo    .Lchk_chat_cmd
+        ldrb    w11, [x10]
+        cmp     w11, #' '
+        b.eq    9f
+        cmp     w11, #9
+        b.ne    .Lchk_chat_cmd
+9:
+        strb    wzr, [x10]
+        sub     x10, x10, #1
+        b       8b
+
+.Lchk_chat_cmd:
+        // /quit, /exit, exit
+        mov     x22, x19
+        FLAG    cmd_quit, 10f
+        b       .Lshutdown
+10:
+        FLAG    cmd_exit_slash, 11f
+        b       .Lshutdown
+11:
+        FLAG    cmd_exit, 12f
+        b       .Lshutdown
+12:
+        // /clear, /new, /reset
+        FLAG    cmd_clear, 13f
+        b       .Ldo_clear
+13:
+        FLAG    cmd_new, 14f
+        b       .Ldo_clear
+14:
+        FLAG    cmd_reset, 15f
+        b       .Ldo_clear
+15:
+        // /think
+        FLAG    cmd_think, 16f
+        mov     w10, #1
+        STQ     w10, opt_think
+        PUTS    2, msg_think_on
+        b       .Lchat_loop
+16:
+        FLAG    cmd_nothink, .Lchat_infer
+        STQ     wzr, opt_think
+        PUTS    2, msg_think_off
+        b       .Lchat_loop
+
+.Ldo_clear:
+        STQ     xzr, g_chat_pos
+        PUTS    2, msg_chat_cleared
+        mov     x0, #2
+        ldr     x1, [x23, #CTX_MAX_SEQ]
+        bl      write_u64
+        PUTS    2, msg_close_nl
+        b       .Lchat_loop
+
+.Lchat_infer:
+        mov     x0, x19
+        ldr     x1, [x23, #CTX_BUF_PROMPT]
+        mov     x2, #MAX_PROMPT_TOKENS
+        LDQ     w3, opt_raw
+        LDQ     w4, opt_think
+        bl      tok_build_chat_prompt
+        cbz     x0, .Lchat_loop
+        bl      run_tokens
+        b       .Lchat_loop
+
+.Lshutdown:
+        bl      tp_shutdown
+        bl      model_free
+        mov     x0, #0
+        bl      sys_exit_group
+
+.Lusage:
+        PUTS    2, msg_usage
+        mov     x0, #1
+        bl      sys_exit_group
+
+.Lerr_model:
+        cmn     x0, #5                          // -5: model_check's own line
+        b.ne    1f
+        adrp    x1, g_model_err
+        ldr     x1, [x1, :lo12:g_model_err]
+        mov     x0, #2
+        bl      write_cstr
+        b       2f
+1:
+        PUTS    2, msg_err_model
+2:
+        mov     x0, #2
+        bl      sys_exit_group
+
+.Lerr_prompt:
+        PUTS    2, msg_err_prompt
+        mov     x0, #3
+        bl      sys_exit_group
+
+.Lerr_cpu:
+        PUTS    2, msg_err_cpu
+        mov     x0, #EXIT_CPU
+        bl      sys_exit_group
+
+.Lerr_kernel_build:
+        PUTS    2, msg_err_kbuild
+        mov     x0, #1
+        bl      sys_exit_group
+
+.Lerr_numa_build:
+        PUTS    2, msg_err_nbuild
+        mov     x0, #1
+        bl      sys_exit_group
+
+.Lerr_kernel_name:
+        PUTS    2, msg_err_kname
+        mov     x19, #0
+1:
+        mov     x0, x19
+        bl      q8_kernel_name_of
+        cbz     x0, 2f
+        mov     x20, x0
+        PUTS    2, msg_space
+        mov     x0, #2
+        mov     x1, x20
+        bl      write_cstr
+        add     x19, x19, #1
+        b       1b
+2:
+        PUTS    2, msg_nl_z
+        mov     x0, #1
+        bl      sys_exit_group
+
+.Lerr_q4kernel_build:
+        PUTS    2, msg_err_q4build
+        mov     x0, #1
+        bl      sys_exit_group
+
+.Lerr_q4kernel_name:
+        PUTS    2, msg_err_q4name
+        mov     x19, #0
+1:
+        mov     x0, x19
+        bl      q4_kernel_name_of
+        cbz     x0, 2f
+        mov     x20, x0
+        PUTS    2, msg_space
+        mov     x0, #2
+        mov     x1, x20
+        bl      write_cstr
+        add     x19, x19, #1
+        b       1b
+2:
+        PUTS    2, msg_nl_z
+        mov     x0, #1
+        bl      sys_exit_group
+
+.Lerr_kernel_cpu:
+        PUTS    2, msg_err_kcpu
+        mov     x0, #EXIT_CPU
+        bl      sys_exit_group
+
+// ============================================================================
+// void run_tokens(uint64 n_prompt in x0)
+// Prefill (from g_chat_pos) + streaming decode + optional KV-cache close.
+// x19 = i / max_tok (rbx), x20 = n_prompt (r12), x21 = pos (r13),
+// x22 = prompt buf / next_tok (r14), x23 = n_gen (r15), x24 = g_ctx (rbp),
+// x25 = last_tok_unfed
+// ============================================================================
+        .type run_tokens, %function
+run_tokens:
+        stp     x29, x30, [sp, #-96]!
+        mov     x29, sp
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        stp     x25, x26, [sp, #64]
+
+        mov     x20, x0                         // n_prompt
+        ADDR    x24, g_ctx
+
+        // Multi-turn KV-cache bounds check (chat mode only)
+        LDQ     w10, opt_chat
+        cbz     w10, 1f
+        LDQ     x10, g_chat_pos
+        cbz     x10, 1f
+        add     x11, x10, x20
+        add     x11, x11, #64
+        ldr     x12, [x24, #CTX_MAX_SEQ]
+        cmp     x11, x12
+        b.lo    1f
+        STQ     xzr, g_chat_pos
+        mov     w10, #WD_CTX_RESET
+        STQ     w10, w_flags
+        LDQ     w10, opt_worker
+        cbnz    w10, 1f
+        PUTS    2, msg_ctx_full
+1:
+        ldr     x10, [x24, #CTX_MAX_SEQ]
+        cmp     x20, x10
+        b.ls    2f
+        mov     x20, x10
+2:
+        // PROMPT_TOKENS if requested
+        LDQ     w10, opt_print_toks
+        cbz     w10, 3f
+        PUTS    2, msg_ptoks
+        ldr     x0, [x24, #CTX_BUF_PROMPT]
+        mov     x1, x20
+        bl      write_tok_csv_stderr
+3:
+        // ===================== PREFILL =====================
+        bl      sys_clock_ns
+        STQ     x0, tm_prefill_start
+
+        // Optional: --dump-all-logits writes float32 logits of every prompt position
+        mov     x0, #-1
+        STQ     x0, dump_all_fd
+        LDQ     x0, opt_dump_all
+        cbz     x0, 31f
+        bl      sys_openat_wr
+        STQ     x0, dump_all_fd
+31:
+        LDQ     x21, g_chat_pos                 // pos
+        mov     x19, #0                         // i
+        ldr     x22, [x24, #CTX_BUF_PROMPT]
+4:
+        cmp     x19, x20
+        b.hs    5f
+        LDQ     w10, opt_worker
+        cbz     w10, .Lpf_tok
+        bl      w_poll_cancel
+        cbnz    x0, .Lrt_prefill_cancel
+.Lpf_tok:
+        ldr     w0, [x22, x19, lsl #2]          // token_id (zero-extended)
+        mov     x1, x21
+        add     x10, x19, #1
+        cmp     x10, x20
+        cset    x2, eq                          // compute_logits = (i == n_prompt - 1)
+        LDQ     x10, dump_all_fd
+        tbnz    x10, #63, 41f
+        mov     x2, #1                          // dump-all: logits at every position
+41:
+        bl      transformer_forward
+        LDQ     x0, dump_all_fd
+        tbnz    x0, #63, 42f
+        ldr     x1, [x24, #CTX_BUF_LOGITS]
+        ldr     x2, [x24, #CTX_VOCAB_SIZE]
+        lsl     x2, x2, #2
+        bl      sys_write_all
+42:
+        add     x19, x19, #1
+        add     x21, x21, #1
+        b       4b
+5:
+        bl      sys_clock_ns
+        STQ     x0, tm_prefill_end
+
+        // Optional: dump raw float32 logits after prefill
+        LDQ     x0, opt_dump_logits
+        cbz     x0, 6f
+        bl      sys_openat_wr
+        tbnz    x0, #63, 6f
+        mov     x23, x0                         // dump fd
+        ldr     x1, [x24, #CTX_BUF_LOGITS]
+        ldr     x2, [x24, #CTX_VOCAB_SIZE]
+        lsl     x2, x2, #2
+        bl      sys_write_all                   // w0 = fd
+        mov     x0, x23
+        bl      sys_close
+6:
+        // First generated token from prefill logits
+        bl      pick_next_token
+        mov     x22, x0                         // next_tok
+
+        // ===================== DECODE =====================
+        bl      sys_clock_ns
+        STQ     x0, tm_decode_start
+
+        mov     x25, #0                         // last_tok_unfed = 0
+        mov     x23, #0                         // n_gen = 0
+        LDQ     x19, opt_max_tok
+.Ldec_lp:
+        cmp     x23, x19
+        b.hs    .Lstop_max
+        // Stop on EOS (<|im_end|> or <|endoftext|>)
+        ldr     x10, [x24, #CTX_EOS_1]
+        cmp     x22, x10
+        b.eq    .Lstop_eos
+        ldr     x10, [x24, #CTX_EOS_2]
+        cmp     x22, x10
+        b.eq    .Lstop_eos
+
+        // Record & stream token to stdout (worker: TOKEN frame, then cancel poll)
+        ldr     x10, [x24, #CTX_BUF_GEN]
+        str     w22, [x10, x23, lsl #2]
+        add     x23, x23, #1
+        mov     x0, x22
+        LDQ     w10, opt_worker
+        cbnz    w10, .Ldec_emit_w
+        bl      tok_write_stdout
+        b       .Ldec_emitted
+.Ldec_emit_w:
+        LDQ     w10, w_lp_on
+        cbz     w10, 1f
+        mov     x0, x22
+        bl      w_emit_logprobs
+1:
+        mov     x0, x22
+        bl      w_emit_token
+        cbnz    x0, .Ldec_done_unfed            // cancelled; w_stop already set
+.Ldec_emitted:
+
+        cmp     x23, x19
+        b.hs    .Lstop_max_unfed
+        ldr     x10, [x24, #CTX_MAX_SEQ]
+        cmp     x21, x10
+        b.hs    .Lstop_ctx
+
+        mov     x0, x22
+        mov     x1, x21
+        mov     x2, #1                          // compute_logits = 1
+        bl      transformer_forward
+        add     x21, x21, #1
+
+        bl      pick_next_token
+        mov     x22, x0
+        b       .Ldec_lp
+
+.Lstop_max_unfed:
+        mov     w10, #WS_MAX_TOKENS
+        STQ     w10, w_stop
+        b       .Ldec_done_unfed
+.Lstop_max:
+        mov     w10, #WS_MAX_TOKENS
+        STQ     w10, w_stop
+        b       .Ldec_done
+.Lstop_eos:
+        mov     w10, #WS_EOS
+        STQ     w10, w_stop
+        b       .Ldec_done
+.Lstop_ctx:
+        mov     w10, #WS_CTX_FULL
+        STQ     w10, w_stop
+        b       .Ldec_done
+.Ldec_done_unfed:
+        mov     x25, #1
+.Ldec_done:
+        bl      sys_clock_ns
+        STQ     x0, tm_decode_end
+
+        // Trailing newline on stdout (not in worker mode)
+        LDQ     w10, opt_worker
+        cbnz    w10, .Lnl_done
+        mov     x0, #1
+        ADDR    x1, msg_nl
+        mov     x2, #1
+        bl      sys_write_all
+.Lnl_done:
+
+        // --chat: close assistant turn in KV-cache with <|im_end|> + \n
+        LDQ     w10, opt_chat
+        cbz     w10, .Lafter_kv_close
+        cbz     x25, .Lclose_eot
+        ldr     x10, [x24, #CTX_MAX_SEQ]
+        cmp     x21, x10
+        b.hs    .Lsave_chat_pos
+        mov     x0, x22
+        mov     x1, x21
+        mov     x2, #0
+        bl      transformer_forward
+        add     x21, x21, #1
+.Lclose_eot:
+        LDQ     w10, opt_raw
+        cbnz    w10, .Lsave_chat_pos
+        add     x10, x21, #2
+        ldr     x11, [x24, #CTX_MAX_SEQ]
+        cmp     x10, x11
+        b.hs    .Lsave_chat_pos
+        ldr     w0, [x24, #CTX_TOK_IM_END]      // header ids (v3) or the Qwen3 ids
+        mov     x1, x21
+        mov     x2, #0
+        bl      transformer_forward
+        add     x21, x21, #1
+        ldr     w0, [x24, #CTX_TOK_NL]
+        mov     x1, x21
+        mov     x2, #0
+        bl      transformer_forward
+        add     x21, x21, #1
+.Lsave_chat_pos:
+        STQ     x21, g_chat_pos
+.Lafter_kv_close:
+        LDQ     w10, opt_worker
+        cbnz    w10, .Lrt_worker_ret
+
+        // GEN_TOKENS if requested
+        LDQ     w10, opt_print_toks
+        cbz     w10, 7f
+        PUTS    2, msg_gtoks
+        ldr     x0, [x24, #CTX_BUF_GEN]
+        mov     x1, x23
+        bl      write_tok_csv_stderr
+7:
+        // ---- performance summary to stderr ----
+        PUTS    2, msg_prefill
+        mov     x0, #2
+        mov     x1, x20
+        bl      write_u64
+        PUTS    2, msg_in
+
+        LDQ     x10, tm_prefill_end
+        LDQ     x11, tm_prefill_start
+        subs    x10, x10, x11
+        b.ne    8f
+        mov     x10, #1
+8:
+        scvtf   d0, x10                         // dt_ns
+        ADDR    x11, d_consts
+        ldr     d1, [x11, #0]                   // 1e6
+        fdiv    d1, d0, d1                      // ms
+        STQ     d0, tm_tmp
+        mov     x0, #2
+        fmov    d0, d1
+        bl      write_f64_2dp
+        PUTS    2, msg_ms_open
+        scvtf   d0, x20
+        ADDR    x11, d_consts
+        ldr     d1, [x11, #8]                   // 1e9
+        fmul    d0, d0, d1
+        LDQ     d1, tm_tmp
+        fdiv    d0, d0, d1                      // tok/s
+        mov     x0, #2
+        bl      write_f64_2dp
+        PUTS    2, msg_tps_end
+
+        PUTS    2, msg_decode
+        mov     x0, #2
+        mov     x1, x23
+        bl      write_u64
+        PUTS    2, msg_in
+
+        LDQ     x10, tm_decode_end
+        LDQ     x11, tm_decode_start
+        subs    x10, x10, x11
+        b.ne    9f
+        mov     x10, #1
+9:
+        scvtf   d0, x10                         // dt_ns
+        STQ     d0, tm_tmp
+        ADDR    x11, d_consts
+        ldr     d1, [x11, #0]
+        fdiv    d0, d0, d1                      // ms
+        mov     x0, #2
+        bl      write_f64_2dp
+        PUTS    2, msg_ms_open
+        mov     x10, x23
+        cmp     x10, #1
+        b.ls    10f
+        sub     x10, x10, #1                    // exact number of decode forward passes
+10:
+        scvtf   d0, x10
+        ADDR    x11, d_consts
+        ldr     d1, [x11, #8]
+        fmul    d0, d0, d1
+        LDQ     d1, tm_tmp
+        fdiv    d0, d0, d1
+        mov     x0, #2
+        bl      write_f64_2dp
+        PUTS    2, msg_tps_thr
+        mov     x0, #2
+        LDQ     x1, opt_threads
+        bl      write_u64
+        bl      q8_kernel_name                  // fast default build only
+        cbz     x0, .Lno_kname
+        PUTS    2, msg_kernel_lbl
+        bl      q8_kernel_name
+        mov     x1, x0
+        mov     x0, #2
+        bl      write_cstr
+        ldr     w10, [x24, #CTX_Q4_LAYERS]      // files with Q4 tensors: the Q4 kernel too
+        ldr     w11, [x24, #CTX_Q4_EMBED]
+        orr     w10, w10, w11
+        cbz     w10, .Lno_kname
+        PUTS    2, msg_q4kernel_lbl
+        bl      q4_kernel_name
+        mov     x1, x0
+        mov     x0, #2
+        bl      write_cstr
+.Lno_kname:
+
+        LDQ     w10, opt_chat
+        cbz     w10, 11f
+        PUTS    2, msg_ctx_lbl
+        mov     x0, #2
+        mov     x1, x21
+        bl      write_u64
+        PUTS    2, msg_slash
+        mov     x0, #2
+        ldr     x1, [x24, #CTX_MAX_SEQ]
+        bl      write_u64
+        mov     x0, #2
+        ADDR    x1, msg_nl
+        mov     x2, #1
+        bl      sys_write_all
+        b       12f
+11:
+        PUTS    2, msg_close_nl
+12:
+.Lrt_ret:
+        ldp     x19, x20, [sp, #16]
+        ldp     x21, x22, [sp, #32]
+        ldp     x23, x24, [sp, #48]
+        ldp     x25, x26, [sp, #64]
+        ldp     x29, x30, [sp], #96
+        ret
+
+        // Worker mode: cancel (or EOF on stdin) during prefill. The KV cache
+        // holds a partial prompt, so it is discarded (g_chat_pos = 0).
+.Lrt_prefill_cancel:
+        bl      sys_clock_ns
+        STQ     x0, tm_prefill_end
+        STQ     x0, tm_decode_start
+        STQ     x0, tm_decode_end
+        mov     x20, x19                        // prompt tokens processed
+        mov     x23, #0
+        mov     x21, #0
+        STQ     xzr, g_chat_pos
+        LDQ     w10, w_flags
+        orr     w10, w10, #WD_KV_DISCARDED
+        STQ     w10, w_flags
+        // fall through
+.Lrt_worker_ret:
+        STQ     x20, w_n_prompt
+        STQ     x23, w_n_gen
+        STQ     x21, w_pos
+        b       .Lrt_ret
+        .size run_tokens, . - run_tokens
+
+// ----------------------------------------------------------------------------
+// int64 read_stdin_line(char *buf in x0, uint64 max_len in x1)
+// Raw SYS_read(0, ..., 1) line reader. Returns len >= 0, or -1 on EOF.
+// Leaf: x9 = buf, x10 = max_len - 1, x11 = count, byte buffer at [sp].
+// ----------------------------------------------------------------------------
+        .type read_stdin_line, %function
+read_stdin_line:
+        sub     sp, sp, #16
+        mov     x9, x0
+        sub     x10, x1, #1
+        mov     x11, #0
+1:
+        mov     x0, #0                          // fd = 0 (stdin)
+        mov     x1, sp
+        mov     x2, #1
+        mov     x8, #SYS_read
+        svc     #0
+        cmn     x0, #4                          // EINTR
+        b.eq    1b
+        cmp     x0, #0
+        b.le    2f
+        ldrb    w12, [sp]
+        cmp     w12, #10                        // '\n'
+        b.eq    3f
+        cmp     w12, #13                        // '\r'
+        b.eq    1b
+        cmp     x11, x10
+        b.hs    1b
+        strb    w12, [x9, x11]
+        add     x11, x11, #1
+        b       1b
+2:
+        cbnz    x11, 3f
+        mov     x0, #-1
+        add     sp, sp, #16
+        ret
+3:
+        strb    wzr, [x9, x11]
+        mov     x0, x11
+        add     sp, sp, #16
+        ret
+        .size read_stdin_line, . - read_stdin_line
+
+// ----------------------------------------------------------------------------
+// uint64 pick_next_token(void) -> x0
+// Greedy argmax when !(opt_temp > 0.0f) (NaN -> greedy, as vucomiss/ja),
+// else temperature + top-p sampling.
+// ----------------------------------------------------------------------------
+        .type pick_next_token, %function
+pick_next_token:
+        ADDR    x10, g_ctx
+        LDQ     w11, w_nbias                    // worker requests with a logit bias
+        cbz     w11, 2f
+        LDQ     x12, w_bias_ptr
+        ldr     x13, [x10, #CTX_BUF_LOGITS]
+3:
+        ldr     w14, [x12], #4
+        ldr     s1, [x12], #4
+        ldr     s0, [x13, x14, lsl #2]
+        fadd    s0, s0, s1
+        str     s0, [x13, x14, lsl #2]
+        subs    w11, w11, #1
+        b.ne    3b
+2:
+        LDQ     s0, opt_temp
+        fcmp    s0, #0.0
+        b.gt    1f
+        ldr     x0, [x10, #CTX_BUF_LOGITS]
+        ldr     x1, [x10, #CTX_SAMPLE_N]        // v3: ids below the header's argmax_limit
+        b       argmax_f32                      // tail call
+1:
+        ldr     x0, [x10, #CTX_BUF_LOGITS]
+        ldr     x1, [x10, #CTX_BUF_PROBS]
+        ldr     x2, [x10, #CTX_SAMPLE_N]
+        LDQ     s1, opt_topp
+        ADDR    x3, opt_rng
+        b       sample_top_p                    // tail call
+        .size pick_next_token, . - pick_next_token
+
+// ----------------------------------------------------------------------------
+// void write_tok_csv_stderr(const uint32 *toks, uint64 count)
+// ----------------------------------------------------------------------------
+        .type write_tok_csv_stderr, %function
+write_tok_csv_stderr:
+        stp     x29, x30, [sp, #-48]!
+        mov     x29, sp
+        stp     x19, x20, [sp, #16]
+        str     x21, [sp, #32]
+        mov     x20, x0
+        mov     x21, x1
+        mov     x19, #0
+1:
+        cmp     x19, x21
+        b.hs    3f
+        cbz     x19, 2f
+        mov     x0, #2
+        ADDR    x1, msg_comma
+        mov     x2, #1
+        bl      sys_write_all
+2:
+        mov     x0, #2
+        ldr     w1, [x20, x19, lsl #2]
+        bl      write_u64
+        add     x19, x19, #1
+        b       1b
+3:
+        mov     x0, #2
+        ADDR    x1, msg_nl
+        mov     x2, #1
+        bl      sys_write_all
+        ldp     x19, x20, [sp, #16]
+        ldr     x21, [sp, #32]
+        ldp     x29, x30, [sp], #48
+        ret
+        .size write_tok_csv_stderr, . - write_tok_csv_stderr
+
+
+// ============================================================================
+// Worker mode (--worker). Entered from _start after model_init + tp_init with
+// x23 = g_ctx; never returns. Serves one GENERATE request at a time through
+// run_tokens (opt_chat = 1, so the KV cache persists between requests unless
+// the request sets WF_RESET, exactly like the --chat REPL). Clean EOF on
+// stdin between frames -> .Lshutdown (exit 0). Fatal protocol errors -> ERROR
+// frame, exit EXIT_WORKER. See DESIGN.md "Worker mode".
+// Registers: x19 = payload length, x24 = w_rx, x25 = payload offset,
+// x26 = prompt token count, x27 = segments left, x28 = prompt buffer.
+// ============================================================================
+worker_main:
+        mov     w10, #1
+        STQ     w10, opt_chat
+        STQ     wzr, opt_print_toks
+        STQ     xzr, opt_dump_logits
+        STQ     xzr, opt_dump_all
+        STQ     xzr, g_chat_pos
+
+        // READY: {u32 version, vocab, max_seq, max_prompt, max_gen, eos1,
+        //         eos2, threads (as threads=), pool threads} (36 bytes)
+        ADDR    x24, w_tx
+        mov     w10, #W_VERSION
+        str     w10, [x24, #8]
+        ldr     x10, [x23, #CTX_VOCAB_SIZE]
+        str     w10, [x24, #12]
+        ldr     x10, [x23, #CTX_MAX_SEQ]
+        str     w10, [x24, #16]
+        mov     w10, #MAX_PROMPT_TOKENS
+        str     w10, [x24, #20]
+        mov     w10, #MAX_GEN_TOKENS
+        str     w10, [x24, #24]
+        ldr     x10, [x23, #CTX_EOS_1]
+        str     w10, [x24, #28]
+        ldr     x10, [x23, #CTX_EOS_2]
+        str     w10, [x24, #32]
+        LDQ     x10, opt_threads
+        str     w10, [x24, #36]
+        bl      tp_get_nthreads
+        str     w0, [x24, #40]
+        mov     x1, #36
+        // .asmbin v3: 40 more bytes, what a front end needs to build the chat
+        // template: ids of <|im_start|>, <|im_end|>, <think>, </think>,
+        // "user", "assistant", "\n", "\n\n", then the sampling limit and
+        // 1 if --think / THINK appends "<think>\n" to the prompt
+        ldr     x10, [x23, #CTX_VERSION]
+        cmp     x10, #ASMBIN_VERSION_V3
+        b.ne    2f
+        add     x11, x23, #CTX_TOK_IM_START
+        add     x12, x24, #44
+        mov     x13, #8
+1:
+        ldr     x10, [x11], #8
+        str     w10, [x12], #4
+        subs    x13, x13, #1
+        b.ne    1b
+        ldr     x10, [x23, #CTX_SAMPLE_N]
+        str     w10, [x24, #76]
+        ldr     x10, [x23, #CTX_TPL_THINK_NL]
+        str     w10, [x24, #80]
+        mov     x1, #76
+2:
+        mov     w0, #WT_READY
+        bl      w_send_tx
+
+.Lw_loop:
+        ADDR    x0, w_rx_hdr
+        mov     x1, #8
+        bl      w_read_exact
+        cbz     x0, 1f
+        cmp     x0, #1
+        b.eq    .Lshutdown                      // EOF at a frame boundary
+        mov     w0, #WE_TRUNCATED
+        b       .Lw_fatal
+1:
+        ADDR    x9, w_rx_hdr
+        ldr     w19, [x9]                       // payload length
+        ldrb    w20, [x9, #4]                   // version
+        ldrb    w21, [x9, #5]                   // type
+        ldrh    w22, [x9, #6]                   // reserved
+        cmp     w20, #W_VERSION
+        b.eq    2f
+        mov     w0, #WE_VERSION
+        b       .Lw_fatal
+2:
+        mov     w10, #W_MAX_PAYLOAD
+        cmp     w19, w10
+        b.ls    3f
+        mov     w0, #WE_TOO_LARGE
+        b       .Lw_fatal
+3:
+        cbz     w19, 4f
+        ADDR    x0, w_rx
+        mov     x1, x19
+        bl      w_read_exact
+        cbz     x0, 4f
+        mov     w0, #WE_TRUNCATED
+        b       .Lw_fatal
+4:
+        mov     w0, #WE_FRAME
+        cbnz    w22, .Lw_err
+        cmp     w21, #WT_CANCEL
+        b.ne    5f
+        cbnz    w19, .Lw_err                    // CANCEL carries no payload
+        b       .Lw_loop                        // idle: nothing to cancel
+5:
+        cmp     w21, #WT_SCORE
+        b.eq    .Lw_score
+        mov     w0, #WE_TYPE
+        cmp     w21, #WT_GENERATE
+        b.ne    .Lw_err
+        STQ     wzr, w_mode
+        STQ     wzr, w_nbias
+
+        // ---- GENERATE: validate the fixed part ----
+        mov     w0, #WE_FIELD
+        cmp     x19, #W_REQ_FIXED
+        b.lo    .Lw_err
+        ADDR    x24, w_rx
+        ldr     w10, [x24, #0]                  // flags
+        tst     w10, #0xFFFFFFE0
+        b.ne    .Lw_err
+        ldr     w10, [x24, #4]                  // max_tokens
+        cmp     w10, #MAX_GEN_TOKENS
+        b.hi    .Lw_err
+        ldr     s0, [x24, #8]                   // temperature: 0 <= t <= 100 (NaN rejected)
+        fcmp    s0, #0.0
+        b.lt    .Lw_err
+        ADDR    x10, w_fconsts
+        ldr     s1, [x10]
+        fcmp    s0, s1
+        b.gt    .Lw_err
+        ldr     s0, [x24, #12]                  // top_p: 0 < p <= 1 (NaN rejected)
+        fcmp    s0, #0.0
+        b.le    .Lw_err
+        fmov    s1, #1.0
+        fcmp    s0, s1
+        b.gt    .Lw_err
+        ldr     w10, [x24, #28]                 // top_n with LOGPROBS, else 0
+        ldr     w11, [x24, #0]
+        tbnz    w11, #3, 13f
+        cbnz    w10, .Lw_err
+13:
+        cmp     w10, #W_MAX_TOP
+        b.hi    .Lw_err
+        mov     w0, #WE_SEGMENT
+        ldr     w27, [x24, #24]                 // n_segments
+        cbz     w27, .Lw_err
+        cmp     w27, #W_MAX_SEGMENTS
+        b.hi    .Lw_err
+
+        // ---- segments -> prompt tokens in CTX_BUF_PROMPT ----
+        mov     x25, #W_REQ_FIXED
+        mov     x26, #0
+        ldr     x28, [x23, #CTX_BUF_PROMPT]
+.Lw_seg:
+        cbz     x27, .Lw_seg_done
+        mov     w0, #WE_SEGMENT
+        add     x10, x25, #8
+        cmp     x10, x19
+        b.hi    .Lw_err
+        add     x9, x24, x25
+        ldr     w20, [x9]                       // kind
+        ldr     w21, [x9, #4]                   // count (tokens) or length (bytes)
+        mov     x25, x10                        // -> segment data
+        cmp     w20, #SEG_GROUP
+        b.hs    .Lw_seg_mark
+        mov     x10, #W_MAX_PAYLOAD
+        cmp     x21, x10
+        b.hi    .Lw_err
+        cmp     w20, #SEG_TOKENS
+        b.ne    .Lw_seg_text
+        add     x12, x25, x21, lsl #2           // end of data
+        cmp     x12, x19
+        b.hi    .Lw_err
+        mov     w0, #WE_PROMPT_LEN
+        mov     x13, #MAX_PROMPT_TOKENS
+        sub     x13, x13, x26
+        cmp     x21, x13
+        b.hi    .Lw_err
+        mov     w0, #WE_TOKEN
+        ldr     x14, [x23, #CTX_VOCAB_SIZE]
+        add     x9, x24, x25
+        mov     x16, #0
+6:
+        cmp     x16, x21
+        b.hs    7f
+        ldr     w15, [x9, x16, lsl #2]
+        cmp     x15, x14
+        b.hs    .Lw_err
+        str     w15, [x28, x26, lsl #2]
+        add     x26, x26, #1
+        add     x16, x16, #1
+        b       6b
+7:
+        mov     x25, x12
+        b       .Lw_seg_next
+.Lw_seg_text:
+        add     x12, x25, x21                   // end of data
+        cmp     x12, x19
+        b.hi    .Lw_err
+        cmp     w20, #SEG_TEXT
+        b.ne    .Lw_seg_chat
+        // raw text: BPE without template; base tokens need len <= free slots
+        mov     w0, #WE_PROMPT_LEN
+        mov     x13, #MAX_PROMPT_TOKENS
+        sub     x13, x13, x26
+        cmp     x21, x13
+        b.hi    .Lw_err
+        add     x0, x24, x25
+        mov     x1, x21
+        add     x2, x28, x26, lsl #2
+        mov     x3, x13
+        mov     x25, x12
+        bl      tok_encode_bpe
+        add     x26, x26, x0
+        b       .Lw_seg_next
+.Lw_seg_chat:
+        cmp     w20, #SEG_CHAT
+        b.ne    .Lw_err
+        // user turn through the CLI chat template (tok_build_chat_prompt):
+        // it reserves 16 slots and would silently truncate longer text.
+        mov     w0, #WE_PROMPT_LEN
+        add     x13, x21, x26
+        add     x13, x13, #16
+        cmp     x13, #MAX_PROMPT_TOKENS
+        b.hi    .Lw_err
+        mov     w0, #WE_FIELD                   // NUL bytes are not allowed
+        add     x9, x24, x25
+        ADDR    x10, w_text
+        mov     x16, #0
+8:
+        cmp     x16, x21
+        b.hs    9f
+        ldrb    w15, [x9, x16]
+        cbz     w15, .Lw_err
+        strb    w15, [x10, x16]
+        add     x16, x16, #1
+        b       8b
+9:
+        strb    wzr, [x10, x16]
+        mov     x25, x12
+        mov     x0, x10
+        add     x1, x28, x26, lsl #2
+        mov     x2, #MAX_PROMPT_TOKENS
+        sub     x2, x2, x26
+        mov     x3, #0                          // raw = 0
+        ldr     w4, [x24, #0]
+        and     x4, x4, #WF_THINK
+        bl      tok_build_chat_prompt
+        add     x26, x26, x0
+        b       .Lw_seg_next
+        // SCORE: GROUP / CAND markers, kept with the token offset they stand at
+.Lw_seg_mark:
+        LDQ     w10, w_mode
+        cbz     w10, .Lw_err
+        cmp     w20, #SEG_CAND
+        b.hi    .Lw_err
+        cbnz    w21, .Lw_err
+        LDQ     w11, w_nmarks
+        cmp     w11, #W_MAX_MARKS
+        b.hs    .Lw_err
+        ADDR    x12, w_marks
+        add     x12, x12, x11, lsl #3
+        stp     w20, w26, [x12]
+        add     w11, w11, #1
+        STQ     w11, w_nmarks
+.Lw_seg_next:
+        sub     x27, x27, #1
+        b       .Lw_seg
+.Lw_seg_done:
+        // GENERATE with BIAS: {u32 n, n x {u32 token id, f32 bias}} after
+        // the segments; |bias| <= 100. The entries stay in w_rx.
+        LDQ     w10, w_mode
+        cbnz    w10, 16f
+        ldr     w10, [x24, #0]
+        tbz     w10, #4, 16f
+        mov     w0, #WE_SEGMENT
+        add     x10, x25, #4
+        cmp     x10, x19
+        b.hi    .Lw_err
+        ldr     w11, [x24, x25]                 // n
+        mov     x25, x10
+        mov     w0, #WE_FIELD
+        cbz     w11, .Lw_err
+        cmp     w11, #W_MAX_BIAS
+        b.hi    .Lw_err
+        mov     w0, #WE_SEGMENT
+        add     x10, x25, x11, lsl #3
+        cmp     x10, x19
+        b.hi    .Lw_err
+        add     x12, x24, x25
+        STQ     x12, w_bias_ptr
+        mov     x25, x10
+        ldr     x14, [x23, #CTX_VOCAB_SIZE]
+        mov     w16, #0x42C80000                // 100.0f
+        mov     x13, x11
+14:
+        ldp     w15, w17, [x12], #8
+        mov     w0, #WE_TOKEN
+        cmp     x15, x14
+        b.hs    .Lw_err
+        mov     w0, #WE_FIELD
+        and     w17, w17, #0x7FFFFFFF           // NaN and infinity are larger
+        cmp     w17, w16
+        b.hi    .Lw_err
+        subs    x13, x13, #1
+        b.ne    14b
+        STQ     w11, w_nbias
+16:
+        mov     w0, #WE_SEGMENT
+        cmp     x25, x19                        // no trailing bytes
+        b.ne    .Lw_err
+        LDQ     w10, w_mode
+        cbnz    w10, .Lw_score_run
+        mov     w0, #WE_EMPTY
+        cbz     x26, .Lw_err
+        mov     w0, #WE_PROMPT_LEN
+        ldr     x10, [x23, #CTX_MAX_SEQ]
+        cmp     x26, x10
+        b.hi    .Lw_err
+
+        // ---- apply the request and run it ----
+        ldr     w20, [x24, #0]                  // flags
+        ldr     w10, [x24, #4]
+        STQ     x10, opt_max_tok
+        ldr     w10, [x24, #8]
+        STQ     w10, opt_temp
+        ldr     w10, [x24, #12]
+        STQ     w10, opt_topp
+        mov     w10, #0                         // LOGPROBS: top_n + 1
+        tbz     w20, #3, 15f
+        ldr     w10, [x24, #28]
+        add     w10, w10, #1
+15:
+        STQ     w10, w_lp_on
+        tbz     w20, #2, 10f                    // WF_SEED: reseed (0 -> 1, as --seed)
+        ldr     x10, [x24, #16]
+        cbnz    x10, 11f
+        mov     x10, #1
+11:
+        STQ     x10, opt_rng
+10:
+        tbz     w20, #0, 12f                    // WF_RESET: new conversation
+        STQ     xzr, g_chat_pos
+12:
+        STQ     wzr, w_stop
+        STQ     wzr, w_flags
+        STQ     wzr, w_exit
+        mov     x0, x26
+        bl      run_tokens
+.Lw_done:
+
+        // DONE: {u32 stop, flags, n_prompt, n_gen, u64 prefill_ns, decode_ns,
+        //        u32 ctx_pos, max_seq}
+        ADDR    x24, w_tx
+        LDQ     w10, w_stop
+        str     w10, [x24, #8]
+        LDQ     w10, w_flags
+        str     w10, [x24, #12]
+        LDQ     x10, w_n_prompt
+        str     w10, [x24, #16]
+        LDQ     x10, w_n_gen
+        str     w10, [x24, #20]
+        LDQ     x10, tm_prefill_end
+        LDQ     x11, tm_prefill_start
+        sub     x10, x10, x11
+        str     x10, [x24, #24]
+        LDQ     x10, tm_decode_end
+        LDQ     x11, tm_decode_start
+        sub     x10, x10, x11
+        str     x10, [x24, #32]
+        LDQ     x10, w_pos
+        str     w10, [x24, #40]
+        ldr     x10, [x23, #CTX_MAX_SEQ]
+        str     w10, [x24, #44]
+        mov     w0, #WT_DONE
+        mov     x1, #40
+        bl      w_send_tx
+        LDQ     w10, w_exit
+        cbz     w10, .Lw_loop
+        cmp     w10, #1
+        b.eq    .Lshutdown                      // stdin closed during generation
+        mov     w0, #WE_PROTOCOL
+        b       .Lw_fatal
+
+        // ---- SCORE: {u32 flags (THINK only), u32 n_segments, u64 0}, then
+        // segments: the shared prefix, then per group a GROUP marker, the
+        // group's own prompt tokens, and per candidate a CAND marker and its
+        // tokens ----
+.Lw_score:
+        mov     w0, #WE_FIELD
+        cmp     x19, #W_SCORE_FIXED
+        b.lo    .Lw_err
+        ADDR    x24, w_rx
+        ldr     w10, [x24, #0]                  // flags
+        tst     w10, #0xFFFFFFFD
+        b.ne    .Lw_err
+        ldr     x10, [x24, #8]                  // reserved
+        cbnz    x10, .Lw_err
+        mov     w0, #WE_SEGMENT
+        ldr     w27, [x24, #4]                  // n_segments
+        cbz     w27, .Lw_err
+        cmp     w27, #W_MAX_SEGMENTS
+        b.hi    .Lw_err
+        mov     w10, #1
+        STQ     w10, w_mode
+        STQ     wzr, w_nmarks
+        mov     x25, #W_SCORE_FIXED
+        mov     x26, #0
+        ldr     x28, [x23, #CTX_BUF_PROMPT]
+        b       .Lw_seg
+.Lw_score_run:
+        STQ     wzr, w_stop
+        STQ     wzr, w_flags
+        STQ     wzr, w_exit
+        mov     x0, x26
+        bl      run_score
+        cbz     x0, .Lw_done
+        // fall through: request rejected
+
+.Lw_err:                                        // w0 = code; request rejected
+        bl      w_send_error
+        b       .Lw_loop
+.Lw_fatal:                                      // w0 = code; cannot resync
+        bl      w_send_error
+        mov     x0, #EXIT_WORKER
+        bl      sys_exit_group
+
+// ----------------------------------------------------------------------------
+// int64 w_read_exact(void *buf in x0, uint64 n in x1) -> x0
+// Reads exactly n bytes from fd 0 (retries short reads and EINTR).
+// 0 = done, 1 = EOF/error before the first byte, 2 = EOF/error after it.
+// ----------------------------------------------------------------------------
+        .type w_read_exact, %function
+w_read_exact:
+        mov     x9, x0
+        mov     x10, x1
+        mov     x11, #0                         // got
+1:
+        cmp     x11, x10
+        b.hs    3f
+        mov     x0, #0
+        add     x1, x9, x11
+        sub     x2, x10, x11
+        mov     x8, #SYS_read
+        svc     #0
+        cmn     x0, #4                          // EINTR
+        b.eq    1b
+        cmp     x0, #0
+        b.le    2f
+        add     x11, x11, x0
+        b       1b
+2:
+        cmp     x11, #0
+        mov     x0, #1
+        cinc    x0, x0, ne                      // 2 if some bytes were read
+        ret
+3:
+        mov     x0, #0
+        ret
+        .size w_read_exact, . - w_read_exact
+
+// ----------------------------------------------------------------------------
+// void w_send_tx(uint32 type in w0, uint64 payload_len in x1)
+// Sends the frame whose payload the caller put at w_tx + 8. Exits on a
+// write error (front end gone).
+// ----------------------------------------------------------------------------
+        .type w_send_tx, %function
+w_send_tx:
+        stp     x29, x30, [sp, #-16]!
+        mov     x29, sp
+        ADDR    x9, w_tx
+        str     w1, [x9]
+        lsl     w0, w0, #8
+        orr     w0, w0, #W_VERSION              // u8 version, u8 type, u16 0
+        str     w0, [x9, #4]
+        add     x2, x1, #8
+        mov     x1, x9
+        mov     x0, #1
+        bl      sys_write_all
+        cbnz    x0, w_write_failed
+        ldp     x29, x30, [sp], #16
+        ret
+        .size w_send_tx, . - w_send_tx
+
+w_write_failed:
+        mov     x0, #EXIT_WORKER
+        bl      sys_exit_group
+
+// ----------------------------------------------------------------------------
+// void w_send_error(uint32 code in w0): ERROR {u32 code, u32 len, msg}
+// ----------------------------------------------------------------------------
+        .type w_send_error, %function
+w_send_error:
+        stp     x29, x30, [sp, #-32]!
+        mov     x29, sp
+        str     x19, [sp, #16]
+        ADDR    x9, w_tx
+        str     w0, [x9, #8]
+        ADDR    x10, w_err_tab
+        ldr     x19, [x10, x0, lsl #3]          // message (code < table size)
+        mov     x0, x19
+        bl      str_len
+        ADDR    x9, w_tx
+        str     w0, [x9, #12]
+        mov     x10, #0                         // copy message after the code
+1:
+        cmp     x10, x0
+        b.hs    2f
+        ldrb    w11, [x19, x10]
+        add     x12, x9, x10
+        strb    w11, [x12, #16]
+        add     x10, x10, #1
+        b       1b
+2:
+        add     x1, x0, #8
+        mov     w0, #WT_ERROR
+        bl      w_send_tx
+        ldr     x19, [sp, #16]
+        ldp     x29, x30, [sp], #32
+        ret
+        .size w_send_error, . - w_send_error
+
+// ----------------------------------------------------------------------------
+// uint64 w_emit_token(uint64 token in x0) -> x0 = 1 to stop generation
+// TOKEN frame {u32 id, u32 nbytes, bytes}, then w_poll_cancel.
+// ----------------------------------------------------------------------------
+        .type w_emit_token, %function
+w_emit_token:
+        stp     x29, x30, [sp, #-48]!
+        mov     x29, sp
+        stp     x19, x20, [sp, #16]
+        str     x21, [sp, #32]
+        mov     x19, x0
+        mov     x20, #0                         // byte offset
+        mov     x21, #0                         // byte count
+        ADDR    x9, g_ctx
+        ldr     x10, [x9, #CTX_VOCAB_SIZE]
+        cmp     x19, x10
+        b.hs    1f
+        ldr     x10, [x9, #CTX_TOK_OFFS_PTR]
+        add     x10, x10, x19, lsl #2
+        ldp     w11, w12, [x10]
+        cmp     w12, w11
+        b.ls    1f
+        mov     x20, x11
+        sub     x21, x12, x11
+1:
+        ADDR    x1, w_tx
+        add     w10, w21, #8
+        str     w10, [x1]
+        mov     w10, #(W_VERSION | (WT_TOKEN << 8))
+        str     w10, [x1, #4]
+        str     w19, [x1, #8]
+        str     w21, [x1, #12]
+        mov     x0, #1
+        mov     x2, #16
+        bl      sys_write_all
+        cbnz    x0, w_write_failed
+        cbz     x21, 2f
+        ADDR    x9, g_ctx
+        ldr     x1, [x9, #CTX_TOK_BYTES_PTR]
+        add     x1, x1, x20
+        mov     x2, x21
+        mov     x0, #1
+        bl      sys_write_all
+        cbnz    x0, w_write_failed
+2:
+        bl      w_poll_cancel
+        ldp     x19, x20, [sp, #16]
+        ldr     x21, [sp, #32]
+        ldp     x29, x30, [sp], #48
+        ret
+        .size w_emit_token, . - w_emit_token
+
+// ----------------------------------------------------------------------------
+// uint64 w_poll_cancel(void) -> x0 = 1 to stop generation
+// Non-blocking check of stdin between tokens (ppoll, zero timeout). A CANCEL
+// frame stops with WS_CANCELLED; EOF stops with WS_CANCELLED and w_exit = 1
+// (shut down after DONE); any other frame stops with WS_ERROR and w_exit = 2
+// (DONE, then ERROR WE_PROTOCOL, then exit). Frame: [sp+16] timespec {0, 0},
+// [sp+32] struct pollfd {fd 0, POLLIN}.
+// ----------------------------------------------------------------------------
+        .type w_poll_cancel, %function
+w_poll_cancel:
+        stp     x29, x30, [sp, #-48]!
+        mov     x29, sp
+        stp     xzr, xzr, [sp, #16]
+        mov     x10, #1
+        lsl     x10, x10, #32                   // fd = 0, events = POLLIN, revents = 0
+        str     x10, [sp, #32]
+        add     x0, sp, #32
+        mov     x1, #1
+        add     x2, sp, #16
+        mov     x3, #0
+        mov     x4, #0
+        mov     x8, #SYS_ppoll
+        svc     #0
+        cmp     x0, #0
+        b.le    .Lpc_none                       // nothing pending (or EINTR / error)
+        ADDR    x0, w_rx_hdr
+        mov     x1, #8
+        bl      w_read_exact
+        cbz     x0, 1f
+        mov     w10, #1                         // EOF: front end gone
+        STQ     w10, w_exit
+        mov     w10, #WS_CANCELLED
+        b       .Lpc_stop
+1:
+        ADDR    x9, w_rx_hdr
+        ldr     x10, [x9]
+        movz    x11, #(W_VERSION | (WT_CANCEL << 8)), lsl #32
+        cmp     x10, x11                        // len 0, version 1, CANCEL, reserved 0
+        mov     w10, #WS_CANCELLED
+        b.eq    .Lpc_stop
+        mov     w10, #2
+        STQ     w10, w_exit
+        mov     w10, #WS_ERROR
+.Lpc_stop:
+        STQ     w10, w_stop
+        mov     x0, #1
+        ldp     x29, x30, [sp], #48
+        ret
+.Lpc_none:
+        mov     x0, #0
+        ldp     x29, x30, [sp], #48
+        ret
+        .size w_poll_cancel, . - w_poll_cancel
+
+// ----------------------------------------------------------------------------
+// uint64 run_score(uint64 n_tokens in x0) -> x0 = 0 (ran, DONE fields
+// stored) or a WE_* code (nothing ran).
+// SCORE: one forward pass per prompt token, no generation. The prompt buffer
+// holds the shared prefix, then per group its own prompt tokens and its
+// candidates' tokens; w_marks says where each starts. Per candidate the
+// log-probabilities of its tokens are summed; a candidate of one token costs
+// no pass of its own. Always starts at KV position 0 and leaves it there.
+// x19 = marks, x20 = n_marks, x21 = pos, x22 = prompt buffer, x23 = n_tokens,
+// x24 = g_ctx, x25 = mark index, x26 = prefix length, x27 = token index,
+// x28 = end of the mark's tokens / scratch
+// ----------------------------------------------------------------------------
+        .type run_score, %function
+run_score:
+        stp     x29, x30, [sp, #-96]!
+        mov     x29, sp
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        stp     x25, x26, [sp, #64]
+        stp     x27, x28, [sp, #80]
+        mov     x23, x0
+        ADDR    x24, g_ctx
+        ADDR    x19, w_marks
+        LDQ     w20, w_nmarks
+        ldr     x22, [x24, #CTX_BUF_PROMPT]
+
+        // ---- validation: GROUP (CAND+) (GROUP (CAND+))* ----
+        mov     w0, #WE_SEGMENT
+        cmp     x20, #2
+        b.lo    .Lrs_ret
+        ldr     w10, [x19]
+        cmp     w10, #SEG_GROUP
+        b.ne    .Lrs_ret
+        ldr     w26, [x19, #4]                  // prefix length
+        mov     x25, #0
+        mov     x12, #0                         // prefix + the group's own tokens
+.Lrs_v:
+        cmp     x25, x20
+        b.hs    .Lrs_v_done
+        add     x9, x19, x25, lsl #3
+        ldp     w10, w11, [x9]                  // kind, first token
+        mov     x13, x23                        // end of its tokens
+        add     x14, x25, #1
+        cmp     x14, x20
+        b.hs    1f
+        ldr     w13, [x9, #12]
+1:
+        sub     x15, x13, x11                   // token count
+        cmp     w10, #SEG_GROUP
+        b.ne    .Lrs_v_cand
+        mov     w0, #WE_SEGMENT
+        cmp     x14, x20                        // a group needs a candidate
+        b.hs    .Lrs_ret
+        ldr     w16, [x9, #8]
+        cmp     w16, #SEG_CAND
+        b.ne    .Lrs_ret
+        add     x12, x26, x15
+        cbnz    x15, 2f
+        cbnz    x25, .Lrs_ret                   // only the first group may add nothing
+2:
+        mov     w0, #WE_EMPTY
+        cbz     x12, .Lrs_ret
+        mov     w0, #WE_PROMPT_LEN
+        ldr     x16, [x24, #CTX_MAX_SEQ]
+        cmp     x12, x16
+        b.hi    .Lrs_ret
+        b       .Lrs_v_next
+.Lrs_v_cand:
+        mov     w0, #WE_EMPTY
+        cbz     x15, .Lrs_ret
+        mov     w0, #WE_PROMPT_LEN              // all but its last token are fed
+        add     x16, x12, x15
+        sub     x16, x16, #1
+        ldr     x17, [x24, #CTX_MAX_SEQ]
+        cmp     x16, x17
+        b.hi    .Lrs_ret
+        mov     w0, #WE_TOKEN                   // ids the engine can generate
+        ldr     x17, [x24, #CTX_SAMPLE_N]
+3:
+        cmp     x11, x13
+        b.hs    .Lrs_v_next
+        ldr     w16, [x22, x11, lsl #2]
+        cmp     x16, x17
+        b.hs    .Lrs_ret
+        add     x11, x11, #1
+        b       3b
+.Lrs_v_next:
+        add     x25, x25, #1
+        b       .Lrs_v
+.Lrs_v_done:
+        // DeltaNet layers: room for two copies of the recurrent state
+        ldr     x10, [x24, #CTX_DN_ZERO_BYTES]
+        cbz     x10, 1f
+        LDQ     x11, w_snap
+        cbnz    x11, 1f
+        lsl     x0, x10, #1
+        bl      sys_mmap_anon
+        mov     x10, x0
+        mov     w0, #WE_NOMEM
+        tbnz    x10, #63, .Lrs_ret
+        STQ     x10, w_snap
+1:
+        bl      sys_clock_ns
+        STQ     x0, tm_prefill_start
+        STQ     x0, tm_prefill_end
+        STQ     x0, tm_decode_start
+        STQ     xzr, w_n_prompt
+        STQ     xzr, w_n_gen
+        mov     w10, #-1
+        STQ     w10, rs_gidx
+
+        // ---- shared prefix; logits only if the first group adds nothing ----
+        ldr     w10, [x19, #4]
+        ldr     w11, [x19, #12]
+        cmp     w10, w11
+        cset    x28, eq
+        mov     x27, #0
+.Lrs_pfx:
+        cmp     x27, x26
+        b.hs    .Lrs_pfx_done
+        add     x10, x27, #1
+        cmp     x10, x26
+        cset    x2, eq
+        and     x2, x2, x28
+        ldr     w0, [x22, x27, lsl #2]
+        mov     x1, x27
+        bl      rs_forward
+        cbnz    x0, .Lrs_cancel
+        add     x27, x27, #1
+        b       .Lrs_pfx
+.Lrs_pfx_done:
+        bl      sys_clock_ns
+        STQ     x0, tm_prefill_end
+        STQ     x0, tm_decode_start
+        mov     x0, #0
+        mov     x1, #0
+        bl      rs_state_copy
+
+        mov     x25, #0
+.Lrs_m:
+        cmp     x25, x20
+        b.hs    .Lrs_finish_ok
+        add     x9, x19, x25, lsl #3
+        ldp     w10, w27, [x9]                  // kind, first token
+        mov     x28, x23
+        add     x14, x25, #1
+        cmp     x14, x20
+        b.hs    1f
+        ldr     w28, [x9, #12]
+1:
+        cmp     w10, #SEG_GROUP
+        b.ne    .Lrs_cand
+
+        // ---- group: back to the end of the prefix, then its own tokens ----
+        LDQ     w10, rs_gidx
+        add     w10, w10, #1
+        STQ     w10, rs_gidx
+        STQ     wzr, rs_cidx
+        cbz     w10, 2f
+        mov     x0, #0
+        mov     x1, #1
+        bl      rs_state_copy
+2:
+        mov     x21, x26
+3:
+        cmp     x27, x28
+        b.hs    4f
+        add     x10, x27, #1
+        cmp     x10, x28
+        cset    x2, eq
+        ldr     w0, [x22, x27, lsl #2]
+        mov     x1, x21
+        bl      rs_forward
+        cbnz    x0, .Lrs_cancel
+        add     x27, x27, #1
+        add     x21, x21, #1
+        b       3b
+4:
+        STQ     x21, rs_gpos
+        bl      rs_prep
+        // first token of every candidate of the group, from these logits
+        add     x27, x25, #1
+        mov     x28, #0                         // candidates of more than one token
+5:
+        cmp     x27, x20
+        b.hs    7f
+        add     x9, x19, x27, lsl #3
+        ldp     w10, w11, [x9]
+        cmp     w10, #SEG_CAND
+        b.ne    7f
+        mov     x13, x23
+        add     x14, x27, #1
+        cmp     x14, x20
+        b.hs    6f
+        ldr     w13, [x9, #12]
+6:
+        sub     x13, x13, x11
+        cmp     x13, #1
+        cinc    x28, x28, hi
+        ldr     w0, [x22, x11, lsl #2]
+        bl      rs_lp
+        ADDR    x10, w_lps
+        str     d0, [x10, x27, lsl #3]
+        add     x27, x27, #1
+        b       5b
+7:
+        cbz     x28, .Lrs_m_next
+        mov     x0, #1
+        mov     x1, #0
+        bl      rs_state_copy
+        b       .Lrs_m_next
+
+        // ---- candidate: its further tokens, one pass each ----
+.Lrs_cand:
+        sub     x10, x28, x27
+        cmp     x10, #1
+        b.ls    .Lrs_send
+        mov     x0, #1
+        mov     x1, #1
+        bl      rs_state_copy
+        LDQ     x21, rs_gpos
+        sub     x28, x28, #1                    // the last token is not fed
+1:
+        cmp     x27, x28
+        b.hs    2f
+        ldr     w0, [x22, x27, lsl #2]
+        mov     x1, x21
+        mov     x2, #1
+        bl      rs_forward
+        cbnz    x0, .Lrs_cancel
+        add     x21, x21, #1
+        bl      rs_prep
+        add     x27, x27, #1
+        ldr     w0, [x22, x27, lsl #2]
+        bl      rs_lp
+        ADDR    x10, w_lps
+        ldr     d1, [x10, x25, lsl #3]
+        fadd    d1, d1, d0
+        str     d1, [x10, x25, lsl #3]
+        b       1b
+2:
+        add     x28, x28, #1
+.Lrs_send:
+        // SCORED {u32 group, u32 candidate, u32 n_tokens, u32 first token, f64 log-probability}
+        add     x9, x19, x25, lsl #3
+        ldr     w11, [x9, #4]
+        ADDR    x12, w_tx
+        LDQ     w10, rs_gidx
+        str     w10, [x12, #8]
+        LDQ     w10, rs_cidx
+        str     w10, [x12, #12]
+        add     w10, w10, #1
+        STQ     w10, rs_cidx
+        sub     x10, x28, x11
+        str     w10, [x12, #16]
+        ldr     w10, [x22, x11, lsl #2]
+        str     w10, [x12, #20]
+        ADDR    x10, w_lps
+        ldr     x10, [x10, x25, lsl #3]
+        str     x10, [x12, #24]
+        mov     w0, #WT_SCORED
+        mov     x1, #24
+        bl      w_send_tx
+        LDQ     x10, w_n_gen
+        add     x10, x10, #1
+        STQ     x10, w_n_gen
+.Lrs_m_next:
+        add     x25, x25, #1
+        b       .Lrs_m
+
+.Lrs_cancel:                                    // w_stop is set
+        LDQ     w10, w_flags
+        orr     w10, w10, #WD_KV_DISCARDED
+        STQ     w10, w_flags
+        b       .Lrs_finish
+.Lrs_finish_ok:
+        mov     w10, #WS_SCORED
+        STQ     w10, w_stop
+.Lrs_finish:
+        bl      sys_clock_ns
+        STQ     x0, tm_decode_end
+        STQ     xzr, w_pos
+        STQ     xzr, g_chat_pos
+        mov     x0, #0
+.Lrs_ret:
+        ldp     x19, x20, [sp, #16]
+        ldp     x21, x22, [sp, #32]
+        ldp     x23, x24, [sp, #48]
+        ldp     x25, x26, [sp, #64]
+        ldp     x27, x28, [sp, #80]
+        ldp     x29, x30, [sp], #96
+        ret
+        .size run_score, . - run_score
+
+// uint64 rs_forward(token in w0, pos in x1, compute_logits in x2) -> x0 = 1
+// when a CANCEL (or the end of stdin) arrived instead; counts the pass.
+        .type rs_forward, %function
+rs_forward:
+        stp     x29, x30, [sp, #-48]!
+        mov     x29, sp
+        stp     x19, x20, [sp, #16]
+        str     x21, [sp, #32]
+        mov     w19, w0
+        mov     x20, x1
+        mov     x21, x2
+        bl      w_poll_cancel
+        cbnz    x0, 1f
+        mov     x0, x19
+        mov     x1, x20
+        mov     x2, x21
+        bl      transformer_forward
+        LDQ     x10, w_n_prompt
+        add     x10, x10, #1
+        STQ     x10, w_n_prompt
+        mov     x0, #0
+1:
+        ldp     x19, x20, [sp, #16]
+        ldr     x21, [sp, #32]
+        ldp     x29, x30, [sp], #48
+        ret
+        .size rs_forward, . - rs_forward
+
+// void rs_prep(void): from the logits of the last pass, over the ids the
+// engine can generate: rs_lmax = the largest logit, rs_logz = ln of its
+// probability (softmax_avx2 on a copy in the probability buffer), so that
+// ln p(t) = (logit[t] - rs_lmax) + rs_logz.
+        .type rs_prep, %function
+rs_prep:
+        stp     x29, x30, [sp, #-32]!
+        mov     x29, sp
+        str     x19, [sp, #16]
+        ADDR    x19, g_ctx
+        ldr     x10, [x19, #CTX_BUF_LOGITS]
+        ldr     x11, [x19, #CTX_BUF_PROBS]
+        ldr     x12, [x19, #CTX_SAMPLE_N]
+1:
+        ldr     w13, [x10], #4
+        str     w13, [x11], #4
+        subs    x12, x12, #1
+        b.ne    1b
+        ldr     x0, [x19, #CTX_BUF_PROBS]
+        ldr     x1, [x19, #CTX_SAMPLE_N]
+        bl      softmax_avx2
+        ldr     x0, [x19, #CTX_BUF_LOGITS]
+        ldr     x1, [x19, #CTX_SAMPLE_N]
+        bl      argmax_f32
+        ldr     x10, [x19, #CTX_BUF_LOGITS]
+        ldr     w11, [x10, x0, lsl #2]
+        STQ     w11, rs_lmax
+        ldr     x10, [x19, #CTX_BUF_PROBS]
+        ldr     s0, [x10, x0, lsl #2]
+        fcvt    d0, s0
+        bl      log_f64
+        STQ     d0, rs_logz
+        ldr     x19, [sp, #16]
+        ldp     x29, x30, [sp], #32
+        ret
+        .size rs_prep, . - rs_prep
+
+// double rs_lp(token in w0) -> d0 = ln p(token), after rs_prep.
+// Clobbers only x9, x10, v0, v1.
+        .type rs_lp, %function
+rs_lp:
+        ADDR    x10, g_ctx
+        ldr     x10, [x10, #CTX_BUF_LOGITS]
+        ldr     s0, [x10, x0, lsl #2]
+        LDQ     s1, rs_lmax
+        fcvt    d0, s0
+        fcvt    d1, s1
+        fsub    d0, d0, d1
+        LDQ     d1, rs_logz
+        fadd    d0, d0, d1
+        ret
+        .size rs_lp, . - rs_lp
+
+// void w_emit_logprobs(token in x0): LOGPROBS frame for the token about to be
+// sent: {f64 ln p(token), u32 n, u32 0, n x {u32 id, u32 nbytes, f64 ln p,
+// bytes}}, the n = top_n most likely ids in falling order (argmax_f32 with
+// the ids already listed masked out, so ties go to the lower id). Over the
+// ids the engine can generate, from the logits the token was picked from
+// (after the bias, before the temperature). A token text over W_LP_BYTES
+// bytes is sent as 0 bytes. Frame: [sp + 64] = top_n x {u32 id, u32 logit}.
+        .type w_emit_logprobs, %function
+w_emit_logprobs:
+        stp     x29, x30, [sp, #-224]!
+        mov     x29, sp
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        mov     x19, x0
+        ADDR    x20, g_ctx
+        ADDR    x21, w_lpb
+        bl      rs_prep
+        mov     w0, w19
+        bl      rs_lp
+        str     d0, [x21, #8]
+        LDQ     w22, w_lp_on
+        sub     w22, w22, #1                    // top_n
+        str     w22, [x21, #16]
+        str     wzr, [x21, #20]
+        mov     x23, #24                        // bytes in w_lpb
+        mov     x24, #0
+1:
+        cmp     x24, x22
+        b.hs    4f
+        ldr     x0, [x20, #CTX_BUF_LOGITS]
+        ldr     x1, [x20, #CTX_SAMPLE_N]
+        bl      argmax_f32
+        ldr     x10, [x20, #CTX_BUF_LOGITS]
+        ldr     w11, [x10, x0, lsl #2]
+        add     x12, sp, #64
+        add     x12, x12, x24, lsl #3
+        stp     w0, w11, [x12]
+        add     x13, x21, x23                   // entry
+        str     w0, [x13]
+        mov     x14, #0                         // text offset, length
+        mov     x15, #0
+        ldr     x16, [x20, #CTX_TOK_OFFS_PTR]
+        add     x16, x16, x0, lsl #2
+        ldp     w16, w17, [x16]
+        cmp     w17, w16
+        b.ls    2f
+        mov     x14, x16
+        sub     x15, x17, x16
+        cmp     x15, #W_LP_BYTES
+        b.ls    2f
+        mov     x15, #0
+2:
+        str     w15, [x13, #4]
+        ldr     x16, [x20, #CTX_TOK_BYTES_PTR]
+        add     x16, x16, x14
+        add     x17, x13, #16
+        mov     x11, x15
+3:
+        cbz     x11, 5f
+        ldrb    w8, [x16], #1
+        strb    w8, [x17], #1
+        sub     x11, x11, #1
+        b       3b
+5:
+        add     x23, x23, #16
+        add     x23, x23, x15
+        bl      rs_lp                           // w0 = id; keeps x12, x13
+        str     d0, [x13, #8]
+        ldr     x10, [x20, #CTX_BUF_LOGITS]
+        ldr     w0, [x12]
+        mov     w11, #0xFF800000                // -inf: not picked again
+        str     w11, [x10, x0, lsl #2]
+        add     x24, x24, #1
+        b       1b
+4:
+        ldr     x10, [x20, #CTX_BUF_LOGITS]     // put the logits back, last first
+6:
+        cbz     x24, 7f
+        sub     x24, x24, #1
+        add     x12, sp, #64
+        add     x12, x12, x24, lsl #3
+        ldp     w0, w11, [x12]
+        str     w11, [x10, x0, lsl #2]
+        b       6b
+7:
+        sub     x10, x23, #8
+        str     w10, [x21]
+        mov     w10, #(W_VERSION | (WT_LOGPROBS << 8))
+        str     w10, [x21, #4]
+        mov     x0, #1
+        mov     x1, x21
+        mov     x2, x23
+        bl      sys_write_all
+        cbnz    x0, w_write_failed
+        ldp     x19, x20, [sp, #16]
+        ldp     x21, x22, [sp, #32]
+        ldp     x23, x24, [sp, #48]
+        ldp     x29, x30, [sp], #224
+        ret
+        .size w_emit_logprobs, . - w_emit_logprobs
+
+// void rs_state_copy(slot in x0, restore in x1): the DeltaNet state and conv
+// history to (0) or from (1) copy `slot` of w_snap. Nothing to do for a model
+// without DeltaNet layers: its only state is the KV cache, indexed by position.
+        .type rs_state_copy, %function
+rs_state_copy:
+        ADDR    x10, g_ctx
+        ldr     x12, [x10, #CTX_DN_ZERO_BYTES]  // multiple of 64
+        cbz     x12, 3f
+        ldr     x13, [x10, #CTX_BUF_DN_STATE]
+        LDQ     x14, w_snap
+        madd    x14, x0, x12, x14
+        cbz     x1, 1f
+        mov     x15, x13
+        mov     x13, x14
+        mov     x14, x15
+1:
+        ldp     q0, q1, [x13]
+        ldp     q2, q3, [x13, #32]
+        stp     q0, q1, [x14]
+        stp     q2, q3, [x14, #32]
+        add     x13, x13, #64
+        add     x14, x14, #64
+        subs    x12, x12, #64
+        b.ne    1b
+3:
+        ret
+        .size rs_state_copy, . - rs_state_copy
+
+        .section .rodata
+        .balign 8
+d_consts:
+        .quad   0x412E848000000000              // +0 d_1e6 = 1000000.0
+        .quad   0x41CDCD6500000000              // +8 d_1e9 = 1000000000.0
+
+        .balign 4
+w_fconsts:
+        .word   0x42C80000                      // 100.0f, max temperature
+        .balign 8
+w_err_tab:
+        .quad   w_e0, w_e1, w_e2, w_e3, w_e4, w_e5, w_e6, w_e7, w_e8, w_e9, w_e10, w_e11, w_e12
+w_e0:           .asciz "ok"
+w_e1:           .asciz "bad frame header"
+w_e2:           .asciz "unsupported protocol version"
+w_e3:           .asciz "frame too large"
+w_e4:           .asciz "unknown frame type"
+w_e5:           .asciz "invalid request field"
+w_e6:           .asciz "malformed segment list"
+w_e7:           .asciz "token id out of range"
+w_e8:           .asciz "prompt too long"
+w_e9:           .asciz "empty prompt"
+w_e10:          .asciz "unexpected frame during generation"
+w_e11:          .asciz "truncated frame"
+w_e12:          .asciz "out of memory"
+
+flg_m:          .asciz "-m"
+flg_p:          .asciz "-p"
+flg_n:          .asciz "-n"
+flg_t:          .asciz "-t"
+flg_c:          .asciz "-c"
+flg_think:      .asciz "--think"
+flg_raw:        .asciz "--raw"
+flg_tokens:     .asciz "--tokens"
+flg_temp:       .asciz "--temp"
+flg_topp:       .asciz "--topp"
+flg_seed:       .asciz "--seed"
+flg_dump:       .asciz "--dump-logits"
+flg_ptoks:      .asciz "--print-tokens"
+flg_chat:       .asciz "--chat"
+flg_worker:     .asciz "--worker"
+flg_kernel:     .asciz "--kernel"
+flg_q4kernel:   .asciz "--q4-kernel"
+flg_dump_all:   .asciz "--dump-all-logits"
+flg_midr:       .asciz "--midr"
+flg_numa0:      .asciz "--numa-interleave=0"
+flg_numa1:      .asciz "--numa-interleave=1"
+flg_numa_online: .asciz "--numa-online"
+flg_cpus:       .asciz "--cpus"
+flg_cg_root:    .asciz "--cgroup-root"
+flg_proc_cg:    .asciz "--proc-cgroup"
+flg_pretok:     .asciz "--pretok"
+flg_nopretok:   .asciz "--no-pretok"
+flg_h:          .asciz "-h"
+flg_help:       .asciz "--help"
+
+cmd_quit:       .asciz "/quit"
+cmd_exit_slash: .asciz "/exit"
+cmd_exit:       .asciz "exit"
+cmd_clear:      .asciz "/clear"
+cmd_new:        .asciz "/new"
+cmd_reset:      .asciz "/reset"
+cmd_think:      .asciz "/think"
+cmd_nothink:    .asciz "/nothink"
+
+def_prompt:     .asciz "Hello!"
+msg_nl:         .byte  10
+msg_comma:      .ascii ","
+msg_slash:      .asciz "/"
+msg_ptoks:      .asciz "PROMPT_TOKENS:"
+msg_gtoks:      .asciz "GEN_TOKENS:"
+msg_prefill:    .asciz "[asm-llm] prefill: "
+msg_decode:     .asciz "[asm-llm] decode : "
+msg_in:         .asciz " tok in "
+msg_ms_open:    .asciz " ms ("
+msg_tps_end:    .asciz " tok/s)\n"
+msg_tps_thr:    .asciz " tok/s, threads="
+msg_ctx_lbl:    .asciz ") ctx="
+msg_close_nl:   .asciz ")\n"
+msg_chat_help:  .asciz "Interactive Multi-Turn Chat (/clear, /think, /nothink, /quit)\n"
+msg_chat_prompt: .asciz "\nasm-llm> "
+msg_chat_cleared: .asciz "[chat] history cleared (ctx=0/"
+msg_ctx_full:   .asciz "[chat] context full, resetting KV-cache\n"
+msg_think_on:   .asciz "[mode] think=1\n"
+msg_think_off:  .asciz "[mode] think=0\n"
+msg_err_model:  .asciz "error: failed to load .asmbin model\n"
+msg_err_prompt: .asciz "error: empty prompt\n"
+msg_kernel_lbl: .asciz ", kernel="
+msg_q4kernel_lbl: .asciz ", q4="
+msg_err_q4build: .asciz "error: --q4-kernel needs the default fast build (run-time kernel selection)\n"
+msg_err_q4name: .asciz "error: unknown --q4-kernel name; one of:"
+msg_space:      .asciz " "
+msg_nl_z:       .asciz "\n"
+msg_err_kbuild: .asciz "error: --kernel needs the default fast build (run-time kernel selection)\n"
+msg_err_nbuild: .asciz "error: --numa-interleave needs the default fast build (run-time kernel selection)\n"
+msg_err_kname:  .asciz "error: unknown --kernel name; one of:"
+msg_err_kcpu:   .asciz "error: --kernel il8mmla needs the i8mm extension (HWCAP2_I8MM), which this CPU lacks\n"
+msg_err_cpu:    .asciz "error: this CPU lacks AArch64 dotprod (asimddp) and/or LSE atomics, required by asm-llm\n"
+msg_usage:
+        .ascii "asm-llm (pure AArch64 NEON Qwen3-0.6B Q8_0, zero libc)\n"
+        .ascii "Usage: asm-llm -m <model.asmbin> [options]\n"
+        .ascii "  -m <path>            Path to .asmbin model (required)\n"
+        .ascii "  -p <prompt>          Prompt text (default: Hello!)\n"
+        .ascii "  -n <max_tokens>      Max generated tokens (default: 128)\n"
+        .ascii "  -t <threads>         Thread count (default: auto)\n"
+        .ascii "  -c <ctx_len>         Max context / KV cache length (default: 2048)\n"
+        .ascii "  --chat               Interactive multi-turn chat (preserves KV-cache)\n"
+        .ascii "  --think              Enable Qwen3 <think> reasoning mode\n"
+        .ascii "  --raw                Do not wrap prompt in Qwen3 chat template\n"
+        .ascii "  --tokens <csv>       Pass exact comma-separated token IDs\n"
+        .ascii "  --temp <float>       Temperature (0.0 = greedy, default: 0.0)\n"
+        .ascii "  --topp <float>       Top-p threshold when temp > 0 (default: 0.95)\n"
+        .ascii "  --seed <uint>        PRNG seed for sampling (default: 42)\n"
+        .ascii "  --dump-logits <path> Dump float32 prefill logits to file\n"
+        .asciz "  --print-tokens       Print prompt & generated token IDs to stderr\n"
+
+        .bss
+        .balign 8
+opt_model:        .skip 8
+opt_prompt:       .skip 8
+opt_max_tok:      .skip 8
+opt_threads:      .skip 8
+opt_ctx_len:      .skip 8
+opt_tokens_csv:   .skip 8
+opt_dump_logits:  .skip 8
+opt_kernel:       .skip 8
+opt_q4_kernel:    .skip 8
+opt_q4_id:        .skip 8
+opt_dump_all:     .skip 8
+dump_all_fd:      .skip 8
+opt_midr:         .skip 8
+opt_numa:         .skip 8
+opt_numa_online:  .skip 8
+opt_cpus:         .skip 8
+opt_cg_root:      .skip 8
+opt_proc_cg:      .skip 8
+g_hwcap2:         .skip 8
+opt_rng:          .skip 8
+g_chat_pos:       .skip 8
+opt_temp:         .skip 4
+opt_topp:         .skip 4
+opt_think:        .skip 4
+opt_raw:          .skip 4
+opt_chat:         .skip 4
+opt_has_prompt:   .skip 4
+opt_print_toks:   .skip 4
+opt_worker:       .skip 4
+        .balign 8
+tm_prefill_start: .skip 8
+tm_prefill_end:   .skip 8
+tm_decode_start:  .skip 8
+tm_decode_end:    .skip 8
+tm_tmp:           .skip 8
+w_n_prompt:       .skip 8
+w_n_gen:          .skip 8
+w_pos:            .skip 8
+w_stop:           .skip 4
+w_flags:          .skip 4
+w_exit:           .skip 4
+w_mode:           .skip 4                       // 0 GENERATE, 1 SCORE
+w_nmarks:         .skip 4
+w_nbias:          .skip 4
+w_lp_on:          .skip 4                       // 0, or top_n + 1 of the running GENERATE
+rs_gidx:          .skip 4
+rs_cidx:          .skip 4
+rs_lmax:          .skip 4
+                  .balign 8
+w_bias_ptr:       .skip 8
+w_lpb:            .skip 8192                    // LOGPROBS frame
+w_snap:           .skip 8                       // 2 x CTX_DN_ZERO_BYTES, mapped at the first SCORE
+rs_gpos:          .skip 8
+rs_logz:          .skip 8
+w_marks:          .skip W_MAX_MARKS * 8         // {u32 kind, u32 token offset}
+w_lps:            .skip W_MAX_MARKS * 8         // f64 log-probability per CAND mark
+        .balign 16
+w_rx_hdr:         .skip 16
+w_tx:             .skip 256
+w_rx:             .skip W_MAX_PAYLOAD
+w_text:           .skip MAX_PROMPT_TOKENS + 16
+g_line_buf:       .skip 4096
