@@ -60,7 +60,7 @@ class Machine:
     """One QEMU boot of a disk image built from (efi, cfg text, model)."""
 
     def __init__(self, args, cfg, smp, model=None, machine="virt", net_port=None, timeout=180,
-                 pci_serial=False, qmp=False):
+                 pci_serial=False, qmp=False, netdev=None):
         self.dir = tempfile.mkdtemp(prefix="bm-")
         cfgf = os.path.join(self.dir, "llm.cfg")
         with open(cfgf, "w") as f:
@@ -77,7 +77,9 @@ class Machine:
              "-drive", "if=none,file=%s,format=raw,id=d0" % self.img,
              "-device", "nvme,drive=d0,serial=bm0,bootindex=0",
              "-serial", "file:" + self.log]
-        if net_port:
+        if netdev:          # the card on a backend of the caller's (tcp_test.py)
+            q += ["-netdev", netdev, "-device", "virtio-net-pci,netdev=n0"]
+        elif net_port:
             q += ["-netdev", "user,id=n0,hostfwd=tcp:127.0.0.1:%d-:8080" % net_port,
                   "-device", "virtio-net-pci,netdev=n0"]
         else:
