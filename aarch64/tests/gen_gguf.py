@@ -48,6 +48,10 @@ T_F32, T_Q8_0, T_Q4_K, T_Q6_K = 0, 8, 12, 14
 U32, I32, F32, BOOL, STR, ARR = 4, 5, 6, 7, 8, 9
 SPECIALS = {151643: b"<|endoftext|>", 151644: b"<|im_start|>", 151645: b"<|im_end|>"}
 USER_DEF = {151667: b"<think>", 151668: b"</think>"}
+# Qwen3.5: 248320 entries, the template tokens where Qwen3.5-2B has them, UNUSED entries from 248077 on
+VOCAB35 = 248320
+SPECIALS35 = {248044: b"<|endoftext|>", 248045: b"<|im_start|>", 248046: b"<|im_end|>", 248076: b"<|audio_pad|>"}
+USER_DEF35 = {248068: b"<think>", 248069: b"</think>"}
 
 
 def b2u():
@@ -62,11 +66,13 @@ def b2u():
     return {b: chr(c).encode() for b, c in zip(bs, cs)}
 
 
-def vocabulary(rng):
+def vocabulary(rng, q35=False):
     """tokens, types, merges: byte tokens at 1000 + b (newline at 198), words at fixed ids, merges from 2000."""
     enc = b2u()
-    tokens = [b"[PAD%d]" % i for i in range(VOCAB)]
-    types = [5] * VOCAB
+    n, specials, user_def, user, assistant = (
+        (VOCAB35, SPECIALS35, USER_DEF35, 846, 74455) if q35 else (VOCAB, SPECIALS, USER_DEF, 872, 77091))
+    tokens = [b"[PAD%d]" % i for i in range(n)]
+    types = [5] * n
     raw = {}
 
     def put(i, text, t=1):
@@ -75,12 +81,12 @@ def vocabulary(rng):
         raw[i] = text
     for b in range(256):
         put(198 if b == 10 else 1000 + b, bytes([b]))
-    for i, text in SPECIALS.items():
+    for i, text in specials.items():
         put(i, text, 3)
-    for i, text in USER_DEF.items():
+    for i, text in user_def.items():
         put(i, text, 4)
-    put(872, b"user")
-    put(77091, b"assistant")
+    put(user, b"user")
+    put(assistant, b"assistant")
     merges = []
     seen = {tokens[i] for i in raw}
     pool = [198 if b == 10 else 1000 + b for b in b" etaoinshrdlucmfwypvbgk,.\n"]
@@ -208,6 +214,78 @@ def build(rng, template, version=3, arch=b"qwen3", drop_key=None, key_as_string=
     return head + b"\0" * (-len(head) % 32) + bytes(data), len(head)
 
 
+def build35(rng, template, drop_key=None, extra_key=None, drop_tensor=None, no_gate_rows=False, drop_token=None,
+            interval=2, ab=T_Q8_0, shape=(64, 96, 4, 2, 1, 32), lin_heads=2, rot=16):
+    """A Qwen3.5-shaped file: layer l is full attention with an output gate when l + 1 is a multiple of
+    `interval`, else Gated DeltaNet (lin_heads heads of 128). ab: type of ssm_alpha / ssm_beta."""
+    dim, hidden, layers, heads, kv_heads, head_dim = shape
+    tokens, types, merges = vocabulary(rng, q35=True)
+    if drop_token:
+        i = tokens.index(drop_token)
+        tokens[i], types[i] = b"[PAD%d]" % i, 5
+    val, conv = lin_heads * 128, 3 * lin_heads * 128
+    keys = [("general.architecture", STR, b"qwen35"), ("general.type", STR, b"model"),
+            ("general.name", STR, b"synthetic"), ("qwen35.block_count", U32, layers),
+            ("qwen35.context_length", U32, 512), ("qwen35.embedding_length", U32, dim),
+            ("qwen35.feed_forward_length", U32, hidden), ("qwen35.attention.head_count", U32, heads),
+            ("qwen35.attention.head_count_kv", U32, kv_heads), ("qwen35.rope.freq_base", F32, 10000000.0),
+            ("qwen35.attention.layer_norm_rms_epsilon", F32, 1e-6), ("qwen35.attention.key_length", U32, head_dim),
+            ("qwen35.attention.value_length", U32, head_dim), ("qwen35.ssm.conv_kernel", U32, 4),
+            ("qwen35.ssm.state_size", U32, 128), ("qwen35.ssm.group_count", U32, lin_heads),
+            ("qwen35.ssm.time_step_rank", U32, lin_heads), ("qwen35.ssm.inner_size", U32, val),
+            ("qwen35.full_attention_interval", U32, interval), ("qwen35.rope.dimension_count", U32, rot),
+            ("tokenizer.ggml.model", STR, b"gpt2"), ("tokenizer.ggml.pre", STR, b"qwen35"),
+            ("tokenizer.ggml.tokens", ARR, (STR, tokens)), ("tokenizer.ggml.token_type", ARR, (I32, types)),
+            ("tokenizer.ggml.merges", ARR, (STR, merges)), ("tokenizer.ggml.eos_token_id", U32, 248046),
+            ("tokenizer.ggml.padding_token_id", U32, 248055), ("tokenizer.chat_template", STR, template),
+            ("general.quantization_version", U32, 2), ("general.file_type", U32, 7)]
+    keys = [k for k in keys if k[0] != drop_key]
+    if extra_key:
+        keys.append(extra_key)
+    q, kvd = heads * head_dim, kv_heads * head_dim
+    tens = [("output_norm.weight", T_F32, [dim]), ("token_embd.weight", T_Q8_0, [dim, VOCAB35])]
+    for l in range(layers):
+        b = "blk.%d." % l
+        if (l + 1) % max(interval, 1) == 0:
+            tens += [(b + "attn_k.weight", T_Q8_0, [dim, kvd]), (b + "attn_k_norm.weight", T_F32, [head_dim]),
+                     (b + "attn_norm.weight", T_F32, [dim]), (b + "attn_output.weight", T_Q8_0, [q, dim]),
+                     (b + "attn_q.weight", T_Q8_0, [dim, q if no_gate_rows else 2 * q]),
+                     (b + "attn_q_norm.weight", T_F32, [head_dim]), (b + "attn_v.weight", T_Q8_0, [dim, kvd])]
+        else:
+            tens += [(b + "attn_gate.weight", T_Q8_0, [dim, val]), (b + "attn_norm.weight", T_F32, [dim]),
+                     (b + "attn_qkv.weight", T_Q8_0, [dim, conv])]
+        tens += [(b + "ffn_down.weight", T_Q8_0, [hidden, dim]), (b + "ffn_gate.weight", T_Q8_0, [dim, hidden]),
+                 (b + "ffn_up.weight", T_Q8_0, [dim, hidden]), (b + "post_attention_norm.weight", T_F32, [dim])]
+        if (l + 1) % max(interval, 1) != 0:
+            tens += [(b + "ssm_a", T_F32, [lin_heads]), (b + "ssm_alpha.weight", ab, [dim, lin_heads]),
+                     (b + "ssm_beta.weight", ab, [dim, lin_heads]), (b + "ssm_conv1d.weight", T_F32, [4, conv]),
+                     (b + "ssm_dt.bias", T_F32, [lin_heads]), (b + "ssm_norm.weight", T_F32, [128]),
+                     (b + "ssm_out.weight", T_Q8_0, [val, dim])]
+    tens = [t for t in tens if t[0] != drop_tensor]
+    data = bytearray()
+    infos = b""
+    for name, t, dims in tens:
+        data += b"\0" * (-len(data) % 32)
+        off = len(data)
+        n = int(np.prod(dims))
+        if name.endswith("ssm_a"):                  # -exp(A_log)
+            data += (-rng.uniform(0.01, 0.8, n)).astype(np.float32).tobytes()
+        elif name.endswith("ssm_dt.bias"):
+            data += rng.uniform(-4, 4, n).astype(np.float32).tobytes()
+        elif name.endswith("ssm_conv1d.weight"):
+            data += rng.uniform(-0.6, 0.6, n).astype(np.float32).tobytes()
+        elif t == T_F32 and len(dims) == 2:         # ssm_alpha / ssm_beta as floats
+            data += (rng.uniform(-1, 1, n) / np.sqrt(dims[0])).astype(np.float32).tobytes()
+        elif t == T_F32:
+            data += rng.uniform(0.5, 1.5, n).astype(np.float32).tobytes()
+        else:
+            data += MAKE[t](rng, dims[1], dims[0])
+        infos += s(name.encode()) + struct.pack("<I", len(dims)) + b"".join(struct.pack("<Q", d) for d in dims)
+        infos += struct.pack("<IQ", t, off)
+    head = b"GGUF" + struct.pack("<IQQ", 3, len(tens), len(keys)) + b"".join(kv(*k) for k in keys) + infos
+    return head + b"\0" * (-len(head) % 32) + bytes(data)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
@@ -231,7 +309,8 @@ def main():
     T = "error: GGUF tensor "
     bad = {
         "bad-version": (dict(version=2), "error: failed to load .asmbin model"),
-        "bad-arch": (dict(arch=b"llama"), "error: not a Qwen3 GGUF file (general.architecture is not qwen3)"),
+        "bad-arch": (dict(arch=b"llama"),
+                     "error: not a Qwen3 or Qwen3.5 GGUF file (general.architecture is not qwen3 or qwen35)"),
         "bad-template": (dict(template=template + b" "),
                          "error: the chat template in the GGUF file is not a known Qwen template"),
         "bad-nokey": (dict(drop_key="qwen3.block_count"),
@@ -280,12 +359,40 @@ def main():
         blob, _ = build(np.random.default_rng(a.seed), tpl, **kw)
         open(os.path.join(a.out, name + ".gguf"), "wb").write(blob)
         files["bad"][name + ".gguf"] = line
+    # Qwen3.5 (general.architecture qwen35): Gated DeltaNet layers 0 and 2, full attention with an output
+    # gate in layers 1 and 3. q1 has ssm_alpha / ssm_beta as Q8_0 (a stock Q8_0 file), q2 as F32.
+    template35 = open(os.path.join(HERE, "qwen35_chat_template.jinja"), "rb").read()
+    K = "error: GGUF metadata key "
+    for name, kw in (("synth-q1.gguf", {}), ("synth-q2-f32ab.gguf", dict(ab=T_F32))):
+        open(os.path.join(a.out, name), "wb").write(build35(np.random.default_rng(a.seed + 2), template35, **kw))
+        files["good"].append(name)
+    bad35 = {
+        "bad35-template": (dict(template=template), "error: the chat template in the GGUF file is not a known Qwen template"),
+        "bad35-nokey": (dict(drop_key="qwen35.block_count"), K + "qwen35.block_count is missing or has an unexpected type"),
+        "bad35-nossm": (dict(drop_key="qwen35.ssm.state_size"),
+                        K + "qwen35.ssm.state_size is missing or has an unexpected type"),
+        "bad35-prefix": (dict(extra_key=("qwen3.block_count", U32, 4)),
+                         "error: GGUF metadata is malformed, or the file ends inside it"),
+        "bad35-interval": (dict(interval=0),
+                           "error: unsupported Gated DeltaNet shape (needs equal key and value heads, 1 to 32 heads, "
+                           "head dim 128, conv kernel 4)"),
+        "bad35-missing": (dict(drop_tensor="blk.0.ssm_conv1d.weight"), T + "blk.0.ssm_conv1d.weight is missing"),
+        "bad35-nogate": (dict(no_gate_rows=True),
+                         T + "blk.1.attn_q.weight does not have the shape the model's dimensions give"),
+        "bad35-token": (dict(drop_token=b"<think>"),
+                        "error: GGUF tokenizer: a token the Qwen chat template needs is not in the vocabulary"),
+    }
+    for name, (kw, line) in bad35.items():
+        tpl = kw.pop("template", template35)
+        open(os.path.join(a.out, name + ".gguf"), "wb").write(build35(np.random.default_rng(a.seed + 2), tpl, **kw))
+        files["bad"][name + ".gguf"] = line
+    bad.update(bad35)
     open(os.path.join(a.out, "bad-cut-meta.gguf"), "wb").write(good[:meta // 2])
     files["bad"]["bad-cut-meta.gguf"] = "error: GGUF metadata is malformed, or the file ends inside it"
     open(os.path.join(a.out, "bad-cut-data.gguf"), "wb").write(good[:len(good) - 4096])
     files["bad"]["bad-cut-data.gguf"] = "error: a tensor in the model header lies outside the file"
     json.dump(files, open(os.path.join(a.out, "gguf.json"), "w"), indent=1)
-    print("wrote %d files to %s (synth-g1.gguf: %d bytes)" % (2 + len(bad) + 4, a.out, len(good)))
+    print("wrote %d files to %s (synth-g1.gguf: %d bytes)" % (2 + len(bad) + 6, a.out, len(good)))
 
 
 if __name__ == "__main__":

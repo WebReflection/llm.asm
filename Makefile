@@ -1725,7 +1725,8 @@ test-baremetal-models-a64: $(BM_BUILD)/asmllm-fast/BOOTAA64.EFI $(A64_FAST_TARGE
 #   make test-gguf-real-a64 GGUF=x.gguf [GGUF_ASMBIN=export.asmbin]   a real file (slow under emulation)
 GGUF_DIR ?= $(BUILD)/gguf
 .PHONY: test-gguf-a64 test-gguf-real-a64
-$(GGUF_DIR)/gguf.json: $(A64_DIR)/tests/gen_gguf.py $(A64_DIR)/tests/qwen3_chat_template.jinja
+$(GGUF_DIR)/gguf.json: $(A64_DIR)/tests/gen_gguf.py $(A64_DIR)/tests/qwen3_chat_template.jinja \
+                       $(A64_DIR)/tests/qwen35_chat_template.jinja
 	$(PYTHON) $(A64_DIR)/tests/gen_gguf.py --out $(GGUF_DIR)
 
 test-gguf-a64: $(A64_EXACT_TARGET) $(A64_FAST_TARGET) $(GGUF_DIR)/gguf.json
