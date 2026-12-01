@@ -7,6 +7,7 @@ script is the whole network). Cases:
   token_empty  `token=` with nothing after it: the image must not say a token
                is required while serving everyone, and the power routes must
                stay closed (own boot)
+  path_log     control characters in the request path never reach the console
   malformed    truncated and inconsistent Ethernet / ARP / IPv4 / TCP headers,
                options that run past the header, fragments, bad lengths
   http         malformed request lines, headers, lengths and JSON bodies
@@ -107,6 +108,17 @@ def no_fault(t, m, what):
 
 # ---------------------------------------------------------------- cases ----
 
+def case_path_log(t, m):
+    marker = b"power: forged-line"
+    for path in (b"/x\n" + marker, b"/x\x1b[2J" + marker, b"/x\x00" + marker, b"/x\x7f" + marker, b"/\xff\xfe"):
+        d = exchange(t.net, t.port(), b"GET " + path + b" HTTP/1.1\r\nHost: t\r\n\r\n")
+        t.check(status(d) == 400, "path %r is refused with 400 (got %d)" % (path[:8], status(d)))
+    time.sleep(0.3)
+    s = m.serial()
+    s = s[s.find(b"http: listening"):]              # (the firmware clears the screen before that)
+    t.check(b"\n" + marker not in s and b"\x1b[2J" not in s and b"\x00" + marker not in s,
+            "no byte of those paths reached the console")
+    t.healthy("path_log")
 
 
 
@@ -414,7 +426,7 @@ def token_empty(args):
     return t.fails
 
 
-CASES = [("malformed", case_malformed), ("http", case_http), ("fuzz", case_fuzz)]
+CASES = [("path_log", case_path_log), ("malformed", case_malformed), ("http", case_http), ("fuzz", case_fuzz)]
 
 
 def main():

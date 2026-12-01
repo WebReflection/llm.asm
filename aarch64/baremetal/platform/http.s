@@ -208,6 +208,9 @@ http_conn:
         b.eq    5f
         cmp     x10, #7
         b.hs    .Lhc_400
+        sub     w12, w11, #'A'                  // capital letters only: the method and
+        cmp     w12, #25                        // the path are printed on the console
+        b.hi    .Lhc_400
         strb    w11, [x9, x10]
         add     x10, x10, #1
         b       4b
@@ -220,8 +223,9 @@ http_conn:
         b.eq    7f
         cmp     w11, #'?'
         b.eq    7f
-        cmp     w11, #'\r'
-        b.eq    .Lhc_400
+        sub     w13, w11, #0x21                 // printable ASCII only (a CR, a control
+        cmp     w13, #0x7E - 0x21               // character or a byte over 0x7E: 400)
+        b.hi    .Lhc_400
         cmp     x12, #63
         b.hs    7f
         strb    w11, [x26, x12]
