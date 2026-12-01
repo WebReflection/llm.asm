@@ -204,11 +204,13 @@
 .equ ME_DST,                64          // offset in the weights block
 .equ ME_THP,                72
 .equ ME_FMT,                80          // rows in the file: MF_*
-.equ ME_NSEG,               88          // 1 to 3 runs of rows (a fused matrix is several GGUF tensors)
+.equ ME_NSEG,               88          // 1 to 4 runs of rows (a fused matrix is several GGUF tensors)
 .equ ME_SEG,                96          // per run: file offset, rows
-.equ ME_XROWS,              144         // rows read behind the matrix's own (embedding only)
-.equ ME_SRS,                152         // bytes of a row in the file (a Q6_K row is shorter than its Q8_0 form)
-.equ ME_SIZE,               160
+.equ ME_XROWS,              160         // rows read behind the matrix's own (embedding only)
+.equ ME_SRS,                168         // bytes of a row in the file (a Q6_K row is shorter than its Q8_0 form)
+.equ ME_GRP,                176         // a run in ME_GMASK takes ME_GRP rows, leaves ME_GRP out, and so on
+.equ ME_GMASK,              184         //   (Qwen3.5 attn_q: per head the q rows, then the output gate rows)
+.equ ME_SIZE,               192
 .equ MF_ASMBIN,             0           // ME_FMT: rows as the engine has them
 .equ MF_GG_Q8_0,            1           //   GGUF Q8_0 blocks
 .equ MF_GG_Q4_K,            2           //   GGUF Q4_K super-blocks -> Q4_K rows (the same values)

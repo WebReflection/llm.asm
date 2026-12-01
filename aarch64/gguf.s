@@ -36,7 +36,7 @@
         .include "constants.inc"
 
         .text
-        .global gg_parse, gg_plan, gg_tokenizer, gg_q8_rows
+        .global gg_parse, gg_plan, gg_tokenizer, gg_q8_rows, gg_item
 
 .macro  ADDR reg, sym
         adrp    \reg, \sym
@@ -50,11 +50,16 @@
         .equ    GG_TYPE_Q4_K,   12
         .equ    GG_TYPE_Q6_K,   14
         // locals of gg_plan: the runs of the matrix being put together
-        .equ    PL_RUNS,        0               // 3 x {file offset, rows}
-        .equ    PL_FMT,         48              // MF_* of the runs, bytes of a row in the file
-        .equ    PL_SRS,         56
-        .equ    PL_V,           64              // a v_proj of another type: offset, format, row bytes
-        .equ    PL_SIZE,        96
+        .equ    PL_RUNS,        0               // 4 x {file offset, rows}
+        .equ    PL_FMT,         64              // MF_* of the runs, bytes of a row in the file
+        .equ    PL_SRS,         72
+        .equ    PL_V,           80              // a v_proj of another type: offset, format, row bytes
+        .equ    PL_GRP,         104             // ME_GRP, ME_GMASK of the matrix
+        .equ    PL_GMASK,       112
+        .equ    PL_SIZE,        128
+        // gg_item kinds (ld_add_citem)
+        .equ    GI_CONV,        1               // F32 [channel][tap] -> [tap][channel]; parameter: taps
+        .equ    GI_Q8F32,       2               // Q8_0 blocks -> F32
         .equ    HASH_BITS,      21              // token string -> id (working memory)
         .equ    TOK_NORMAL,     1
         .equ    TOK_UNUSED,     5
@@ -87,19 +92,35 @@
         .equ    GG_MG_N,        192
         .equ    GG_NT,          200             // tensors
         .equ    GG_NKV,         208
-        .equ    GG_SIZE,        256
-        // tensor record (gg_tens): layer * 11 + kind; then the embedding, the final norm
+        .equ    GG_Q35,         256             // values of keys 16..22 (qwen35 only)
+        .equ    GG_CONV_K,      GG_Q35
+        .equ    GG_STATE,       GG_Q35 + 8
+        .equ    GG_GROUPS,      GG_Q35 + 16
+        .equ    GG_RANK,        GG_Q35 + 24
+        .equ    GG_INNER,       GG_Q35 + 32
+        .equ    GG_INTERVAL,    GG_Q35 + 40
+        .equ    GG_ROT,         GG_Q35 + 48
+        .equ    GG_SPEC,        312             // 1 + id of the first token with each text of gg_spec_texts
+        .equ    GG_LIMIT,       384             // 1 + id of the last token that is not an UNUSED entry
+        .equ    GG_ARCH,        392             // 1 qwen3, 2 qwen35
+        .equ    GG_PFX,         400             // bit 0: a qwen3.* key was read, bit 1: a qwen35.* key
+        .equ    GG_TPLH,        408             // FNV-1a of the chat template
+        .equ    GG_KIDX,        416             // index in gg_keys of the key being read
+        .equ    GG_SIZE,        448
+        // tensor record (gg_tens): layer * TN_PER_LAYER + kind; then the embedding, the final norm
         .equ    TN_OFF,         0               // offset in the data section
         .equ    TN_TYPE,        8
         .equ    TN_D0,          16
         .equ    TN_D1,          24
         .equ    TN_SEEN,        32              // 1 + number of dimensions
         .equ    TN_SIZE,        40
-        .equ    TN_PER_LAYER,   11
+        .equ    TN_PER_LAYER,   21
         .equ    TN_EMB,         MODEL_MAX_LAYERS * TN_PER_LAYER
         .equ    TN_ONORM,       TN_EMB + 1
         .equ    TN_COUNT,       TN_ONORM + 1
         .equ    KEY_REQUIRED,   0x7FFF          // keys 0..14
+        .equ    KEY_Q35_FIRST,  16              // keys 16..22: qwen35 only
+        .equ    KEY_ALIAS,      22              // key 22 + i is key i (1..9) under the qwen35 prefix
 
 // ----------------------------------------------------------------------------
 // Unwinding. Each entry point saves x19-x28 in a 96-byte frame, notes sp in
@@ -274,6 +295,73 @@ gg_skip_strings:
         ldp     x29, x30, [sp], #48
         ret
 3:
+        FAIL    gg_e_meta
+
+// gg_walk_tokens(x0 count) -> x0 = bytes of the strings: gg_skip_strings for
+// the tokens array, noting in GG_SPEC the first token with each text of
+// gg_spec_texts (1 + its id).
+gg_walk_tokens:
+        stp     x29, x30, [sp, #-64]!
+        mov     x29, sp
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        mov     x19, x0
+        mov     x20, #0
+        mov     x21, #0                         // id
+1:
+        cmp     x21, x19
+        b.hs    9f
+        bl      gg_u64
+        cmp     x0, #GG_MAX_STR
+        b.hi    8f
+        mov     x22, x0
+        add     x20, x20, x0
+        sub     x9, x0, #1                      // the texts are 1 to 13 bytes long
+        cmp     x9, #12
+        b.hi    5f
+        bl      gg_need
+        mov     x23, x0
+        ADDR    x24, gg_spec_texts
+        mov     x12, #0
+2:
+        ldrb    w13, [x24]
+        cmp     x13, x22
+        b.ne    4f
+        mov     x14, #0
+3:
+        add     x15, x24, x14
+        ldrb    w16, [x15, #1]
+        ldrb    w17, [x23, x14]
+        cmp     w16, w17
+        b.ne    4f
+        add     x14, x14, #1
+        cmp     x14, x22
+        b.lo    3b
+        ADDR    x9, g_gg
+        add     x9, x9, x12, lsl #3
+        ldr     x10, [x9, #GG_SPEC]
+        cbnz    x10, 4f
+        add     x10, x21, #1
+        str     x10, [x9, #GG_SPEC]
+4:
+        add     x24, x24, #16
+        add     x12, x12, #1
+        cmp     x12, #9
+        b.lo    2b
+5:
+        mov     x0, x22
+        bl      gg_adv
+        add     x21, x21, #1
+        b       1b
+9:
+        mov     x0, x20
+        ldp     x19, x20, [sp, #16]
+        ldp     x21, x22, [sp, #32]
+        ldp     x23, x24, [sp, #48]
+        ldp     x29, x30, [sp], #64
+        ret
+8:
         FAIL    gg_e_meta
 
 // gg_skip_value(x0 type): move the cursor over a value of that type
@@ -472,6 +560,24 @@ gg_parse:
         bl      gg_skip_value
         b       .Lkv
 7:
+        str     x27, [x20, #GG_KIDX]
+        mov     x9, #0                          // which prefix the key has
+        sub     x10, x27, #1
+        cmp     x10, #9
+        b.hs    71f
+        mov     x9, #1
+        b       72f
+71:
+        cmp     x27, #KEY_Q35_FIRST
+        b.lo    72f
+        mov     x9, #2
+        cmp     x27, #KEY_ALIAS
+        b.ls    72f
+        sub     x27, x27, #KEY_ALIAS
+72:
+        ldr     x10, [x20, #GG_PFX]
+        orr     x10, x10, x9
+        str     x10, [x20, #GG_PFX]
         bl      gg_u32                          // value type
         mov     x28, x0
         ldr     x9, [x20, #GG_HAVE]
@@ -480,7 +586,7 @@ gg_parse:
         orr     x9, x9, x10
         str     x9, [x20, #GG_HAVE]
         cmp     x27, #15
-        b.eq    .Lkv_u32
+        b.hs    .Lkv_u32
         cmp     x27, #14
         b.eq    .Lkv_template
         cmp     x27, #11
@@ -504,6 +610,11 @@ gg_parse:
         b       .Lkv
 8:
         add     x9, x20, x27, lsl #3
+        cmp     x27, #KEY_Q35_FIRST
+        b.lo    81f
+        str     x0, [x9, #GG_Q35 - 8 * KEY_Q35_FIRST]
+        b       .Lkv
+81:
         str     x0, [x9, #GG_U32]
         b       .Lkv
 .Lkv_f32:
@@ -517,19 +628,31 @@ gg_parse:
         cmp     x28, #8
         b.ne    .Lkv_type
         bl      gg_str
-        ADDR    x2, gg_s_qwen3
-        mov     x3, #5
-        ADDR    x9, gg_s_gpt2
-        mov     x10, #4
-        cmp     x27, #0
-        csel    x2, x2, x9, eq
-        csel    x3, x3, x10, eq
+        cbz     x27, 91f
+        ADDR    x2, gg_s_gpt2
+        mov     x3, #4
         bl      gg_eq
         cbnz    x0, .Lkv
-        cbnz    x27, 9f
-        FAIL    gg_e_arch
-9:
         FAIL    gg_e_tokmodel
+91:
+        mov     x24, x0
+        mov     x25, x1
+        ADDR    x2, gg_s_qwen35                 // "qwen3": its first five characters
+        mov     x3, #5
+        bl      gg_eq
+        mov     x9, #1
+        cbnz    x0, 92f
+        mov     x0, x24
+        mov     x1, x25
+        ADDR    x2, gg_s_qwen35
+        mov     x3, #6
+        bl      gg_eq
+        mov     x9, #2
+        cbnz    x0, 92f
+        FAIL    gg_e_arch
+92:
+        str     x9, [x20, #GG_ARCH]
+        b       .Lkv
 .Lkv_template:
         cmp     x28, #8
         b.ne    .Lkv_type
@@ -539,15 +662,8 @@ gg_parse:
         movk    x2, #0x9ce4, lsl #32
         movk    x2, #0xcbf2, lsl #48
         bl      gg_fnv
-        ADDR    x9, gg_templates
-10:
-        ldr     x10, [x9], #8
-        cbz     x10, 11f
-        cmp     x10, x0
-        b.ne    10b
+        str     x0, [x20, #GG_TPLH]             // (checked when the architecture is known)
         b       .Lkv
-11:
-        FAIL    gg_e_template
 .Lkv_array:                                     // tokens, token types, merges
         cmp     x28, #9
         b.ne    .Lkv_type
@@ -563,7 +679,13 @@ gg_parse:
         cmp     x28, #8                         // strings
         b.ne    .Lkv_type
         mov     x0, x24
+        cmp     x27, #13
+        b.eq    121f
+        bl      gg_walk_tokens
+        b       122f
+121:
         bl      gg_skip_strings
+122:
         cmp     x27, #13
         b.eq    13f
         stp     x25, x24, [x20, #GG_TOK_OFF]
@@ -577,26 +699,79 @@ gg_parse:
         cmp     x28, #5                         // INT32
         b.ne    .Lkv_type
         stp     x25, x24, [x20, #GG_TT_OFF]
-        lsl     x0, x24, #2
+        mov     x25, #0                         // id
+        mov     x26, #0                         // 1 + the last id that is not an UNUSED entry
+123:
+        cmp     x25, x24
+        b.hs    125f
+        sub     x9, x24, x25
+        mov     x28, #0x10000
+        cmp     x9, x28
+        csel    x28, x9, x28, lo
+        lsl     x0, x28, #2
+        bl      gg_need
+        mov     x9, #0
+124:
+        ldr     w10, [x0, x9, lsl #2]
+        add     x11, x25, x9
+        add     x11, x11, #1
+        cmp     w10, #TOK_UNUSED
+        csel    x26, x26, x11, eq
+        add     x9, x9, #1
+        cmp     x9, x28
+        b.lo    124b
+        add     x25, x25, x28
+        lsl     x0, x28, #2
         bl      gg_adv
+        b       123b
+125:
+        str     x26, [x20, #GG_LIMIT]
         b       .Lkv
 .Lkv_type:
-        mov     x0, x27
+        ldr     x0, [x20, #GG_KIDX]
         b       gg_fail_key
 .Lkv_done:
         ldr     x9, [x20, #GG_HAVE]
-        mov     x27, #0
+        ldr     x11, [x20, #GG_ARCH]
+        mov     x12, #KEY_REQUIRED
+        cmp     x11, #2
+        b.ne    14f
+        movk    x12, #0x7F, lsl #16             // and keys 16..22
 14:
-        lsr     x10, x9, x27
-        tbz     x10, #0, 15f
-        add     x27, x27, #1
-        cmp     x27, #15
-        b.lo    14b
-        b       16f
+        bics    x10, x12, x9
+        b.eq    16f
+        rbit    x10, x10                        // the first one missing
+        clz     x0, x10
+        cmp     x11, #2
+        b.ne    15f
+        sub     x9, x0, #1
+        cmp     x9, #9
+        b.hs    15f
+        add     x0, x0, #KEY_ALIAS
 15:
-        mov     x0, x27
         b       gg_fail_key
 16:
+        ldr     x10, [x20, #GG_PFX]             // no key under the other architecture's prefix
+        mov     x12, #2
+        mov     x13, #1
+        cmp     x11, #2
+        csel    x12, x13, x12, eq
+        tst     x10, x12
+        b.ne    .Ltn_bad
+        ADDR    x9, gg_templates                // the built-in template stands for the file's
+        ADDR    x10, gg_templates35
+        cmp     x11, #2
+        csel    x9, x10, x9, eq
+        ldr     x0, [x20, #GG_TPLH]
+141:
+        ldr     x10, [x9], #8
+        cbz     x10, 142f
+        cmp     x10, x0
+        b.ne    141b
+        b       143f
+142:
+        FAIL    gg_e_template
+143:
         // ---- tensor table ----
         ldr     x22, [x20, #GG_NT]
 .Ltn:
@@ -699,7 +874,81 @@ gg_parse:
         str     x9, [x23, #HDR_OFF_TOKENIZER]
         mov     x9, #(1 << 40)
         str     x9, [x23, #HDR_LAYER_STRIDE]
-        b       gg_ok
+        ldr     x9, [x20, #GG_ARCH]
+        cmp     x9, #2
+        b.ne    gg_ok
+
+        // ---- Qwen3.5: the .asmbin v3 header with a layer table (scripts/ASMBIN_V3.md) ----
+        mov     w9, #ASMBIN_VERSION_V3
+        str     w9, [x23, #HDR_VERSION]
+        str     xzr, [x23, #HDR_LAYER_STRIDE]
+        mov     x9, #ASMBIN_V3_HEADER
+        str     x9, [x23, #HDR_OFF_LAYER_TABLE]
+        add     x10, x20, #GG_SPEC              // template ids: where the file has the texts
+        add     x12, x23, #HDR_TOK_ENDOFTEXT
+        mov     x13, #9
+21:
+        ldr     x9, [x10], #8
+        cbz     x9, 25f
+        sub     x9, x9, #1
+        str     w9, [x12], #4
+        subs    x13, x13, #1
+        b.ne    21b
+        ldr     x9, [x20, #GG_LIMIT]            // ids from the first trailing UNUSED entry on are never picked
+        str     w9, [x23, #HDR_ARGMAX_LIMIT]
+        ldr     w9, [x23, #HDR_TOK_IM_END]
+        str     w9, [x23, #HDR_EOS_1]
+        ldr     w9, [x23, #HDR_TOK_ENDOFTEXT]
+        str     w9, [x23, #HDR_EOS_2]
+        ldr     x9, [x20, #GG_RANK]             // Gated DeltaNet: key heads, value heads, their dims
+        str     w9, [x23, #HDR_N_LIN_K_HEADS]
+        ldr     x10, [x20, #GG_GROUPS]
+        str     w10, [x23, #HDR_N_LIN_V_HEADS]
+        ldr     x9, [x20, #GG_STATE]
+        str     w9, [x23, #HDR_LIN_K_DIM]
+        ldr     x12, [x20, #GG_INNER]
+        cbz     x10, 26f
+        udiv    x13, x12, x10
+        msub    x14, x13, x10, x12
+        cbnz    x14, 26f
+        str     w13, [x23, #HDR_LIN_V_DIM]
+        ldr     x9, [x20, #GG_CONV_K]
+        str     w9, [x23, #HDR_CONV_K]
+        ldr     x9, [x20, #GG_ROT]
+        str     w9, [x23, #HDR_ROT_DIM]
+        mov     w9, #(HDR_FLAG2_ATTN_OUT_GATE | HDR_FLAG2_NORMS_1PW_BAKED)
+        str     w9, [x23, #HDR_FLAGS2]
+        // layer l is full attention when l + 1 is a multiple of the interval, else Gated DeltaNet
+        ldr     x9, [x20, #GG_INTERVAL]
+        cbz     x9, 26f
+        ldr     x10, [x20, #GG_BLOCKS]
+        cmp     x10, #MODEL_MAX_LAYERS          // (too many: the header check says so)
+        b.hi    gg_ok
+        ADDR    x11, ld_desc
+        mov     x12, #0
+22:
+        cmp     x12, x10
+        b.hs    gg_ok
+        add     x12, x12, #1
+        udiv    x14, x12, x9
+        msub    x14, x14, x9, x12
+        cmp     x14, #0
+        cset    x14, ne
+        str     x14, [x11, #DESC_TYPE]
+        mov     x15, #0
+        mov     x17, #ASMBIN_V3_HEADER          // slots: a place the checks accept
+23:
+        add     x16, x11, x15, lsl #3
+        str     x17, [x16, #DESC_OFFS]
+        add     x15, x15, #1
+        cmp     x15, #16
+        b.lo    23b
+        add     x11, x11, #DESC_STRIDE
+        b       22b
+25:
+        FAIL    gg_e_specials35
+26:
+        FAIL    me_lin
         .size gg_parse, . - gg_parse
 
 // gg_fail_key(x0 key index): "error: GGUF metadata key NAME is missing or has an unexpected type"
@@ -965,11 +1214,13 @@ gg_tensor:
 gg_tname:
         ADDR    x1, gg_n_emb
         mov     x2, #17
-        cmp     x19, #TN_EMB
+        mov     x9, #TN_EMB
+        cmp     x19, x9
         b.eq    9f
         ADDR    x1, gg_n_onorm
         mov     x2, #18
-        cmp     x19, #TN_ONORM
+        mov     x9, #TN_ONORM
+        cmp     x19, x9
         b.eq    9f
         mov     x9, #TN_PER_LAYER
         udiv    x10, x19, x9                    // layer
@@ -1048,10 +1299,69 @@ gg_tname:
         .endif
 .endm
 
+// an F32 matrix of x21 rows of x25 floats for layer slot \slot, kept as
+// floats: F32 as it is, Q8_0 by gg_item (scale * value, exact)
+.macro  PLAN_FMAT kind, slot
+        add     x0, x23, #\kind
+        mov     x9, #TN_SIZE
+        ADDR    x10, gg_tens
+        madd    x10, x0, x9, x10
+        ldr     x9, [x10, #TN_TYPE]
+        cmp     x9, #GG_TYPE_F32
+        b.ne    101f
+        mov     x1, #GG_TYPE_F32
+        mov     x2, x25
+        mov     x3, x21
+        mul     x4, x25, x21
+        lsl     x4, x4, #2
+        bl      gg_tensor
+        mul     x1, x25, x21
+        lsl     x1, x1, #2
+        add     x2, x24, #LT_SLOT + \slot * 8
+        bl      ld_add_item
+        cbnz    x0, .Lgp_range
+        b       102f
+101:
+        mov     x1, #-1
+        mov     x2, x25
+        mov     x3, x21
+        bl      gg_tensor
+        cmp     x1, #MF_GG_Q8_0
+        b.ne    .Lgp_fmat
+        mul     x4, x2, x21
+        mul     x1, x25, x21
+        lsl     x1, x1, #2
+        add     x2, x24, #LT_SLOT + \slot * 8
+        mov     x3, #GI_Q8F32
+        mov     x5, x25
+        bl      ld_add_citem
+        cbnz    x0, .Lgp_range
+102:
+.endm
+// gate | up and down_proj of the layer (both architectures)
+.macro  PLAN_FFN
+        PLAN_SEG 0, 8, x26, x25                 // gate | up
+        PLAN_SEG 1, 9, x26, x25
+        lsl     x0, x26, #1
+        mov     x1, x25
+        add     x2, x24, #LT_SLOT + 4 * 8
+        mov     x3, #2
+        bl      gg_add_mat
+        strb    w0, [x24, #LT_WT_GU]
+        PLAN_SEG 0, 10, x25, x26                // ffn_down [dim, hidden]
+        mov     x0, x25
+        mov     x1, x26
+        add     x2, x24, #LT_SLOT + 5 * 8
+        mov     x3, #1
+        bl      gg_add_mat
+        strb    w0, [x24, #LT_WT_DOWN]
+.endm
+
         .type gg_plan, %function
 gg_plan:
         GG_ENTER
         sub     sp, sp, #PL_SIZE
+        stp     xzr, xzr, [sp, #PL_GRP]
         ldr     x25, [x19, #CTX_DIM]
         ldr     x26, [x19, #CTX_HIDDEN_DIM]
         ldr     x27, [x19, #CTX_Q_DIM]
@@ -1061,6 +1371,9 @@ gg_plan:
         mov     x24, x9
         mov     x22, #0
         mov     x23, #0
+        ldr     x9, [x19, #CTX_VERSION]
+        cmp     x9, #ASMBIN_VERSION_V3
+        b.eq    .Lgp35
 1:
         str     xzr, [x24, #LT_TYPE]
         add     x9, x27, x28, lsl #1
@@ -1119,21 +1432,7 @@ gg_plan:
         mov     x3, #1
         bl      gg_add_mat
         strb    w0, [x24, #LT_WT_OUT]
-        PLAN_SEG 0, 8, x26, x25                 // gate | up
-        PLAN_SEG 1, 9, x26, x25
-        lsl     x0, x26, #1
-        mov     x1, x25
-        add     x2, x24, #LT_SLOT + 4 * 8
-        mov     x3, #2
-        bl      gg_add_mat
-        strb    w0, [x24, #LT_WT_GU]
-        PLAN_SEG 0, 10, x25, x26                // ffn_down [dim, hidden]
-        mov     x0, x25
-        mov     x1, x26
-        add     x2, x24, #LT_SLOT + 5 * 8
-        mov     x3, #1
-        bl      gg_add_mat
-        strb    w0, [x24, #LT_WT_DOWN]
+        PLAN_FFN
         add     x24, x24, #LT_STRIDE
         add     x23, x23, #TN_PER_LAYER
         add     x22, x22, #1
@@ -1141,6 +1440,7 @@ gg_plan:
         cmp     x22, x9
         b.lo    1b
 
+.Lgp_emb:
         ldr     x21, [x19, #CTX_VOCAB_SIZE]     // tied embedding / LM head
         mov     x23, #TN_EMB
         PLAN_SEG 0, 0, x21, x25
@@ -1165,12 +1465,130 @@ gg_plan:
         cbnz    x0, .Lgp_range
         add     sp, sp, #PL_SIZE
         b       gg_ok
+
+        // ---- Qwen3.5: a layer is full attention with an output gate, or Gated DeltaNet ----
+.Lgp35:
+        mov     x9, #DESC_STRIDE
+        ADDR    x10, ld_desc
+        madd    x10, x22, x9, x10
+        ldr     w9, [x10, #DESC_TYPE]
+        str     x9, [x24, #LT_TYPE]
+        mov     w9, #LT_WT_FUSED
+        strb    w9, [x24, #LT_WT_V]
+        PLAN_VEC 0, x25, 0                      // attn_norm
+        PLAN_VEC 11, x25, 1                     // post_attention_norm
+        ldr     x9, [x24, #LT_TYPE]
+        cbnz    x9, .Lgp35_lin
+        ldr     x21, [x19, #CTX_HEAD_DIM]
+        PLAN_VEC 1, x21, 6                      // attn_q_norm
+        PLAN_VEC 2, x21, 7                      // attn_k_norm
+        // W_proj = q | k | v | gate. attn_q has, per head, head_dim rows of q
+        // and then head_dim rows of the output gate: two runs of every other block.
+        ldr     x9, [x19, #CTX_GATE_DIM]
+        add     x21, x27, x9
+        PLAN_SEG 0, 4, x21, x25
+        str     x27, [sp, #PL_RUNS + 8]
+        PLAN_SEG 1, 5, x28, x25
+        PLAN_SEG 2, 6, x28, x25
+        ldr     x9, [x19, #CTX_GATE_DIM]
+        add     x0, x27, x28, lsl #1
+        add     x0, x0, x9
+        str     x0, [x24, #LT_PROJ_M]
+        str     x27, [x24, #LT_OUT_K]
+        mov     x3, #3
+        cbz     x9, 4f
+        ldr     x10, [sp, #PL_RUNS]
+        ldr     x11, [sp, #PL_SRS]
+        ldr     x12, [x19, #CTX_HEAD_DIM]
+        madd    x10, x12, x11, x10
+        stp     x10, x27, [sp, #PL_RUNS + 48]
+        mov     x13, #9                         // runs 0 and 3
+        stp     x12, x13, [sp, #PL_GRP]
+        mov     x3, #4
+4:
+        mov     x1, x25
+        add     x2, x24, #LT_SLOT + 2 * 8
+        bl      gg_add_mat
+        strb    w0, [x24, #LT_WT_PROJ]
+        cbnz    w0, .Lgp_q35q4
+        stp     xzr, xzr, [sp, #PL_GRP]
+        PLAN_SEG 0, 7, x25, x27                 // attn_output [dim, q_dim]
+        mov     x0, x25
+        mov     x1, x27
+        add     x2, x24, #LT_SLOT + 3 * 8
+        mov     x3, #1
+        bl      gg_add_mat
+        strb    w0, [x24, #LT_WT_OUT]
+        cbnz    w0, .Lgp_q35q4
+        b       .Lgp35_ffn
+.Lgp35_lin:
+        ldr     x21, [x19, #CTX_CONV_DIM]       // ssm_conv1d: F32 [channel][tap] in the file
+        add     x0, x23, #15
+        mov     x1, #GG_TYPE_F32
+        mov     x2, #LIN_CONV_K
+        mov     x3, x21
+        lsl     x4, x21, #4
+        bl      gg_tensor
+        lsl     x1, x21, #4
+        add     x2, x24, #LT_SLOT + 6 * 8
+        mov     x3, #GI_CONV
+        mov     x4, x1
+        mov     x5, #LIN_CONV_K
+        bl      ld_add_citem
+        cbnz    x0, .Lgp_range
+        ldr     x21, [x19, #CTX_LIN_HEADS]
+        PLAN_VEC 16, x21, 7                     // ssm_a: -exp(A_log)
+        PLAN_VEC 17, x21, 8                     // ssm_dt.bias
+        ldr     x21, [x19, #CTX_LIN_DIM]
+        PLAN_VEC 18, x21, 9                     // ssm_norm
+        ldr     x21, [x19, #CTX_LIN_HEADS]
+        PLAN_FMAT 19, 10                        // ssm_beta
+        PLAN_FMAT 20, 11                        // ssm_alpha
+        ldr     x21, [x19, #CTX_CONV_DIM]       // W_proj = attn_qkv | attn_gate
+        PLAN_SEG 0, 12, x21, x25
+        ldr     x21, [x19, #CTX_VAL_DIM]
+        PLAN_SEG 1, 13, x21, x25
+        ldr     x9, [x19, #CTX_CONV_DIM]
+        add     x0, x9, x21
+        str     x0, [x24, #LT_PROJ_M]
+        str     x21, [x24, #LT_OUT_K]
+        mov     x1, x25
+        add     x2, x24, #LT_SLOT + 2 * 8
+        mov     x3, #2
+        bl      gg_add_mat
+        strb    w0, [x24, #LT_WT_PROJ]
+        cbnz    w0, .Lgp_q35q4
+        PLAN_SEG 0, 14, x25, x21                // ssm_out [dim, value width]
+        mov     x0, x25
+        mov     x1, x21
+        add     x2, x24, #LT_SLOT + 3 * 8
+        mov     x3, #1
+        bl      gg_add_mat
+        strb    w0, [x24, #LT_WT_OUT]
+        cbnz    w0, .Lgp_q35q4
+.Lgp35_ffn:
+        PLAN_FFN
+        ldrb    w9, [x24, #LT_WT_GU]
+        ldrb    w10, [x24, #LT_WT_DOWN]
+        orr     w9, w9, w10
+        cbnz    w9, .Lgp_q35q4
+        add     x24, x24, #LT_STRIDE
+        add     x23, x23, #TN_PER_LAYER
+        add     x22, x22, #1
+        ldr     x9, [x19, #CTX_N_LAYERS]
+        cmp     x22, x9
+        b.lo    .Lgp35
+        b       .Lgp_emb
 .Lgp_range:
         FAIL    me_range
 .Lgp_mixed:
         FAIL    gg_e_mixed
 .Lgp_embq4:
         FAIL    gg_e_embq4
+.Lgp_q35q4:
+        FAIL    gg_e_q35q4
+.Lgp_fmat:
+        FAIL    gg_e_fmat
         .size gg_plan, . - gg_plan
 
 // gg_add_mat(x0 M, x1 K, x2 address of the engine's pointer, x3 runs) -> x0 =
@@ -1197,6 +1615,10 @@ gg_add_mat:
         stp     x12, x13, [x19, #ME_SEG + 16]
         ldp     x12, x13, [x9, #PL_RUNS + 32]
         stp     x12, x13, [x19, #ME_SEG + 32]
+        ldp     x12, x13, [x9, #PL_RUNS + 48]
+        stp     x12, x13, [x19, #ME_SEG + 48]
+        ldp     x12, x13, [x9, #PL_GRP]
+        stp     x12, x13, [x19, #ME_GRP]
         ldp     x12, x13, [x9, #PL_FMT]         // format, bytes of a row in the file
         str     x13, [x19, #ME_SRS]
         stp     x12, x3, [x19, #ME_FMT]
@@ -1231,6 +1653,58 @@ gg_add_mat:
         ret
 8:
         FAIL    gg_e_meta
+
+// ----------------------------------------------------------------------------
+// gg_item(x0 kind, x1 src, x2 dst, x3 bytes at src, x4 parameter): an item
+// the engine keeps in another form than the file's (src is the scratch
+// buffer, so the read window is gone).
+//   GI_CONV    F32 [channels][taps] -> [taps][channels] (x4 = taps)
+//   GI_Q8F32   Q8_0 blocks -> F32: scale * value, exact in single precision
+// Leaf; clobbers x0-x3, x9-x13, v0, v1.
+// ----------------------------------------------------------------------------
+        .type gg_item, %function
+gg_item:
+        ADDR    x9, g_gg
+        str     xzr, [x9, #GG_WLEN]
+        cmp     x0, #GI_CONV
+        b.ne    3f
+        lsl     x9, x4, #2
+        udiv    x9, x3, x9                      // channels
+        mov     x10, #0
+1:
+        cmp     x10, x9
+        b.hs    9f
+        mov     x11, #0
+2:
+        ldr     w12, [x1], #4
+        madd    x13, x11, x9, x10
+        str     w12, [x2, x13, lsl #2]
+        add     x11, x11, #1
+        cmp     x11, x4
+        b.lo    2b
+        add     x10, x10, #1
+        b       1b
+3:
+        mov     x9, #34
+        udiv    x9, x3, x9                      // blocks
+4:
+        cbz     x9, 9f
+        ldrh    w10, [x1], #2
+        fmov    s0, w10
+        fcvt    s0, h0
+        mov     x11, #32
+5:
+        ldrsb   w12, [x1], #1
+        scvtf   s1, w12
+        fmul    s1, s1, s0
+        str     s1, [x2], #4
+        subs    x11, x11, #1
+        b.ne    5b
+        sub     x9, x9, #1
+        b       4b
+9:
+        ret
+        .size gg_item, . - gg_item
 
 // ----------------------------------------------------------------------------
 // gg_q8_rows(x0 src, x1 dst, x2 rows, x3 K): GGUF Q8_0 rows (K/32 blocks of
@@ -1791,7 +2265,11 @@ gg_tokenizer:
 .Lmg_bad:
         FAIL    gg_e_merge
 .Lmg_done:
-        // ---- the ids the engine has built in must be these tokens ----
+        // ---- the ids the engine has built in must be these tokens (Qwen3;
+        // the ids of a Qwen3.5 file are where gg_parse found the texts) ----
+        ldr     x9, [x19, #CTX_VERSION]
+        cmp     x9, #ASMBIN_VERSION_V3
+        b.eq    25f
         ADDR    x21, gg_specials
 23:
         ldr     w9, [x21], #4
@@ -1911,7 +2389,7 @@ gg_lookup:
 gg_scalar_size: .byte   1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8
 // offsets in g_gg of the header's dim, hidden_dim, n_layers, n_heads, n_kv_heads, head_dim
 gg_hdr_fields:  .byte   GG_EMB, GG_FF, GG_BLOCKS, GG_HEADS, GG_HEADS_KV, GG_KEY_LEN
-gg_s_qwen3:     .ascii  "qwen3"
+gg_s_qwen35:    .ascii  "qwen35"
 gg_s_gpt2:      .ascii  "gpt2"
 gg_n_emb:       .asciz  "token_embd.weight"
 gg_n_onorm:     .asciz  "output_norm.weight"
@@ -1932,6 +2410,51 @@ gg_k12:         .asciz  "tokenizer.ggml.token_type"
 gg_k13:         .asciz  "tokenizer.ggml.merges"
 gg_k14:         .asciz  "tokenizer.chat_template"
 gg_k15:         .asciz  "general.alignment"
+gg_k16:         .asciz  "qwen35.ssm.conv_kernel"
+gg_k17:         .asciz  "qwen35.ssm.state_size"
+gg_k18:         .asciz  "qwen35.ssm.group_count"
+gg_k19:         .asciz  "qwen35.ssm.time_step_rank"
+gg_k20:         .asciz  "qwen35.ssm.inner_size"
+gg_k21:         .asciz  "qwen35.full_attention_interval"
+gg_k22:         .asciz  "qwen35.rope.dimension_count"
+gg_k23:         .asciz  "qwen35.block_count"            // keys 1..9 of a Qwen3.5 file
+gg_k24:         .asciz  "qwen35.context_length"
+gg_k25:         .asciz  "qwen35.embedding_length"
+gg_k26:         .asciz  "qwen35.feed_forward_length"
+gg_k27:         .asciz  "qwen35.attention.head_count"
+gg_k28:         .asciz  "qwen35.attention.head_count_kv"
+gg_k29:         .asciz  "qwen35.attention.key_length"
+gg_k30:         .asciz  "qwen35.attention.layer_norm_rms_epsilon"
+gg_k31:         .asciz  "qwen35.rope.freq_base"
+// texts of the template tokens of a Qwen3.5 file, in the order of the v3
+// header fields: 16 bytes each, the length first
+        .balign 16
+gg_spec_texts:
+        .byte   13
+        .ascii  "<|endoftext|>"
+        .balign 16
+        .byte   12
+        .ascii  "<|im_start|>"
+        .balign 16
+        .byte   10
+        .ascii  "<|im_end|>"
+        .balign 16
+        .byte   7
+        .ascii  "<think>"
+        .balign 16
+        .byte   8
+        .ascii  "</think>"
+        .balign 16
+        .byte   4
+        .ascii  "user"
+        .balign 16
+        .byte   9
+        .ascii  "assistant"
+        .balign 16
+        .byte   2, 0xC4, 0x8A                   // "\n" in the byte-level BPE alphabet (U+010A)
+        .balign 16
+        .byte   4, 0xC4, 0x8A, 0xC4, 0x8A       // "\n\n"
+        .balign 16
 gg_x0:          .asciz  "attn_norm.weight"
 gg_x1:          .asciz  "attn_q_norm.weight"
 gg_x2:          .asciz  "attn_k_norm.weight"
@@ -1943,6 +2466,16 @@ gg_x7:          .asciz  "attn_output.weight"
 gg_x8:          .asciz  "ffn_gate.weight"
 gg_x9:          .asciz  "ffn_up.weight"
 gg_x10:         .asciz  "ffn_down.weight"
+gg_x11:         .asciz  "post_attention_norm.weight"    // from here on: Qwen3.5
+gg_x12:         .asciz  "attn_qkv.weight"
+gg_x13:         .asciz  "attn_gate.weight"
+gg_x14:         .asciz  "ssm_out.weight"
+gg_x15:         .asciz  "ssm_conv1d.weight"
+gg_x16:         .asciz  "ssm_a"
+gg_x17:         .asciz  "ssm_dt.bias"
+gg_x18:         .asciz  "ssm_norm.weight"
+gg_x19:         .asciz  "ssm_beta.weight"
+gg_x20:         .asciz  "ssm_alpha.weight"
 // GGUF tensor type numbers and names (for the refusal line); 0xFF ends the list
 gg_type_names:
         .byte   0
@@ -1983,7 +2516,7 @@ gg_e_meta:      .asciz  "error: GGUF metadata is malformed, or the file ends ins
 gg_e_read:      .asciz  "error: cannot read the model file\n"
 gg_e_mem:       .asciz  "error: not enough memory for the model\n"
 gg_e_untied:    .asciz  "error: model stores an untied lm_head (output.weight), which is not supported\n"
-gg_e_arch:      .asciz  "error: not a Qwen3 GGUF file (general.architecture is not qwen3)\n"
+gg_e_arch:      .asciz  "error: not a Qwen3 or Qwen3.5 GGUF file (general.architecture is not qwen3 or qwen35)\n"
 gg_e_tokmodel:  .asciz  "error: GGUF tokenizer is not byte-level BPE (tokenizer.ggml.model is not gpt2)\n"
 gg_e_template:  .asciz  "error: the chat template in the GGUF file is not a known Qwen template\n"
 gg_e_toktypes:  .asciz  "error: GGUF tokenizer: token types and tokens differ in number\n"
@@ -1993,16 +2526,25 @@ gg_e_notbpe:    .asciz  "error: GGUF tokenizer: a token is not text of the byte-
 gg_e_nobyte:    .asciz  "error: GGUF tokenizer: a byte value has no token\n"
 gg_e_merges:    .asciz  "error: GGUF tokenizer: more merges than the merge table holds\n"
 gg_e_merge:     .asciz  "error: GGUF tokenizer: a merge names a token that is not in the vocabulary\n"
+gg_e_specials35: .asciz "error: GGUF tokenizer: a token the Qwen chat template needs is not in the vocabulary\n"
+gg_e_q35q4:     .asciz  "error: Q4_K tensors in a Qwen3.5 GGUF file are not supported\n"
+gg_e_fmat:      .asciz  "error: GGUF tensors ssm_alpha and ssm_beta must be F32 or Q8_0\n"
 gg_e_specials:  .asciz  "error: GGUF tokenizer: the Qwen special tokens are not at the ids the engine uses\n"
         .balign 8
 gg_keys:        .quad   gg_k0, gg_k1, gg_k2, gg_k3, gg_k4, gg_k5, gg_k6, gg_k7, gg_k8, gg_k9
-                .quad   gg_k10, gg_k11, gg_k12, gg_k13, gg_k14, gg_k15, 0
-gg_suffixes:    .quad   gg_x0, gg_x1, gg_x2, gg_x3, gg_x4, gg_x5, gg_x6, gg_x7, gg_x8, gg_x9, gg_x10, 0
+                .quad   gg_k10, gg_k11, gg_k12, gg_k13, gg_k14, gg_k15, gg_k16, gg_k17, gg_k18, gg_k19
+                .quad   gg_k20, gg_k21, gg_k22, gg_k23, gg_k24, gg_k25, gg_k26, gg_k27, gg_k28, gg_k29
+                .quad   gg_k30, gg_k31, 0
+gg_suffixes:    .quad   gg_x0, gg_x1, gg_x2, gg_x3, gg_x4, gg_x5, gg_x6, gg_x7, gg_x8, gg_x9, gg_x10
+                .quad   gg_x11, gg_x12, gg_x13, gg_x14, gg_x15, gg_x16, gg_x17, gg_x18, gg_x19, gg_x20, 0
 // FNV-1a (64 bit) of the chat templates the built-in template stands for
 gg_templates:
         .quad   0x25c53352722a3ce6              // Qwen3 (Qwen/Qwen3-0.6B-GGUF, 4100 bytes)
         .quad   0x16df8fc8bc7d0164              // Qwen3 as Unsloth's GGUF files carry it (4761 bytes):
                                                 // the same output, tool-call loop and splits reworded
+        .quad   0
+gg_templates35:
+        .quad   0xec78de75eacfb478              // Qwen3.5 as Unsloth's GGUF files carry it (7816 bytes)
         .quad   0
         .balign 4
 // token ids the engine has built in, and the text each must have

@@ -52,7 +52,7 @@
         .global model_check_v3
         .global model_layer_table
         .global g_slot_len
-        .global me_range, me_short, me_tokhdr, me_tok, me_tokoffs, me_v3_q35q4, me_v3_q4tab
+        .global me_range, me_short, me_tokhdr, me_tok, me_tokoffs, me_v3_q35q4, me_v3_q4tab, me_lin
         .global mc_tok_default, mi_tok_zero
 
 .macro  ADDR reg, sym

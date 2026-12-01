@@ -50,7 +50,7 @@
         .global ld_linux_load
         .global g_ld
         // for gguf.s
-        .global ld_read, ld_alloc, ld_free, ld_add_item, ld_scratch, ld_mats, ld_msg
+        .global ld_read, ld_alloc, ld_free, ld_add_item, ld_add_citem, ld_scratch, ld_mats, ld_msg, ld_desc
 
 .macro  ADDR reg, sym
         adrp    \reg, \sym
@@ -62,7 +62,10 @@
         .equ    IT_LEN,     8
         .equ    IT_POS,     16                  // offset in the small block
         .equ    IT_SLOT,    24                  // where the engine keeps its pointer
-        .equ    IT_SIZE,    32
+        .equ    IT_KIND,    32                  // 0: the file's bytes; else gg_item makes IT_LEN bytes
+        .equ    IT_SRC,     40                  //   of the IT_SRC bytes in the file (GI_* in gguf.s),
+        .equ    IT_AUX,     48                  //   with this parameter
+        .equ    IT_SIZE,    64
         .equ    LD_MAX_ITEMS, 8 * MODEL_MAX_LAYERS + 8
 
 // ----------------------------------------------------------------------------
@@ -237,9 +240,12 @@ model_load:
         mov     x9, #DESC_STRIDE
         mul     x1, x1, x9
         ADDR    x24, ld_desc
+        ldr     x9, [x21, #LD_GGUF]             // (gg_parse wrote the layer types of a GGUF file there)
+        cbnz    x9, 11f
         mov     x2, x24
         bl      ld_read
         cbnz    x0, .Lml_err_read
+11:
         mov     x0, x23
         mov     x1, x22
         mov     x2, x24
@@ -645,6 +651,27 @@ model_load:
         ldr     x27, [x21, #LD_SMALL]
 8:
         cbz     x26, 9f
+        ldr     x9, [x25, #IT_KIND]
+        cbz     x9, 80f
+        bl      ld_scratch                      // made from the file's bytes, which come through the scratch buffer
+        cbz     x0, .Lml_err_mem
+        mov     x2, x0
+        ldr     x0, [x25, #IT_OFF]
+        ldr     x1, [x25, #IT_SRC]
+        cmp     x1, #LD_SCRATCH_BYTES
+        b.hi    .Lml_err_range
+        bl      ld_read
+        cbnz    x0, .Lml_err_read
+        ldp     x2, x9, [x25, #IT_POS]
+        add     x2, x2, x27
+        str     x2, [x9]
+        ldr     x0, [x25, #IT_KIND]
+        ldr     x1, [x21, #LD_SCR]
+        ldr     x3, [x25, #IT_SRC]
+        ldr     x4, [x25, #IT_AUX]
+        bl      gg_item
+        b       82f
+80:
         ldp     x0, x1, [x25, #IT_OFF]
         ldr     x9, [x21, #LD_MAP]
         cbz     x9, 81f
@@ -756,6 +783,18 @@ model_load:
         b.eq    173f
         cmp     x15, x20
         csel    x15, x15, x20, lo
+        ldr     x10, [x25, #ME_GMASK]           // a run of every other block of ME_GRP rows:
+        ldr     x9, [sp, #L_SEG]
+        lsr     x10, x10, x9
+        tbz     x10, #0, 170f
+        ldr     x10, [x25, #ME_GRP]
+        udiv    x9, x14, x10                    // block of the run's row
+        msub    x11, x9, x10, x14               // row in the block
+        sub     x11, x10, x11
+        cmp     x15, x11                        // up to the end of the block
+        csel    x15, x15, x11, lo
+        madd    x14, x9, x10, x14               // its row in the file
+170:
         str     x15, [sp, #L_CNT]
         ldr     x9, [x25, #ME_SRS]
         madd    x0, x14, x9, x12
@@ -949,6 +988,7 @@ ld_add_mat:
         str     x9, [x19, #ME_SRS]
         mov     x9, #1                          // .asmbin rows, one run: all M rows at ME_OFF
         stp     xzr, x9, [x19, #ME_FMT]
+        stp     xzr, xzr, [x19, #ME_GRP]
         ldr     x9, [x19, #ME_OFF]
         ldr     x10, [x19, #ME_M]
         stp     x9, x10, [x19, #ME_SEG]
@@ -1032,13 +1072,14 @@ ld_add_item:
         add     x11, x10, #1
         str     x11, [x9, #LD_NITEM]
         ADDR    x11, ld_items
-        add     x11, x11, x10, lsl #5           // IT_SIZE
+        add     x11, x11, x10, lsl #6           // IT_SIZE
         ldr     x12, [x9, #LD_SMALL_BYTES]
         sub     x13, x0, x12
         and     x13, x13, #63
         add     x12, x12, x13                   // position
         stp     x0, x1, [x11, #IT_OFF]
         stp     x12, x2, [x11, #IT_POS]
+        str     xzr, [x11, #IT_KIND]
         add     x12, x12, x1
         str     x12, [x9, #LD_SMALL_BYTES]
         mov     x0, #0
@@ -1047,6 +1088,44 @@ ld_add_item:
         mov     x0, #-1
         ret
         .size ld_add_item, . - ld_add_item
+
+// ----------------------------------------------------------------------------
+// ld_add_citem(x0 file offset, x1 length, x2 address of the engine's pointer,
+// x3 kind (GI_*, gguf.s), x4 bytes in the file, x5 parameter) -> 0, or
+// nonzero: an item of x1 bytes that gg_item makes from x4 bytes of the file.
+// 64-byte aligned in the small block. Leaf; clobbers x9-x13.
+// ----------------------------------------------------------------------------
+        .type ld_add_citem, %function
+ld_add_citem:
+        ADDR    x9, g_ld
+        ldr     x10, [x9, #LD_SIZE]
+        cmp     x0, x10
+        b.hi    8f
+        sub     x10, x10, x0
+        cmp     x4, x10
+        b.hi    8f
+        ldr     x10, [x9, #LD_NITEM]
+        cmp     x10, #LD_MAX_ITEMS
+        b.hs    8f
+        add     x11, x10, #1
+        str     x11, [x9, #LD_NITEM]
+        ADDR    x11, ld_items
+        add     x11, x11, x10, lsl #6           // IT_SIZE
+        ldr     x12, [x9, #LD_SMALL_BYTES]
+        add     x12, x12, #63
+        and     x12, x12, #~63
+        stp     x0, x1, [x11, #IT_OFF]
+        stp     x12, x2, [x11, #IT_POS]
+        stp     x3, x4, [x11, #IT_KIND]
+        str     x5, [x11, #IT_AUX]
+        add     x12, x12, x1
+        str     x12, [x9, #LD_SMALL_BYTES]
+        mov     x0, #0
+        ret
+8:
+        mov     x0, #-1
+        ret
+        .size ld_add_citem, . - ld_add_citem
 
 // ----------------------------------------------------------------------------
 // ld_read(x0 offset, x1 length, x2 dst) -> 0, or nonzero: outside the file,
