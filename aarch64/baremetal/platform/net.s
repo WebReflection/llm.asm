@@ -385,6 +385,9 @@ eth_input:
 
         // ---- ICMP echo request -> reply ----
         cbz     w25, .Ldrop
+        ldr     w9, [x21, #16]                  // sent to us, not to everyone
+        cmp     w9, w25
+        b.ne    .Ldrop
         cmp     x27, #8
         b.lo    .Ldrop
         cmp     x27, #1400
@@ -426,6 +429,9 @@ eth_input:
         b       .Ldrop
 
 .Ltcp:  cbz     w25, .Ldrop
+        ldr     w9, [x21, #16]                  // broadcasts get no TCP answer
+        cmp     w9, w25
+        b.ne    .Ldrop
         mov     x0, x19
         mov     x1, x21
         mov     x2, x26

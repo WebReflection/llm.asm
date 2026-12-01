@@ -436,6 +436,9 @@ tcp_input:
         b.ne    61f
         cmp     w12, #4
         b.ne    61f
+        add     x14, x9, #4                     // the option lies inside the header
+        cmp     x14, x10
+        b.hi    7f
         ldrh    w13, [x9, #2]
         rev16   w13, w13
 61:     add     x9, x9, x12
