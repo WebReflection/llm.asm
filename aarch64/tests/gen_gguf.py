@@ -244,7 +244,7 @@ def main():
         "bad-shape": (dict(reshape="blk.1.attn_q.weight"),
                       T + "blk.1.attn_q.weight does not have the shape the model's dimensions give"),
         "bad-untied": (dict(extra_tensor="output.weight"),
-                       "error: model has an untied lm_head (tie_word_embeddings false), which is not supported"),
+                       "error: model stores an untied lm_head (output.weight), which is not supported"),
         "bad-outside": (dict(bad_offset="blk.0.ffn_norm.weight"),
                         "error: a tensor in the model header lies outside the file"),
         "bad-merge": (dict(bad_merge=True),

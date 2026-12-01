@@ -215,6 +215,24 @@ At that commit, on hardware: the bare-metal load step at commit a6fd4fb, c7g.xla
 
 On hardware: the bare-metal load step at commits a6fd4fb and ae525e5, c7g.xlarge: an `.asmbin`, the stock Q8_0 GGUF and a Q4_K_M GGUF ([BAREMETAL.md](BAREMETAL.md#load-step)). Not on hardware or not run: the Linux binary with the loader (start-up time, resident size, NUMA placement on Graviton5); GGUF files under the Linux binary natively; the native suites (`test-a64-native`) since the loader, and they need a golden tarball made after the pre-tokenizer became the default (`make golden-pack` on x86; an older one fails `test-e2e-a64` on text prompts); the x86 engine with the pre-tokenizer on real weights; the real Qwen3.5-2B golden prompt (`verify_qwen35_real.sh`) since the pre-tokenizer became the default; version 4 files with real weights; upstream pull request #64 after cecd4bf; perplexity of a Q4_K_M file and any comparison with llama.cpp on one.
 
+## After the sync with upstream 31ec3af
+
+2026-11-30, x86-64 host (2 CPUs), A64 binaries under `qemu-aarch64 -cpu max`, the image under `qemu-system-aarch64`. The fork's suites ran on the tree synced to upstream 9b81d25; the two upstream commits after it (to 31ec3af) change the x86 bare-metal kernel and a README only, and after them the kernels were rebuilt and scanned, not booted.
+
+| | result |
+|---|---|
+| `make all`, `make check-all`, `make inference-qwen35`, `make os-qwen35` | build |
+| `make inference os AVX1=1`, `make isa-check AVX1=1`; `make SSE2=1 os` and its `isa-check`; `make inference os FAST_Q8=0` | build; no instruction outside the baseline |
+| upstream's tests: `export-check`, `scripts/test_model_check.py`, `scripts/test_cpu_check.py` (default and `AVX1=1` binary), `scripts/test_math.py`, `scripts/test_train_vocab.py`, `scripts/test_train_windows.py` | pass |
+| the `AVX1=1` engine under `qemu-x86_64 -cpu SandyBridge` on a synthetic v2 model, with and without `--no-pretok` | runs, the prompt ids of the default build; a Q4 file is refused |
+| `test-e2e-a64` (390 cases, with the new load-check fixtures), `test-q35-e2e-a64` (173 cases) | byte-identical with the x86 recordings |
+| `check-a64-clang`, `test-fast-e2e-a64`, `test-gguf-a64`, `test-pretok-a64`, `test-pretok-x86`, `test-v3-cross`, `test-q4-v4-a64`, `test-bigfile`, `test-cpus-a64`, `test-server` | pass |
+| x86: `test-math`, `test-q4`, `test-threads-x86`, `test-worker-x86`, `test-server-x86`, `test-q35-worker-x86`, `test-q35-server-x86` | pass |
+| `test-export`, `test-compat` (pin cecd4bf, still the head of upstream pull request #64) | pass |
+| `test-baremetal-a64`, its nine targets one at a time | pass; `test-baremetal-models-a64` failed once (a connection reset in the six-client HTTP test while other jobs loaded the host) and passed when repeated |
+
+Not run after the sync: `test-kernels-a64`, `test-fast-a64`, `test-rt-a64`, `test-numa-a64`, `test-rss-a64`, `test-tune-a64`, `test-repack-e2e-a64`, `test-tp-stress-a64-all`, `test-worker-a64`, `test-q4-a64` apart from `test-q4-v4-a64`, the other Qwen3.5 targets, the native suites, anything on hardware; upstream's bare-metal OS in QEMU in any build (no `qemu-system-x86_64` on the host), upstream's CI, phases 04 to 06. A golden tarball for the native suites has to be made again: the load-check fixtures and messages changed.
+
 ## Not tested
 
 Deployment and platforms:

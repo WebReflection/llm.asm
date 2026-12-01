@@ -103,6 +103,10 @@ These use `.asmbin` v3 synthetic models; the x86 reference is `build/asm-llm-qwe
 | `make test-server-x86` | front end with the x86 engine |
 | `make test-q35-worker-x86` | worker protocol with the Qwen3.5 build and a v3 model |
 | `make test-q35-server-x86` | front end with the Qwen3.5 build and a v3 model |
+| `make export-check` | upstream's exporter test on fabricated checkpoints (`scripts/test_export.py --engine`): shards, atomic output, refused checkpoints; here it also runs the Q4 and Qwen3.5 parts without the reference exporters |
+| `python3 scripts/test_model_check.py` | upstream's load checks: every damaged header or tokenizer table refused with its line, exit status 2 |
+| `python3 scripts/test_cpu_check.py [binary]` | upstream's CPU feature check under `qemu-x86_64` CPU models, default and `AVX1=1` build |
+| `make isa-check AVX1=1`, `make BUILD=build-sse2 SSE2=1 isa-check` | upstream's scan of the `AVX1=1` binaries and the `SSE2=1` kernel for instructions outside the baseline |
 
 ## Under emulation on x86-64
 

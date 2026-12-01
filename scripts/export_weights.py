@@ -10,7 +10,9 @@ model.safetensors.index.json next to them is used when present). Tensors are
 read and quantized a block of rows at a time, so peak RAM stays well under
 1 GB even for Qwen3-4B. Models the format cannot hold (untied lm_head, as in
 Qwen3-8B and larger; other architectures; shapes outside the engines' limits)
-are refused with an error and exit status 2.
+are refused with an error and exit status 2. The output is written to a
+temporary file next to --out and renamed over it only after the whole export
+succeeded, so a failed export leaves an existing --out file as it was.
 
 Weight format: Per-row split Q8_0 (block size = 32, symmetric int8 in [-127, 127]):
   Each row of K elements (K multiple of 32) is stored as:
@@ -79,6 +81,7 @@ Descriptor slots (slot i = u64 absolute file offset; unused slots are 0):
 """
 
 import argparse
+import contextlib
 import glob
 import json
 import os
@@ -155,8 +158,17 @@ class Checkpoint:
         if os.path.isfile(single):
             files = [single]
         elif os.path.isfile(index):
-            with open(index, "r") as f:
-                weight_map = json.load(f)["weight_map"]
+            try:
+                with open(index, "r") as f:
+                    weight_map = json.load(f)["weight_map"]
+            except (ValueError, KeyError, TypeError):
+                raise ExportError(f"{index}: not a JSON object with a weight_map")
+            if not isinstance(weight_map, dict):
+                raise ExportError(f"{index}: weight_map is not an object")
+            for name, shard in weight_map.items():
+                if not is_plain_file_name(shard):
+                    raise ExportError(f"{index}: {name} is listed in {shard!r}, which is not a plain file name "
+                                      f"in the checkpoint directory")
             files = [os.path.join(model_dir, n) for n in sorted(set(weight_map.values()))]
         else:
             files = sorted(glob.glob(os.path.join(model_dir, "model-*-of-*.safetensors")))
@@ -170,18 +182,35 @@ class Checkpoint:
                 raise ExportError(f"missing shard {path}")
             size = os.path.getsize(path)
             with open(path, "rb") as f:
-                hdr_len = struct.unpack("<Q", f.read(8))[0]
-                hdr = json.loads(f.read(hdr_len))
+                raw = f.read(8)
+                hdr_len = struct.unpack("<Q", raw)[0] if len(raw) == 8 else size
+                if hdr_len > size - 8:
+                    raise ExportError(f"{path}: safetensors header runs past the end of the file")
+                try:
+                    hdr = json.loads(f.read(hdr_len))
+                except ValueError:
+                    hdr = None
+            if not isinstance(hdr, dict):
+                raise ExportError(f"{path}: safetensors header is not a JSON object")
             base = 8 + hdr_len
+            data_size = size - base
             for name, meta in hdr.items():
                 if name == "__metadata__":
                     continue
                 if name in self.tensors:
                     raise ExportError(f"tensor {name} is in both {self.tensors[name][0]} and {path}")
-                start, end = meta["data_offsets"]
-                if base + end > size:
+                try:
+                    dtype, shape, (start, end) = meta["dtype"], tuple(meta["shape"]), meta["data_offsets"]
+                except (KeyError, TypeError, ValueError):
+                    raise ExportError(f"{path}: tensor {name} has no dtype, shape and data_offsets [start, end]")
+                if not all(type(v) is int and v >= 0 for v in shape + (start, end)):
+                    raise ExportError(f"{path}: tensor {name} has a shape or data offset that is not a "
+                                      f"non-negative integer")
+                if start > end:
+                    raise ExportError(f"{path}: tensor {name} starts at {start}, after its end {end}")
+                if end > data_size:
                     raise ExportError(f"{path}: tensor {name} runs past the end of the file (truncated shard?)")
-                self.tensors[name] = (path, meta["dtype"], tuple(meta["shape"]), base + start, base + end)
+                self.tensors[name] = (path, dtype, shape, base + start, base + end)
         if weight_map is not None:
             for name, shard in weight_map.items():
                 t = self.tensors.get(name)
@@ -240,6 +269,14 @@ class Checkpoint:
 
 class ExportError(Exception):
     pass
+
+
+def is_plain_file_name(name) -> bool:
+    """True for a file name without any directory part: no separators (of
+    either OS), not empty, not "." or ".."."""
+    return (isinstance(name, str) and name not in ("", ".", "..")
+            and not any(ch in name for ch in ("/", "\\", "\0"))
+            and name == os.path.basename(name))
 
 
 def load_safetensors_header(path: str):
@@ -618,9 +655,9 @@ def build_tokenizer_blob(tok_json_path: str, vocab_size: int, tok_cfg_path: str 
     return bytes(buf)
 
 
-# Engine limits (model_check in shared/transformer.asm and aarch64/transformer.s)
+# Engine limits
 MAX_K = 16384            # Q8_MAX_K: longest matrix row (dim, hidden_dim, n_heads*head_dim)
-MAX_LAYERS = 255         # aarch64 copy table: 4 matrices per layer + LM head <= 1024
+MAX_LAYERS = 255
 TOK_THINK_END = 151668   # highest special token id the engines hardcode
 CHUNK_ELEMS = 1 << 23    # elements quantized per step (bounds peak RAM)
 
@@ -661,7 +698,10 @@ def read_config(model_dir: str) -> dict:
         rms_norm_eps=float(cfg["rms_norm_eps"]),
         rope_theta=float(cfg["rope_theta"]),
     )
-    c["head_dim"] = int(cfg.get("head_dim", c["dim"] // c["n_heads"]))
+    if c["n_heads"] <= 0:
+        refuse(f"num_attention_heads is {c['n_heads']}")
+    head_dim = cfg.get("head_dim")
+    c["head_dim"] = int(c["dim"] // c["n_heads"] if head_dim is None else head_dim)
     if min(c["dim"], c["hidden_dim"], c["n_layers"], c["n_heads"], c["n_kv_heads"], c["head_dim"]) <= 0:
         refuse("a dimension in config.json is zero")
     if c["dim"] % 32 or c["hidden_dim"] % 32 or c["head_dim"] % 32:
@@ -725,6 +765,27 @@ def asmbin_size(c: dict, tok_blob_len: int, scale_dtype: str = "fp16", q4_mask: 
         layer = align64(layer) + m * rs(k, bool(q4_mask >> i & 1))
     pos = align64(pos) + c["n_layers"] * align64(layer)
     return align64(align64(pos) + 4 * dim)
+
+
+@contextlib.contextmanager
+def atomic_output(out_path: str):
+    """Binary output file that appears at out_path only when the block ends
+    without an error. The bytes go to a temporary file in the same directory
+    (same filesystem, so the rename is atomic), which then replaces out_path.
+    On any error the temporary file is removed and an existing out_path keeps
+    its bytes."""
+    tmp_path = f"{out_path}.tmp{os.getpid()}"
+    out = open(tmp_path, "xb")
+    try:
+        with out:
+            yield out
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(tmp_path, out_path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.remove(tmp_path)
+        raise
 
 
 Q4_GROUPS = {"qkv": 0x07, "o": 0x08, "gate_up": 0x30, "down": 0x40}
@@ -792,7 +853,7 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
     expect = asmbin_size(c, len(tok_blob), scale_dtype, q4_mask, q4_embed)
     print(f"Expected output size: {expect:,} bytes ({expect / (1024**3):.2f} GiB)")
 
-    with open(out_path, "wb") as out:
+    with atomic_output(out_path) as out:
         # Reserve header
         out.write(b"\x00" * HEADER_SIZE)
 
@@ -1030,7 +1091,7 @@ def export_model_v3(model_dir: str, out_path: str, max_seq_len: int = 4096, scal
             not 0 < tids["argmax_limit"] <= vocab_size:
         raise ExportError("a special token id in tokenizer.json is outside the embedding table")
 
-    with open(out_path, "wb") as out:
+    with atomic_output(out_path) as out:
         def T(name):
             return ck.read_f32(pre + name)
 

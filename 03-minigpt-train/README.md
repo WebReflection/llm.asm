@@ -156,7 +156,7 @@ Captured from a real PTY (exact 80x24 cells, rendered via a single buffered `wri
 | `--heads <int>` | `6` | Attention heads (`H`, must divide `D`) |
 | `--hidden <int>` | `512` | SwiGLU MLP intermediate width (`FF`) |
 | `--batch <int>` | `16` | Batch size (`B`) |
-| `--seq <int>` | `128` | Context / sequence length (`T`) |
+| `--seq <int>` | `128` | Context length (`T`). Each split used for training or validation needs at least `T + 1` bytes. |
 | `--steps <int>` | `1500` | Total optimization steps |
 | `--lr <float>` | `0.001` | Peak learning rate (linear warmup + cosine decay to 10%) |
 | `--wd <float>` | `0.1` | Decoupled AdamW weight decay (2D matrices only, 0.0 on 1D norms) |

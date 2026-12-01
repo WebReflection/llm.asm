@@ -745,7 +745,7 @@ gg_classify:
         mov     x3, #13
         bl      gg_eq
         cbz     x0, 1f
-        FAIL    me_untied
+        FAIL    gg_e_untied
 1:
         cmp     x20, #6                         // "blk.N.x"
         b.lo    7f
@@ -1982,6 +1982,7 @@ gg_m_type2:     .asciz  ", which is not supported\n"
 gg_e_meta:      .asciz  "error: GGUF metadata is malformed, or the file ends inside it\n"
 gg_e_read:      .asciz  "error: cannot read the model file\n"
 gg_e_mem:       .asciz  "error: not enough memory for the model\n"
+gg_e_untied:    .asciz  "error: model stores an untied lm_head (output.weight), which is not supported\n"
 gg_e_arch:      .asciz  "error: not a Qwen3 GGUF file (general.architecture is not qwen3)\n"
 gg_e_tokmodel:  .asciz  "error: GGUF tokenizer is not byte-level BPE (tokenizer.ggml.model is not gpt2)\n"
 gg_e_template:  .asciz  "error: the chat template in the GGUF file is not a known Qwen template\n"

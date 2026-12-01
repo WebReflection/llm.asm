@@ -107,6 +107,7 @@
 .equ HDR_TOK_NL,            204
 .equ HDR_TOK_NL2,           208
 .equ HDR_ARGMAX_LIMIT,      212         // token ids below this may be picked
+.equ ASMBIN_HEADER_BYTES,   128
 .equ ASMBIN_V3_HEADER,      256
 
 // Descriptor: u32 type, u32 reserved, 16 x u64 absolute file offsets (0 = unused)
@@ -154,6 +155,7 @@
 .equ MODEL_MAX_LAYERS,      255         // q8il.inc copy table: 4 matrices per layer + LM head <= Q8_TAB_MAX
 .equ MODEL_HT_MASK,         0x7FFFF     // 2^19 - 1 (HT_SHIFT)
 .equ TOK_HEADER_BYTES,      64          // tokenizer section header
+.equ TOK_B2T_BYTES,         1024        // u32 byte_to_tok[256]
 
 // --- Streaming loader (loader.s). The platform's side is three functions:
 // read a byte range of the model file, allocate memory, give it back ---

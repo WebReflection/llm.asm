@@ -8,17 +8,23 @@
 ;      for Local APIC MMIO), enables PAE + EFER.LME + CR0.PG, loads 64-bit GDT,
 ;      and far-jumps to 64-bit Long Mode.
 ;   3. 64-bit long_mode_start records initial RDTSC, installs minimal exception
-;      IDT, verifies CPUID AVX2+FMA, enables SSE/AVX/OSXSAVE/XCR0=7/MXCSR, and
+;      IDT, verifies CPUID (AVX2+FMA+F16C, or AVX+SSSE3+SSE4.1 with AVX1=1), enables SSE/AVX/OSXSAVE/XCR0=7/MXCSR, and
 ;      enters kernel_main.
 ; ============================================================================
 
 %include "os_constants.inc"
+%include "isa.inc"
+
+%ifndef SSE2
+%define SSE2 0
+%endif
 
 extern _bss_start
 extern _bss_end
 extern kernel_main
 extern serial_putc
 extern console_write_cstr
+extern g_vga_base
 extern write_hex64_raw
 
 global _start
@@ -39,6 +45,9 @@ section .multiboot align=4
     dd MB_HEADER_MAGIC
     dd MB_HEADER_FLAGS
     dd MB_HEADER_CHECKSUM
+    dd 0, 0, 0, 0, 0            ; address fields (unused: flags bit 16 clear, ELF used)
+    dd MB_VIDEO_EGA_TEXT        ; mode_type: EGA text on BIOS, GOP framebuffer on UEFI
+    dd VGA_COLS, VGA_ROWS, 0    ; width, height, depth
 
 ; ============================================================================
 ; 32-bit Protected Mode Bootstrap
@@ -62,6 +71,9 @@ _start:
     shr     ecx, 2
     xor     eax, eax
     rep     stosd
+
+    ; Console text cells start at VGA text memory; fb_init may swap in a shadow
+    mov     dword [g_vga_base], VGA_MEM
 
     ; Set up temporary 32-bit stack at top of BSP stack
     mov     esp, bsp_stack_top
@@ -170,7 +182,7 @@ long_mode_start:
     ; Build & load minimal 32-entry exception IDT (catches any CPU fault cleanly)
     call    idt_setup_and_load
 
-    ; Check CPUID for XSAVE + AVX + FMA + AVX2
+    ; Check CPUID for XSAVE + AVX + FMA + AVX2 (AVX1=1: XSAVE + AVX + SSSE3 + SSE4.1)
     call    check_cpu_features
     mov     [rel g_has_avx2_fma], eax
     test    eax, eax
@@ -187,12 +199,30 @@ long_mode_start:
     jmp     .halt_forever
 
 ; ----------------------------------------------------------------------------
-; uint32 check_cpu_features(void) -> eax = 1 if XSAVE+AVX+FMA+AVX2 supported
+; uint32 check_cpu_features(void) -> eax = 1 if XSAVE+AVX+FMA+F16C+AVX2 supported
+;                                     (AVX1=1: XSAVE+AVX+SSSE3+SSE4.1)
 ; ----------------------------------------------------------------------------
 check_cpu_features:
     push    rbx
     mov     eax, 1
     cpuid
+%if AVX1
+    ; AVX1 build: ECX bit 9 (SSSE3), bit 19 (SSE4.1), bit 26 (XSAVE), bit 28 (AVX)
+    mov     edx, (1 << 9) | (1 << 19) | (1 << 26) | (1 << 28)
+    and     ecx, edx
+    cmp     ecx, edx
+%elif SSE2
+    ; EDX: bit 24 (FXSR), bit 26 (SSE2) -- the x86-64 baseline; nothing newer needed
+    mov     eax, (1 << 24) | (1 << 26)
+    and     edx, eax
+    cmp     edx, eax
+%endif
+%if AVX1 || SSE2
+    jne     .no
+    mov     eax, 1
+    pop     rbx
+    ret
+%endif
     ; ECX: bit 12 (FMA), bit 26 (XSAVE), bit 28 (AVX), bit 29 (F16C)
     mov     edx, (1 << 12) | (1 << 26) | (1 << 28) | (1 << 29)
     and     ecx, edx
@@ -232,6 +262,12 @@ enable_avx_fpu:
     or      ax, 0x0002                  ; set CR0.MP (bit 1)
     mov     cr0, rax
 
+%if SSE2
+    ; SSE2 baseline: no XSAVE / XCR0 / AVX state, only FXSAVE-style SSE enable
+    mov     rax, cr4
+    or      eax, (1 << 9) | (1 << 10)   ; OSFXSR | OSXMMEXCPT
+    mov     cr4, rax
+%else
     mov     rax, cr4
     or      eax, (1 << 9) | (1 << 10) | (1 << 18) ; OSFXSR | OSXMMEXCPT | OSXSAVE
     mov     cr4, rax
@@ -240,6 +276,7 @@ enable_avx_fpu:
     xgetbv
     or      eax, 7                      ; x87 (bit 0) | SSE (bit 1) | AVX (bit 2)
     xsetbv
+%endif
 
     fninit
     ldmxcsr [rel default_mxcsr]

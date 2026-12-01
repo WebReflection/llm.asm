@@ -161,7 +161,7 @@ Not done: F16 and F32 matrices and the other K formats (Q3_K, Q5_K, Q2_K), a 6-b
 | v3, Q4 layout | the same with `--q4-version 3`; what this tree wrote for Q4 before version 4 | Qwen3 | as v4, with the projection mask at offset 112. Read for a transition only |
 | v3, Qwen3.5 layout | a Qwen3.5 checkpoint | Qwen3.5 | a 256-byte header and a per-layer descriptor table, see [scripts/ASMBIN_V3.md](../scripts/ASMBIN_V3.md) |
 
-Header offset 112 (u64) in v1, v2 and v4 is upstream's place for the file offset of an untied output head; 0 means the head is the embedding. Both engines refuse a file with another value there, with the line of an untied `lm_head`. The exporter writes 0.
+Header offset 112 (u64) in v1, v2 and v4 is upstream's place for the file offset of an untied output head; 0 means the head is the embedding. Both engines refuse a file with another value there, with upstream's line for a stored untied `lm_head`. The exporter writes 0.
 
 Version 4 is upstream's number for Q4 files: its pull request #64 (head cecd4bf, 2026-11-30, not merged when this was written) moved Q4 from version 3 to version 4 with the mask at 120, and keeps version 3 for Qwen3.5. The exporter here writes version 4, byte-identical with the files of that pull request's exporter (`make test-compat`, `make test-export`). Version 3 Q4 files, which this tree wrote until then, still load in both engines here; that is a transition and will be removed, and upstream's engine refuses them. Such a file becomes a version 4 file by its header alone: version 4, 0 at 112, the mask at 120. Should the pull request change its layout before it is merged, the exporter follows it.
 
@@ -217,7 +217,7 @@ The prebuilt images carry exported weights: `qwen3-0.6b`, `qwen3-1.7b` (1.8 GB o
 
 ## Limits checked at load
 
-Both engines check a model when it loads. A file the engine cannot run, or one shorter than its header says, gives one `error:` line and exit status 2. The check and its text are the same on both engines.
+Both engines check a model when it loads. A file the engine cannot run, one shorter than its header says or one whose tokenizer tables do not fit the file gives one `error:` line and exit status 2. The checks, their order and their text are upstream's (`model_check` in `shared/transformer.asm`, `scripts/test_model_check.py`), with the Q4 and Qwen3.5 checks of this repository added, and are the same on both engines.
 
 Qwen3 files (v1, v2):
 
@@ -227,7 +227,8 @@ Qwen3 files (v1, v2):
 - no matrix row longer than 16,384 values (`dim`, `hidden_dim`, `n_heads * head_dim`);
 - at most 255 layers;
 - a vocabulary that holds the Qwen3 special tokens;
-- every tensor inside the file.
+- every tensor inside the file;
+- the tokenizer section inside the file: its header, its four tables, token offsets that do not descend and end inside the token bytes (Qwen3.5 files too).
 
 Qwen3 files with Q4 weights (v3, Q4 layout), in addition:
 

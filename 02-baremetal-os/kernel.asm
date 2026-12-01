@@ -14,6 +14,7 @@ default rel
 
 %include "constants.inc"
 %include "os_constants.inc"
+%include "isa.inc"
 
 extern g_ctx
 extern g_mb_magic
@@ -28,6 +29,7 @@ extern g_smp_online_cpus
 extern serial_init
 extern serial_putc
 extern vga_clear
+extern fb_init
 extern vga_set_color
 extern console_write
 extern console_write_cstr
@@ -58,6 +60,13 @@ extern write_u64
 extern write_f64_2dp
 extern write_hex64_raw
 
+%ifndef SSE2
+%define SSE2 0
+%endif
+%if SSE2
+%include "sse2_compat.inc"
+%endif
+
 section .text
 
 global kernel_main
@@ -75,6 +84,7 @@ kernel_main:
 
     ; 1. Early hardware init: COM1 Serial + Color VGA + PIT/RDTSC Timer
     call    serial_init
+    call    fb_init                     ; UEFI: draw the console on the GOP framebuffer
     mov     dil, VGA_ATTR_GREY
     call    vga_clear
 
@@ -391,11 +401,40 @@ kernel_main:
     lea     rsi, [rel cmd_help]
     call    str_eq
     test    eax, eax
-    jz      .run_user_prompt
+    jz      .chk_more
     mov     dil, VGA_ATTR_GREY
     call    vga_set_color
     mov     edi, 1
     lea     rsi, [rel msg_repl_help]
+    call    write_cstr
+    jmp     .repl_loop
+
+    ; /more - continue a reply that was cut at max_tokens
+.chk_more:
+    mov     rdi, r12
+    lea     rsi, [rel cmd_more]
+    call    str_eq
+    test    eax, eax
+    jz      .run_user_prompt
+    mov     rax, [rel g_chat_pos]
+    test    rax, rax
+    jz      .more_none
+    cmp     rax, [rel g_trunc_pos]
+    jne     .more_none
+    add     rax, 8
+    lea     rdx, [rel g_ctx]
+    cmp     rax, [rdx + CTX_MAX_SEQ]
+    jae     .more_none
+    mov     dword [rel g_continue], 1
+    xor     edi, edi
+    xor     esi, esi
+    call    run_inference
+    jmp     .repl_loop
+.more_none:
+    mov     dil, VGA_ATTR_YELLOW
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel msg_more_none]
     call    write_cstr
     jmp     .repl_loop
 
@@ -455,6 +494,46 @@ kernel_main:
     call    qemu_shutdown
 
 ; ============================================================================
+; void close_trunc_turn(void)
+; If the last reply was cut at max_tokens (KV still holds the open assistant turn),
+; feed <|im_end|>\n so the next user turn lines up. No-op otherwise.
+; Preserves rdi/rsi (run_inference's prompt pointer).
+; ============================================================================
+close_trunc_turn:
+    push    rbx
+    push    rdi                         ; run_inference keeps the user's prompt pointer in rdi
+    push    rsi                         ; (and rsi) across this call: preserve both
+    mov     rax, [rel g_chat_pos]
+    test    rax, rax
+    jz      .ct_ret
+    cmp     rax, [rel g_trunc_pos]
+    jne     .ct_ret
+    mov     qword [rel g_trunc_pos], 0
+    cmp     dword [rel opt_raw], 0      ; raw mode: upstream never writes <|im_end|>, so neither do we
+    jne     .ct_ret
+    lea     rcx, [rax + 2]
+    lea     rdx, [rel g_ctx]
+    cmp     rcx, [rdx + CTX_MAX_SEQ]
+    jae     .ct_ret
+    mov     rbx, rax
+    mov     edi, TOK_IM_END
+    mov     rsi, rbx
+    xor     edx, edx
+    call    transformer_forward
+    inc     rbx
+    mov     edi, TOK_NL
+    mov     rsi, rbx
+    xor     edx, edx
+    call    transformer_forward
+    inc     rbx
+    mov     [rel g_chat_pos], rbx
+.ct_ret:
+    pop     rsi
+    pop     rdi
+    pop     rbx
+    ret
+
+; ============================================================================
 ; void run_inference(const char *prompt in rdi, int show_boot_ttft in esi)
 ; Exact same Qwen3 BPE + prefill + streaming decode loop as Phase 1!
 ; ============================================================================
@@ -469,6 +548,16 @@ run_inference:
 
     mov     [rel cur_show_ttft], esi
     lea     rbp, [rel g_ctx]
+
+    ; /more: keep decoding from the current KV state, no new prompt
+    cmp     dword [rel g_continue], 0
+    je      .not_continue
+    mov     dword [rel g_continue], 0
+    xor     r12d, r12d                  ; n_prompt = 0
+    jmp     .do_prefill
+.not_continue:
+    ; a previous reply cut at max_tokens is still open in the KV cache: close it now
+    call    close_trunc_turn
 
     ; Build prompt tokens via pure-asm BPE + Qwen3 chat template
     mov     rsi, [rbp + CTX_BUF_PROMPT]
@@ -606,15 +695,24 @@ run_inference:
     jne     .reset_chat_after
 
     ; If decode stopped at max_tokens, feed the last emitted token into KV-cache
+    mov     qword [rel g_trunc_pos], 0
     cmp     dword [rsp], 0
     je      .close_eot
     cmp     r13, [rbp + CTX_MAX_SEQ]
     jae     .save_chat_pos
     mov     rdi, r14
     mov     rsi, r13
-    xor     edx, edx                    ; compute_logits = 0
+    mov     edx, 1                      ; compute_logits = 1 so /more can sample the next token
     call    transformer_forward
     inc     r13
+    ; Leave the assistant turn OPEN: /more continues it, any other input closes it first
+    mov     [rel g_trunc_pos], r13
+    mov     dil, VGA_ATTR_YELLOW
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel msg_cut_hint]
+    call    write_cstr
+    jmp     .save_chat_pos
 
 .close_eot:
     ; Feed <|im_end|> (151645) and \n (198) so next turn's <|im_start|>user\n aligns exact
@@ -1702,7 +1800,13 @@ ban_line:       db "============================================================
 ban_title_pre:  db "  asm-llm OS v2.0 | Bare-Metal ", 0
 ban_title_post: db " in 100% Pure x86-64 Assembly", 10, 0
 ban_cpu:        db "  CPU   : ", 0
+%if AVX1
+ban_avx_tsc:    db " (AVX1, ", 0
+%elif SSE2
+ban_avx_tsc:    db " (SSE2, ", 0
+%else
 ban_avx_tsc:    db " (AVX2+FMA, ", 0
+%endif
 ban_mhz_nl:     db " MHz)", 10, 0
 ban_smp:        db "  SMP   : ", 0
 ban_smp_tail:   db " x86-64 cores online (APIC INIT-SIPI-SIPI, lock-free)", 10, 0
@@ -1720,10 +1824,12 @@ ban_qwen35:     db "Qwen3.5-2B", 0
 %endif
 
 msg_prompt_lbl: db "Prompt: ", 0
-msg_repl_help:  db "Interactive Bare-Metal Chat (/clear, /think, /nothink, /bench, /halt, /reboot, /help)", 10
+msg_repl_help:  db "Interactive Bare-Metal Chat (/more, /clear, /think, /nothink, /bench, /halt, /reboot, /help)", 10
                 db "Ctrl-R or a serial BREAK reboots at any time, even mid-generation", 10, 0
 msg_repl_prompt: db 10, "asm-llm> ", 0
 msg_chat_cleared: db "[chat] history cleared (ctx=0/", 0
+msg_cut_hint:   db "[cut at max_tokens - type /more to continue this reply]", 10, 0
+msg_more_none:  db "[chat] nothing to continue (only a reply cut at max_tokens, as the last turn)", 10, 0
 msg_ctx_full:   db "[chat] context full, resetting KV-cache", 10, 0
 msg_think_on:   db "[mode] think=1 (Qwen3 reasoning enabled)", 10, 0
 msg_think_off:  db "[mode] think=0 (direct answer mode)", 10, 0
@@ -1761,6 +1867,7 @@ cmd_think:      db "/think", 0
 cmd_nothink:    db "/nothink", 0
 cmd_bench:      db "/bench", 0
 cmd_help:       db "/help", 0
+cmd_more:       db "/more", 0
 
 key_prompt:       db "prompt", 0
 key_max_tokens:   db "max_tokens", 0
@@ -1793,7 +1900,13 @@ key_topp:         db "topp", 0
 key_seed:         db "seed", 0
 key_single_turn:  db "single_turn", 0
 
+%if AVX1
+msg_err_avx2:   db "[FATAL] CPU lacks AVX+SSSE3+SSE4.1+XSAVE (use QEMU -cpu host)", 10, 0
+%elif SSE2
+msg_err_avx2:   db "[FATAL] CPU lacks SSE2/FXSR (not an x86-64 CPU?)", 10, 0
+%else
 msg_err_avx2:   db "[FATAL] CPU lacks AVX2+FMA+XSAVE (use QEMU -cpu host)", 10, 0
+%endif
 msg_err_mb:     db "[FATAL] Invalid Multiboot 1 magic", 10, 0
 msg_err_mod:    db "[FATAL] Missing .asmbin Multiboot module (pass -initrd model.asmbin)", 10, 0
 msg_err_magic:  db "[FATAL] Invalid .asmbin magic (expected ASML)", 10, 0
@@ -1816,6 +1929,8 @@ g_mod_end:        resq 1
 g_mod_size:       resq 1
 g_active_cores:   resq 1
 g_chat_pos:       resq 1
+g_trunc_pos:      resq 1
+g_continue:       resd 1
 
 opt_max_tok:      resq 1
 opt_ctx_len:      resq 1

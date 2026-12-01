@@ -1150,7 +1150,8 @@ untied output head, `HDR_OFF_LM_HEAD`), the u32 Q4 mask at 120 and 4 reserved
 bytes. Both engines read it through the same code as a version 3 Q4 file
 (the mask's offset is the only difference: `HDR_Q4_MASK`,
 `HDR_Q4_MASK_V3`), and in v1, v2 and v4 refuse a non-zero value at 112 with
-the untied `lm_head` line before any other check of the header. The
+the untied `lm_head` line, at upstream's place among the checks (after the
+file size). The
 exporter writes version 4 (`--q4-version 3` for the earlier header, which
 is read for a transition only); `make test-compat` holds it
 to upstream's bytes and runs each side's files in the other side's engine,
@@ -1697,8 +1698,10 @@ engines:
 
 | check | message |
 |---|---|
+| file of 128 bytes or more (before the magic / version check) | `error: model file is shorter than the 128-byte .asmbin header` |
 | header file size <= actual size | `error: model file is shorter than its header says (truncated or incomplete copy)` |
-| `HDR_FLAG_TIED_EMB` set | `error: model has an untied lm_head (tie_word_embeddings false), which is not supported` |
+| v1, v2, v4: 0 at header offset 112 (`HDR_OFF_LM_HEAD`) | `error: model stores an untied lm_head (header off_lm_head), which is not supported` |
+| `HDR_FLAG_TIED_EMB` set | `error: model header has neither tied embeddings nor an lm_head` |
 | `HDR_FLAG_QK_NORM` set | `error: model header lacks the QK-norm flag: not a Qwen3 .asmbin` |
 | hash mask = 2^19 - 1 | `error: tokenizer merge table is not 2^19 slots` |
 | no zero dimension, vocab or max_seq | `error: model header has a zero dimension` |
@@ -1709,7 +1712,17 @@ engines:
 | dim, hidden_dim, q_dim <= 16384 | `error: dim, hidden_dim and n_heads*head_dim must be at most 16384` |
 | vocab > 151668, EOS ids < vocab | `error: vocab_size is too small for the Qwen3 special tokens` |
 | layer_stride >= one layer's tensors | `error: layer_stride is smaller than one layer's tensors` |
-| tokenizer header, embedding, layers, final norm inside the file | `error: a tensor in the model header lies outside the file` |
+| embedding, layers, final norm inside the file | `error: a tensor in the model header lies outside the file` |
+| tokenizer section header inside the file | `error: tokenizer section header lies outside the file` |
+| the tokenizer's four tables inside the file | `error: a tokenizer table lies outside the file` |
+| token offsets do not descend, the last one fits the token bytes | `error: tokenizer token offsets descend or run past the token bytes` |
+
+The order and the text are upstream's (`shared/transformer.asm`). The x86
+engine makes the tokenizer checks inside `model_check`; the ARM loader makes
+the header check there and the table checks where it lists the tables
+(`loader.s`), so a file with one fault gets the same line from both, and a
+file with a tokenizer fault and overlapping matrices gets the loader's
+overlap line on ARM.
 
 None of this is in the per-token path: the kernels' objects (`matmul.o`,
 `threads.o`, `math.o`) assemble to the same `.text` as before on both
@@ -2234,7 +2247,8 @@ read (empty file, a directory), -3 bad magic or version, -5 with one
 
     error: a tensor in the model header lies outside the file
     error: tensors in the model file overlap
-    error: tokenizer offsets in the model file do not ascend
+    error: a tokenizer table lies outside the file
+    error: tokenizer token offsets descend or run past the token bytes
     error: not enough memory for the model
     error: cannot read the model file
 

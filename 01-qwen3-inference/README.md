@@ -2,7 +2,7 @@
 
 A complete inference engine for **Qwen/Qwen3-0.6B** written in **100% pure x86-64 NASM assembly** for Linux.
 
-- **15,064 bytes** stripped static ELF executable (`FAST_Q8=1`, default: `.text` = 12,401 B, `.rodata` = 2,041 B, `.bss` = 27,408 B) or **14,360 bytes** (`FAST_Q8=0`, legacy FP32-activation mode). This fork's worker mode, CPU check and cgroup quota cap make the `FAST_Q8=1` build 18,872 bytes.
+- **15,064 bytes** stripped static ELF executable (`FAST_Q8=1`, default: `.text` = 12,401 B, `.rodata` = 2,041 B, `.bss` = 27,408 B) or **14,360 bytes** (`FAST_Q8=0`, legacy FP32-activation mode). This fork's worker mode, test hooks, Q4 kernels and pre-tokenizer make the `FAST_Q8=1` build 31,800 bytes.
 - **Zero runtime dependencies:** no `gcc`, no `libc`, no `libm`, no dynamic linker, no `.so` files.
 - **Full Qwen3 architecture:** GQA (`16Q / 8KV`, `head_dim = 128`), per-head QK-Norm (`RMSNorm` on Q and K before RoPE), split-half NeoX RoPE (`rope_theta = 1e6`), SwiGLU MLP, tied embeddings / LM head, persistent multi-turn KV-cache (`--chat`), greedy and temperature/top-p sampling.
 - **Built-in BPE tokenizer in assembly:** Fibonacci-hashed open-addressing merge table (`524,288` slots, 100% token-exact match with HuggingFace `AutoTokenizer`), UTF-8 prompt encoding (English, Cyrillic, code, numbers), Qwen3 chat template (default no-think and `--think` reasoning mode), and raw `write()` streaming to stdout.
@@ -12,7 +12,7 @@ A complete inference engine for **Qwen/Qwen3-0.6B** written in **100% pure x86-6
 
 ## Prerequisites
 
-- Linux x86-64 CPU with **AVX2 + FMA + F16C** (Intel Haswell / AMD Excavator or newer; no AVX-512 or VNNI required).
+- Linux x86-64 CPU with **AVX2 + FMA + F16C** (Intel Haswell / AMD Excavator or newer; no AVX-512 or VNNI required), or AVX + SSE4.1 only with `make inference AVX1=1` (Sandy / Ivy Bridge; see [AVX1 build](#avx1-build-for-sandy-bridge--ivy-bridge-avx11)).
 - Build tools:
   ```bash
   sudo apt install nasm binutils
@@ -58,6 +58,8 @@ python3 scripts/export_weights.py \
 ```
 
 Both formats are auto-detected at load time (`model_init`) by `HDR_VERSION` / `HDR_FLAGS` in both `FAST_Q8=1` and `FAST_Q8=0` builds.
+
+The exporter also reads sharded checkpoints (`model-0000N-of-0000M.safetensors`, with or without `model.safetensors.index.json`), such as `Qwen/Qwen3-1.7B` and `Qwen/Qwen3-4B`: point `--model-dir` at the download. It quantizes a block of rows at a time, so peak RAM stays far below the checkpoint size, and it refuses models with an untied `lm_head` (`Qwen3-8B` and larger). `make export-check` runs it on fabricated checkpoints (no real weights needed).
 
 ### 3. Build the 15 KB Pure x86-64 Binary
 
@@ -122,6 +124,17 @@ On an ARMv8.2-A + dotprod + LSE host (e.g. AWS Graviton2 or newer) `make inferen
 > a full recompute of the same tokens. Use `/clear` to start a fresh
 > history when the context fills up.
 
+**Tip - run the model from huge pages (#66):** Phase 2's speed edge over Phase 1 comes largely from its 2 MiB page mapping. On Linux you can get most of that back with no code change by putting the model file on a huge-page tmpfs and pinning the threads:
+
+```bash
+mount -t tmpfs -o huge=always,size=1g tmpfs /mnt/llmhuge
+cp models/qwen3-0.6b-q8_0.asmbin /mnt/llmhuge/
+taskset -c 0-15 ./build/asm-llm -m /mnt/llmhuge/qwen3-0.6b-q8_0.asmbin \
+  -p "..." -n 128 -t 16
+```
+
+Reported in #66 on a Xeon Gold 5418Y (single-DIMM, memory-bandwidth bound): huge pages alone were worth ~6-9% at 4-16 threads, bringing Phase 1 within ~1% of the bare-metal OS on that machine. Results will vary with memory channels and NUMA layout; output was identical in every configuration.
+
 ---
 
 ## CLI Reference
@@ -131,7 +144,7 @@ On an ARMv8.2-A + dotprod + LSE host (e.g. AWS Graviton2 or newer) `make inferen
 | `-m <path>` | *(required)* | Path to `.asmbin` weight file |
 | `-p <text>` | built-in | User prompt (UTF-8) |
 | `-n <int>` | `128` | Maximum generated tokens |
-| `-t <int>` | `auto` | Worker thread count (`clone()` + `futex()` pool). Defaults to `min(32, max(1, avail_cpus - 1))` via `sched_getaffinity` (leaving 1 headroom core on multi-core hosts), with adaptive spin-then-futex/`sched_yield` contention backoff (#9, #10, #38). This fork also caps `avail_cpus` by the cgroup CPU quota (read at `/sys/fs/cgroup` and in the process's own cgroup and its parents, from `/proc/self/cgroup`); the AArch64 build uses the same rule |
+| `-t <int>` | `auto` | Worker thread count (`clone()` + `futex()` pool). Defaults to `min(32, max(1, avail_cpus - 1))` (leaving 1 headroom core on multi-core hosts), where `avail_cpus` is the `sched_getaffinity` count capped by the cgroup CPU quota (`cpu.max` or `cpu.cfs_quota_us`, e.g. `docker --cpus`), with adaptive spin-then-futex/`sched_yield` contention backoff (#9, #10, #38) |
 | `-c <int>` | `2048` | KV-cache context length |
 | `--chat` | off | Interactive multi-turn chat via raw Linux `read(0)`/`write(1)` syscalls; preserves KV-cache across turns, supports `/clear` (`/new`, `/reset`), `/think`, `/nothink`, `/quit` (`/exit`, Ctrl-D), and prints `ctx=X/2048` |
 | `--think` | off | Enable Qwen3 `<think>...</think>` reasoning mode |
@@ -219,6 +232,24 @@ Head-to-head decode comparison on **AMD EPYC 7642** (47C online, 256 MiB L3, DDR
 *(Prefill note: `llama-bench` `pp34` uses batched GEMM (`56..1113 tok/s`), while `asm-llm` runs token-by-token GEMV (`26.7..160.8 tok/s` prefill at `1..40T`).)*
 
 ---
+
+## AVX1 build for Sandy Bridge / Ivy Bridge (`AVX1=1`)
+
+Phases 1 and 2, with `FAST_Q8=1` or `FAST_Q8=0`, can be built for CPUs without AVX2, FMA and F16C:
+
+```bash
+make inference os AVX1=1              # add FAST_Q8=0 for FP32 activations
+make isa-check AVX1=1     # objdump scan of the AVX1 binaries for the AVX2 / FMA / F16C / BMI forms listed in scripts/check_isa.py
+python3 scripts/test_math.py build/test_math   # after make test-math AVX1=1
+```
+
+- `FAST_Q8=1`: the INT8xINT8 Q8_0 kernel runs each 32-byte block as two VEX-128 halves (`vpsignb` / `vpabsb` / `vpmaddubsw` / `vpmaddwd`), halves summed in int32 before the fp32 scale. `FAST_Q8=0`: the 4-row Q8_0 x FP32 kernel keeps its structure, with each 8-wide int8 load as two 128-bit sign extensions.
+- FMA becomes `vmulps` + `vaddps` (`shared/isa.inc` macros); fp16 block scales are converted in software (exact for all 63,488 finite halves, subnormals included), so `.asmbin` v2 and v1 both work.
+- AVX2-only integer ops elsewhere (`expf` exponent rebuild, `argmax` indices, broadcasts) use 128-bit or fp32 equivalents. The bare-metal kernel checks CPUID for AVX + SSSE3 + SSE4.1 + XSAVE instead of AVX2 + FMA + F16C.
+- `test_math.py` covers the matmul with K = 160 (one 128-byte 4-block body and one 32-byte tail) over rows 0–5 and 5–8 (the `FAST_Q8=0` 4-row body and 1-row tail), for v1 and v2 scales, in all four build modes.
+- Results do not depend on the thread count. They are not bit-exact against the AVX2 build: without FMA a multiply and an add round twice. With `FAST_Q8=0` that stays at fp32 rounding; with `FAST_Q8=1` activations are re-quantized to int8, so a rounding difference can move a value to the next integer and greedy text can part from the AVX2 build's after some tokens.
+- `make train AVX1=1` stops with an error: Phase 3 keeps its AVX2 + FMA kernels.
+- Verified under `qemu-x86_64 -cpu SandyBridge` (full Linux ELF forward pass) and `qemu-system-x86_64 -accel tcg -cpu SandyBridge -smp 2` (OS boots, all APs online, chat answers); the stock build stops there with `error: CPU lacks AVX2, FMA or F16C support` (exit 4) / `[FATAL] CPU lacks AVX2+FMA+XSAVE`. `python3 scripts/test_cpu_check.py` runs the Linux ELF's startup check of either build under `qemu-x86_64` CPU models.
 
 ## Live Generation Samples (`build/asm-llm`, `-t 32`)
 

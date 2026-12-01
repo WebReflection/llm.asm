@@ -34,11 +34,17 @@ jobs:
         run: make all
       - name: make check-all
         run: make check-all
+      - name: Build Phase 6 (06-zero-app-os, pure NASM)
+        run: |
+          make -C 06-zero-app-os
+          test -f 06-zero-app-os/build/zero-app-os.elf
+          ls -lh 06-zero-app-os/build/zero-app-os.elf
       - name: Kernel is a valid Multiboot 1 image
         run: |
           sudo apt-get install -y --no-install-recommends grub-common
           grub-file --is-x86-multiboot build/asm-llm-os.elf
-          echo "multiboot header OK"
+          grub-file --is-x86-multiboot 06-zero-app-os/build/zero-app-os.elf
+          echo "multiboot headers OK"
 
   # Boot the bare-metal OS in QEMU with KVM and check the serial output.
   # Default: Qwen3-0.6B. Qwen3-1.7B is added only for a manual workflow_dispatch run.

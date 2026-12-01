@@ -514,6 +514,45 @@ def write_bad_files(d):
     os.makedirs(os.path.join(d, "a_directory.asmbin"), exist_ok=True)
 
 
+# Tokenizer section edits that the load checks must reject, for every layout.
+# ("tok", offset in the section header, format, value): a table offset,
+# relative to the section start ("room-N" = N bytes before the end of the
+# file); ("offs", index, value): one entry of the token offsets (index -1 =
+# the last one, the length of the token bytes; "prev-1" = one less than the
+# entry before it).
+TOK_ERRORS = {
+    "tok_header_outside": [(64, "<Q", "size-32")],
+    "tok_b2t_outside": [("tok", 0, "<Q", 1 << 62)],
+    "tok_merges_outside": [("tok", 24, "<Q", "room-64")],
+    "tok_offsets_outside": [("tok", 8, "<Q", "room-64")],
+    "tok_bytes_outside": [("tok", 16, "<Q", 1 << 62)],
+    "tok_offsets_descend": [("offs", 300, "prev-1")],
+    "tok_bytes_long": [("offs", -1, 0xFFFFFFF0)],
+}
+
+
+def apply_edits(b, edits, vocab):
+    """(offset, format, value) header edits and the TOK_ERRORS forms on the
+    bytearray b of a model file. "size-N" = N bytes before the end."""
+    tok = struct.unpack_from("<Q", b, 64)[0]
+    for e in edits:
+        if e[0] == "tok":
+            off, fmt, val = tok + e[1], e[2], e[3]
+        elif e[0] == "offs":
+            offs = tok + struct.unpack_from("<Q", b, tok + 8)[0]
+            off, fmt, val = offs + 4 * (e[1] % (vocab + 1)), "<I", e[2]
+            if val == "prev-1":
+                val = struct.unpack_from("<I", b, off - 4)[0] - 1
+                assert val >= 0
+        else:
+            off, fmt, val = e
+        if isinstance(val, str) and val.startswith("size-"):
+            val = len(b) - int(val[5:])
+        elif isinstance(val, str) and val.startswith("room-"):
+            val = len(b) - tok - int(val[5:])
+        struct.pack_into(fmt, b, off, val)
+
+
 # Header edits of synth-s1-v2.asmbin that model_check must reject (engines
 # print one "error: ..." line and exit 2; e2e cases err-shape-*). Offsets as
 # in the 128-byte header (gen_synth_model.write_model / export_weights.py).
@@ -534,6 +573,9 @@ SHAPE_ERRORS = {
     "stride_small": "stride",
     "norm_outside": "final_norm",
     "layers_outside": [(80, "<Q", 1 << 62)],
+    "short_header": "short",                            # the first 100 bytes
+    "lm_head_offset": [(112, "<Q", 4096)],              # an untied output head
+    **TOK_ERRORS,
 }
 
 
@@ -551,9 +593,10 @@ def write_shape_error_files(d):
             struct.pack_into("<Q", b, 88, struct.unpack_from("<Q", b, 88)[0] - 64)
         elif edits == "final_norm":
             struct.pack_into("<Q", b, 96, len(b) - 64)
+        elif edits == "short":
+            b = b[:100]
         else:
-            for off, fmt, val in edits:
-                struct.pack_into(fmt, b, off, val)
+            apply_edits(b, edits, struct.unpack_from("<I", b, 32)[0])
         with open(os.path.join(d, f"bad_{name}.asmbin"), "wb") as f:
             f.write(b)
 
@@ -774,6 +817,8 @@ Q35_ERRORS = {
     "version_9": [(4, "<I", 9)],
     # layer table (the Qwen3.5 layout) with a Q4 flag of the other version 3 layout
     "q4_flags": [(60, "<I", FLAG_TIED_EMB | FLAG_QK_NORM | FLAG_FP16_SCALES | FLAG_Q4_LAYERS)],
+    "short_header": "short",
+    **TOK_ERRORS,
 }
 
 
@@ -786,15 +831,11 @@ def write_q35_error_files(d):
         b = bytearray(base)
         if edits is None:
             b = b[:len(b) // 2]
+        elif edits == "short":
+            b = b[:100]
         else:
-            for e in edits:
-                if e[0] == "desc":
-                    off, fmt, val = table + e[1], e[2], e[3]
-                else:
-                    off, fmt, val = e
-                if val == "size-64":
-                    val = len(b) - 64
-                struct.pack_into(fmt, b, off, val)
+            apply_edits(b, [(table + e[1], e[2], e[3]) if e[0] == "desc" else e for e in edits],
+                        struct.unpack_from("<I", b, 32)[0])
         with open(os.path.join(d, f"bad35_{name}.asmbin"), "wb") as f:
             f.write(b)
 

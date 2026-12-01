@@ -355,6 +355,18 @@ _start:
     call    gpt_init_weights
 
 .ready_train:
+    ; sample_batch reads T + 1 tokens from the start of a split, so each split it samples must hold them
+    mov     rax, [rbp + TRN_SEQ]
+    cmp     [rbp + TRN_TRAIN_LEN], rax
+    jbe     .err_data_short
+    cmp     qword [rel opt_eval_every], 0
+    je      .data_len_ok
+    cmp     qword [rel opt_dump_debug], 0
+    jne     .data_len_ok
+    cmp     [rbp + TRN_VAL_LEN], rax
+    jbe     .err_data_short
+.data_len_ok:
+
     ; Decide whether live ANSI TUI is active:
     ;   --dump-debug -> always plain
     ;   --tui        -> force TUI on
@@ -722,6 +734,13 @@ _start:
     mov     edi, 3
     call    sys_exit_group
 
+.err_data_short:
+    mov     edi, 2
+    lea     rsi, [rel msg_err_data_short]
+    call    write_cstr
+    mov     edi, 3
+    call    sys_exit_group
+
 .err_ckpt:
     mov     edi, 2
     lea     rsi, [rel msg_err_ckpt]
@@ -789,7 +808,6 @@ load_dataset:
     test    r15, r15
     js      .err
 
-    mov     [rbx + TRN_DATA_MMAP], r15
     mov     [rbx + TRN_DATA_SIZE], r14
 
     test    r12d, r12d
@@ -845,7 +863,7 @@ load_dataset:
     mov     rdi, r14
     call    sys_mmap_anon
     test    rax, rax
-    js      .err
+    js      .release_source
     mov     [rbx + TRN_TOK_IDS], rax
 
     xor     rcx, rcx
@@ -853,11 +871,7 @@ load_dataset:
     cmp     rcx, r14
     jae     .split
     movzx   edx, byte [r15 + rcx]
-    movzx   edx, byte [rbx + TRN_BYTE_TO_ID + rdx]
-    cmp     dl, 0xFF
-    jne     .enc_st
-    xor     edx, edx
-.enc_st:
+    BYTE_TO_TOKEN edx, rdx
     mov     [rax + rcx], dl
     inc     rcx
     jmp     .enc_lp
@@ -875,6 +889,12 @@ load_dataset:
     mov     [rbx + TRN_VAL_LEN], rcx
 
     xor     eax, eax
+.release_source:
+    mov     r12, rax                    ; preserve import result across munmap
+    mov     rdi, r15
+    mov     rsi, r14
+    call    sys_munmap
+    mov     rax, r12
     jmp     .ret
 .err_close:
     mov     rdi, r13
@@ -912,12 +932,10 @@ sample_batch:
     mov     r13, [rbx + TRN_VAL_LEN]
 .src_ok:
     mov     r14, [rbx + TRN_SEQ]        ; T
-    sub     r13, r14
-    dec     r13                         ; max_start = len - T - 1
-    cmp     r13, 1
-    jge     .ms_ok
-    mov     r13, 1
-.ms_ok:
+    test    r14, r14
+    jz      _start.err_data
+    sub     r13, r14                    ; number of legal starts = len - T
+    jbe     _start.err_data             ; need T inputs and one more target byte
     mov     r8,  [rbx + TRN_BUF_BATCH_X]
     mov     r9,  [rbx + TRN_BUF_BATCH_Y]
     xor     r15d, r15d                  ; b = 0
@@ -927,7 +945,7 @@ sample_batch:
     mov     rdi, rbp
     call    rng_next_u64
     xor     edx, edx
-    div     r13                         ; rdx = start in [0, max_start)
+    div     r13                         ; rdx = start in [0, len - T)
     lea     rsi, [r12 + rdx]            ; src ptr
     xor     ecx, ecx
 .t_lp:
@@ -1883,6 +1901,7 @@ msg_close_nl:      db ")", 10, 0
 
 msg_err_need_load: db "error: --sample-only requires --load <ckpt>", 10, 0
 msg_err_data:      db "error: failed to load dataset", 10, 0
+msg_err_data_short: db "error: dataset too short for --seq (the train and val splits need seq + 1 bytes each)", 10, 0
 msg_err_ckpt:      db "error: failed to load checkpoint", 10, 0
 msg_err_save:      db "error: failed to save checkpoint", 10, 0
 msg_err_oom:       db "error: mmap arena allocation failed", 10, 0

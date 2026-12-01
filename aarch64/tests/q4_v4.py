@@ -23,7 +23,7 @@ import tempfile
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import e2e  # noqa: E402
 
-UNTIED = b"error: model has an untied lm_head (tie_word_embeddings false), which is not supported\n"
+UNTIED = b"error: model stores an untied lm_head (header off_lm_head), which is not supported\n"
 
 
 def main():

@@ -52,9 +52,8 @@ Both AArch64 binaries read v1, v2 and both v3 layouts. The sizes are from GNU bi
 
 The x86-64 engine (`01-qwen3-inference/`, `shared/`) is upstream's, with these changes:
 
-- On a CPU without AVX2, FMA or F16C it prints one error line and exits with status 4 instead of crashing.
-- Upstream's automatic thread count (one less than the CPUs in the affinity mask, at most 32) also respects a cgroup CPU quota.
-- A model file whose shape the engine cannot run, or that is shorter than its header says, is rejected at load time with one error line and exit status 2 (the same check and text as the ARM engine, see [MODELS.md](MODELS.md#limits-checked-at-load)).
+- The CPU feature check, the cgroup CPU quota in the automatic thread count and the load-time model checks began here and are upstream's now (pull requests #48, #49, #57); the text and order of their messages are upstream's. Here the quota also sets the spin budgets when `-t` is given, and the model checks cover Q4 and Qwen3.5 files ([MODELS.md](MODELS.md#limits-checked-at-load)).
+- Upstream's `AVX1=1` build (Sandy Bridge, Ivy Bridge: `make inference os AVX1=1`, `make isa-check AVX1=1`) and `SSE2=1` build of its bare-metal OS (`make BUILD=build-sse2 SSE2=1 os`) work as upstream describes ([01-qwen3-inference/README.md](../01-qwen3-inference/README.md)). An `AVX1=1` engine runs Q8_0 files (v1, v2), with the pre-tokenizer; it has no Q4 kernels (a Q4 file is a bad header there) and there is no `AVX1=1` Qwen3.5 build.
 - A `--worker` mode, see [Worker mode and server](#worker-mode-and-server).
 - A Qwen3.5 build (`make inference MODEL_ARCH=qwen35`) from an upstream pull request, see [MODELS.md](MODELS.md#qwen35).
 - Q4_0 and Q4_K weights in the default build, from upstream pull request #64, see [MODELS.md](MODELS.md#qwen3-with-4-bit-weights-q4_0-q4_k). Each build refuses the version 3 layout of the other with one line that names the build to use.

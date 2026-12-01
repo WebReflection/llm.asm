@@ -64,6 +64,19 @@
 %else
 %define Q4_ON               0
 %endif
+; The Q4 kernels are AVX2 + FMA + F16C code: none in an AVX1=1 or SSE2=1 build
+%ifdef AVX1
+%if AVX1
+%undef Q4_ON
+%define Q4_ON               0
+%endif
+%endif
+%ifdef SSE2
+%if SSE2
+%undef Q4_ON
+%define Q4_ON               0
+%endif
+%endif
 %define HDR_FLAG_TIED_EMB   1
 %define HDR_FLAG_QK_NORM    2
 %define HDR_FLAG_FP16_SCALES 4
@@ -120,12 +133,13 @@
 ; 216..255 reserved (zero)
 %endif
 %ifndef QWEN35
-%define HDR_OFF_LM_HEAD     112         ; v1, v2, v4 uint64: untied output head, 0 = tied (refused otherwise)
+%define HDR_OFF_LM_HEAD     112         ; v1, v2, v4 uint64, reserved for an untied LM head; 0 = tied (refused otherwise)
 %define HDR_Q4_MASK         120         ; v4 u32: bit i = projection i (q,k,v,o,gate,up,down)
                                         ; is Q4; 0 = all seven (if HDR_FLAG_Q4_LAYERS)
                                         ; bytes 124..127 reserved
 %define HDR_Q4_MASK_V3      112         ; the same in a version 3 file with Q4 tensors
 %endif
+%define ASMBIN_HEADER_BYTES 128
 
 %ifdef QWEN35
 ; --- Per-layer descriptor table (HDR_OFF_LAYER_TABLE, n_layers entries) ---
@@ -176,9 +190,11 @@
 
 ; --- Model shape limits (model_check in transformer.asm) ---
 %define MODEL_MAX_K         16384       ; = Q8_MAX_K in matmul.asm (q8_xq size)
-%define MODEL_MAX_LAYERS    255         ; aarch64 copy table: 4 matrices per layer + LM head <= 1024
+%define MODEL_MAX_LAYERS    255         ; sanity bound; Qwen3-32B has 64 (aarch64 copy table: 4 matrices per layer + LM head <= 1024)
 %define MODEL_HT_MASK       0x7FFFF     ; 2^19 - 1 (HT_SHIFT)
 %define TOK_HEADER_BYTES    64          ; tokenizer section header
+%define TOK_B2T_BYTES       1024        ; uint32 byte_to_tok[256]
+%define TOK_HT_BYTES        (MODEL_HT_MASK + 1) * 16
 
 ; --- Limits ---
 %define MAX_THREADS         64

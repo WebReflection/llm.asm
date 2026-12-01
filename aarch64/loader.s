@@ -112,6 +112,10 @@ model_load:
         mov     x2, x23
         bl      ld_read
         cbnz    x0, .Lml_err_io
+        // The whole fixed header must be there before any field is read
+        ADDR    x0, me_short
+        cmp     x22, #ASMBIN_HEADER_BYTES
+        b.lo    .Lml_err_shape
 
         // A GGUF container (gguf.s): its metadata and tensor table are parsed,
         // then the header copy is rewritten as the .asmbin v2 header of the
@@ -137,7 +141,7 @@ model_load:
         // Verify header magic and version: v1 fp32 scales, v2 fp16 scales,
         // v4 = v2 + Q4 tensors (HDR_FLAG_Q4_*, projection mask at 120). In
         // these three offset 112 is the place of an untied output head and
-        // must be 0. Version 3 is two layouts, told apart by the layer stride:
+        // must be 0 (model_check). Version 3 is two layouts, told apart by the layer stride:
         //   stride == 0: Qwen3.5, layers through the descriptor table
         //   stride != 0: Qwen3 with Q4 tensors as this tree wrote them before
         //                version 4 (the v4 fields, projection mask at 112)
@@ -161,10 +165,6 @@ model_load:
         mov     w13, #HDR_Q4_MASK_V3            // where the projection mask is
         cmp     w25, #ASMBIN_VERSION_V3
         b.eq    3f
-        // v1, v2, v4: offset 112 is the place of an untied output head
-        ldr     x9, [x23, #HDR_OFF_LM_HEAD]
-        ADDR    x0, me_untied
-        cbnz    x9, .Lml_err_shape
         cmp     w25, #ASMBIN_VERSION_V4
         b.ne    1f
         mov     w13, #HDR_Q4_MASK               // v4: Q4 tensors, mask at 120
@@ -540,46 +540,55 @@ model_load:
         mov     x1, #TOK_HEADER_BYTES
         add     x2, x21, #LD_TOKH
         bl      ld_read
-        cbnz    x0, .Lml_err_range
+        cbnz    x0, .Lml_err_tokhdr
+        // the four tables the header points to (offsets relative to the
+        // section start): the x86 engine's checks and lines (model_check)
         ldr     x0, [x21, #LD_TOKH + TOKH_OFF_B2T]
         adds    x0, x0, x27
-        b.cs    .Lml_err_range
-        mov     x1, #1024                       // u32 byte_to_tok[256]
+        b.cs    .Lml_err_toktab
+        mov     x1, #TOK_B2T_BYTES              // u32 byte_to_tok[256]
         add     x2, x19, #CTX_B2T_PTR
         bl      ld_add_item
-        cbnz    x0, .Lml_err_range
+        cbnz    x0, .Lml_err_toktab
         ldr     x0, [x21, #LD_TOKH + TOKH_OFF_HT]
         adds    x0, x0, x27
-        b.cs    .Lml_err_range
+        b.cs    .Lml_err_toktab
         ldr     x1, [x19, #CTX_HT_MASK]
         add     x1, x1, #1
         lsl     x1, x1, #4                      // 16-byte merge entries
         add     x2, x19, #CTX_HT_PTR
         bl      ld_add_item
-        cbnz    x0, .Lml_err_range
+        cbnz    x0, .Lml_err_toktab
         ldr     x28, [x21, #LD_TOKH + TOKH_OFF_OFFSETS]
         adds    x28, x28, x27
-        b.cs    .Lml_err_range
+        b.cs    .Lml_err_toktab
         mov     x0, x28
         ldr     x1, [x19, #CTX_VOCAB_SIZE]
         add     x1, x1, #1
         lsl     x1, x1, #2                      // u32 offsets[vocab + 1]
         add     x2, x19, #CTX_TOK_OFFS_PTR
         bl      ld_add_item
-        cbnz    x0, .Lml_err_range
-        ldr     x0, [x19, #CTX_VOCAB_SIZE]      // the last offset: length of the token bytes
+        cbnz    x0, .Lml_err_toktab
+        ldr     x0, [x21, #LD_TOKH + TOKH_OFF_BYTES]
+        adds    x0, x0, x27
+        b.cs    .Lml_err_toktab
+        cmp     x0, x22
+        b.hi    .Lml_err_toktab
+        // the last offset (the length of the token bytes) must fit behind
+        // the start of the bytes; that the offsets do not descend is checked
+        // once they are read (below)
+        ldr     x0, [x19, #CTX_VOCAB_SIZE]
         add     x0, x28, x0, lsl #2
         mov     x1, #4
         add     x2, x21, #LD_TOKLEN
         bl      ld_read
-        cbnz    x0, .Lml_err_range
+        cbnz    x0, .Lml_err_read
         ldr     x0, [x21, #LD_TOKH + TOKH_OFF_BYTES]
-        adds    x0, x0, x27
-        b.cs    .Lml_err_range
+        add     x0, x0, x27
         ldr     w1, [x21, #LD_TOKLEN]
         add     x2, x19, #CTX_TOK_BYTES_PTR
         bl      ld_add_item
-        cbnz    x0, .Lml_err_range
+        cbnz    x0, .Lml_err_tok
 
         // ---- final norm, and the small tensors of every layer ----
         ldr     x0, [x23, #HDR_OFF_FINAL_NORM]
@@ -664,7 +673,7 @@ model_load:
         cbnz    x0, .Lml_err_shape
         b       92f
 91:
-        ldr     x0, [x19, #CTX_TOK_OFFS_PTR]    // token offsets ascend, up to the length
+        ldr     x0, [x19, #CTX_TOK_OFFS_PTR]    // token offsets do not descend
         ldr     x9, [x19, #CTX_VOCAB_SIZE]
         mov     w10, #0
 10:
@@ -828,7 +837,13 @@ model_load:
         ADDR    x0, ld_e_overlap
         b       .Lml_err_shape
 .Lml_err_tok:
-        ADDR    x0, ld_e_tok
+        ADDR    x0, me_tokoffs
+        b       .Lml_err_shape
+.Lml_err_tokhdr:
+        ADDR    x0, me_tokhdr
+        b       .Lml_err_shape
+.Lml_err_toktab:
+        ADDR    x0, me_tok
         b       .Lml_err_shape
 .Lml_err_mem:
         ADDR    x0, ld_e_mem
@@ -1281,7 +1296,6 @@ ld_linux_map:
 
         .section .rodata
 ld_e_overlap:   .asciz "error: tensors in the model file overlap\n"
-ld_e_tok:       .asciz "error: tokenizer offsets in the model file do not ascend\n"
 ld_e_mem:       .asciz "error: not enough memory for the model\n"
 ld_e_read:      .asciz "error: cannot read the model file\n"
         .balign 8

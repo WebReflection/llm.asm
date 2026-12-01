@@ -52,7 +52,7 @@
         .global model_check_v3
         .global model_layer_table
         .global g_slot_len
-        .global me_range, me_untied, me_v3_q35q4, me_v3_q4tab
+        .global me_range, me_short, me_tokhdr, me_tok, me_tokoffs, me_v3_q35q4, me_v3_q4tab
         .global mc_tok_default, mi_tok_zero
 
 .macro  ADDR reg, sym
@@ -466,7 +466,7 @@ model_check_v3:
         M3_FAIL hi, me_trunc
         ldr     w16, [x15, #HDR_FLAGS]
         tst     w16, #HDR_FLAG_TIED_EMB
-        M3_FAIL eq, me_untied
+        M3_FAIL eq, me_nohead
         tst     w16, #HDR_FLAG_QK_NORM
         M3_FAIL eq, me_qknorm
         mov     x6, #3                          // scale shift: 3 fp32, 4 fp16
@@ -672,9 +672,14 @@ model_check_v3:
         lsl     x1, x9, #2
         ldr     x0, [x15, #HDR_OFF_FINAL_NORM]
         M3_IN_FILE x0, x1
-        mov     x1, #TOK_HEADER_BYTES
-        ldr     x0, [x15, #HDR_OFF_TOKENIZER]
-        M3_IN_FILE x0, x1
+        // the tokenizer section's header; its tables are checked as the
+        // loader lists them (loader.s), with the lines of the x86 engine
+        ldr     x1, [x15, #HDR_OFF_TOKENIZER]
+        cmp     x1, x14
+        M3_FAIL hi, me_tokhdr
+        sub     x17, x14, x1
+        cmp     x17, #TOK_HEADER_BYTES
+        M3_FAIL lo, me_tokhdr
         adrp    x1, g_slot_len
         add     x1, x1, :lo12:g_slot_len
         mov     x2, #0
@@ -733,9 +738,21 @@ model_check:
         ldr     x9, [x15, #HDR_FILE_SIZE]
         cmp     x9, x14
         MC_FAIL hi, me_trunc
+        // Output projection: a file with off_lm_head set stores its own LM
+        // head, which this engine cannot use; with off_lm_head 0 the
+        // embedding matrix is the LM head and the tied flag must say so. (A
+        // version 3 file with Q4 tensors has the projection mask at that
+        // offset, not an LM head.)
+        ldr     w16, [x15, #HDR_VERSION]
+        cmp     w16, #ASMBIN_VERSION_V3
+        b.eq    1f
+        ldr     x16, [x15, #HDR_OFF_LM_HEAD]
+        cmp     x16, #0
+        MC_FAIL ne, me_untied
+1:
         ldr     w16, [x15, #HDR_FLAGS]
         tst     w16, #HDR_FLAG_TIED_EMB
-        MC_FAIL eq, me_untied
+        MC_FAIL eq, me_nohead
         tst     w16, #HDR_FLAG_QK_NORM
         MC_FAIL eq, me_qknorm
         ldr     w9, [x15, #HDR_HT_MASK]
@@ -868,9 +885,14 @@ model_check:
         lsl     x1, x9, #2
         ldr     x0, [x15, #HDR_OFF_FINAL_NORM]
         MC_IN_FILE x0, x1
-        mov     x1, #TOK_HEADER_BYTES
-        ldr     x0, [x15, #HDR_OFF_TOKENIZER]
-        MC_IN_FILE x0, x1
+        // the tokenizer section's header; its tables are checked as the
+        // loader lists them (loader.s), with the lines of the x86 engine
+        ldr     x1, [x15, #HDR_OFF_TOKENIZER]
+        cmp     x1, x14
+        MC_FAIL hi, me_tokhdr
+        sub     x17, x14, x1
+        cmp     x17, #TOK_HEADER_BYTES
+        MC_FAIL lo, me_tokhdr
         mov     x0, #0
         ret
 .Lmc_range:
@@ -881,7 +903,9 @@ model_check:
 
 // model_check messages (byte-identical in shared/transformer.asm)
 me_trunc:  .asciz "error: model file is shorter than its header says (truncated or incomplete copy)\n"
-me_untied: .asciz "error: model has an untied lm_head (tie_word_embeddings false), which is not supported\n"
+me_short:  .asciz "error: model file is shorter than the 128-byte .asmbin header\n"
+me_untied: .asciz "error: model stores an untied lm_head (header off_lm_head), which is not supported\n"
+me_nohead: .asciz "error: model header has neither tied embeddings nor an lm_head\n"
 me_qknorm: .asciz "error: model header lacks the QK-norm flag: not a Qwen3 .asmbin\n"
 me_ht:     .asciz "error: tokenizer merge table is not 2^19 slots\n"
 me_zero:   .asciz "error: model header has a zero dimension\n"
@@ -894,6 +918,9 @@ me_vocab:  .asciz "error: vocab_size is too small for the Qwen3 special tokens\n
 me_q4k:    .asciz "error: Q4 weights need row lengths that are multiples of 64 (Q4_0) or 256 (Q4_K)\n"
 me_stride: .asciz "error: layer_stride is smaller than one layer's tensors\n"
 me_range:  .asciz "error: a tensor in the model header lies outside the file\n"
+me_tokhdr: .asciz "error: tokenizer section header lies outside the file\n"
+me_tok:    .asciz "error: a tokenizer table lies outside the file\n"
+me_tokoffs: .asciz "error: tokenizer token offsets descend or run past the token bytes\n"
 // model_check_v3 only
 me_rot:    .asciz "error: rotary dims per head must be a multiple of 16 and at most head_dim\n"
 me_tokid:  .asciz "error: a token id or the sampling limit in the model header is outside the vocabulary\n"

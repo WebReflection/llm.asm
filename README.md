@@ -81,7 +81,7 @@ make server                        # -> build/server/server
 make test-a64-native GOLDEN=/path/to/golden-a64.tar.gz    # aarch64: every A64 suite
 ```
 
-The ARM engine needs ARMv8.2-A with dotprod and LSE atomics (Graviton2 or newer, Apple silicon under Linux); the x86 engine needs AVX2, FMA and F16C. Modes, kernel selection, thread counts, CPU quotas, NUMA and worker mode: [docs/USAGE.md](docs/USAGE.md). Every test target, natively and under `qemu-aarch64`: [docs/TESTING.md](docs/TESTING.md).
+The ARM engine needs ARMv8.2-A with dotprod and LSE atomics (Graviton2 or newer, Apple silicon under Linux); the x86 engine needs AVX2, FMA and F16C (upstream's `AVX1=1` build runs Q8_0 files on Sandy Bridge and Ivy Bridge: [docs/USAGE.md](docs/USAGE.md#x86-64-engine)). Modes, kernel selection, thread counts, CPU quotas, NUMA and worker mode: [docs/USAGE.md](docs/USAGE.md). Every test target, natively and under `qemu-aarch64`: [docs/TESTING.md](docs/TESTING.md).
 
 ## Verified and not verified
 
@@ -89,10 +89,10 @@ Exact mode on Graviton2 to Graviton5 and an Apple M5 gives the same output as th
 
 ## Upstream and license
 
-The x86-64 engine, the `.asmbin` format, the exporter, the bare-metal OS, the trainer and phases 04 and 05 are the work of [alesha-pro/llm.asm](https://github.com/alesha-pro/llm.asm) (MIT). Their sources are in this repository unchanged apart from the x86 engine and exporter changes described in [docs/USAGE.md](docs/USAGE.md#x86-64-engine) and [docs/MODELS.md](docs/MODELS.md#exporter) (the model checks are in `shared/transformer.asm`, which the bare-metal OS shares), and this repository follows upstream's `main`. Upstream keeps its `main` to x86-64 and asks for ports and wrappers to live in their own repositories ([CONTRIBUTING.md](CONTRIBUTING.md)), which is why the ARM64 engine, the server and the images live here.
+The x86-64 engine, the `.asmbin` format, the exporter, the bare-metal OS, the trainer and phases 04 to 06 are the work of [alesha-pro/llm.asm](https://github.com/alesha-pro/llm.asm) (MIT). Their sources are in this repository unchanged apart from the x86 engine and exporter changes described in [docs/USAGE.md](docs/USAGE.md#x86-64-engine) and [docs/MODELS.md](docs/MODELS.md#exporter) (the model checks are in `shared/transformer.asm`, which the bare-metal OS shares), and this repository follows upstream's `main`. Upstream keeps its `main` to x86-64 and asks for ports and wrappers to live in their own repositories ([CONTRIBUTING.md](CONTRIBUTING.md)), which is why the ARM64 engine, the server and the images live here.
 
 The Qwen3.5 format (`.asmbin` v3), its exporter support and the x86 Qwen3.5 kernel are the work of tcsenpai (upstream pull requests [#5](https://github.com/alesha-pro/llm.asm/pull/5) and [#6](https://github.com/alesha-pro/llm.asm/pull/6)).
 
-Upstream's phases 02 to 05 (bare-metal OS, trainer, hypervisor, eBPF) are documented in the [upstream README](https://github.com/alesha-pro/llm.asm#readme) and the per-phase READMEs in their directories.
+Upstream's phases 02 to 06 (bare-metal OS, trainer, hypervisor, eBPF, zero-app OS) are documented in the [upstream README](https://github.com/alesha-pro/llm.asm#readme) and the per-phase READMEs in their directories.
 
 **License:** [MIT](LICENSE). Copyright for the upstream code stays with its authors.
