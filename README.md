@@ -100,6 +100,8 @@ make test-a64-native GOLDEN=/path/to/golden-a64.tar.gz    # aarch64: every A64 s
 
 The ARM engine needs ARMv8.2-A with dotprod and LSE atomics (Graviton2 or newer, Apple silicon under Linux); the x86 engine needs AVX2, FMA and F16C (upstream's `AVX1=1` build runs Q8_0 files on Sandy Bridge and Ivy Bridge: [docs/USAGE.md](docs/USAGE.md#x86-64-engine)). Modes, kernel selection, thread counts, CPU quotas, NUMA and worker mode: [docs/USAGE.md](docs/USAGE.md). Every test target, natively and under `qemu-aarch64`: [docs/TESTING.md](docs/TESTING.md).
 
+On ARMv8.0 boards without dotprod/LSE (Cortex-A72: Radxa ROCK 4D, Raspberry Pi 4), build with `A64_PORTABLE=1`: it reimplements `sdot` exactly with `SMULL`/`SADALP`, replaces LSE atomics with LL/SC, and keeps the exact Q8 kernel byte-identical to x86. Board setup, models, benchmarks and the supported test suites for the ROCK 4D are in [`rock-4d/`](rock-4d/).
+
 ## Verified and not verified
 
 Exact mode on Graviton2 to Graviton5 and an Apple M5 gives the same output as the x86 engine on an EPYC 9R14 for the real Qwen3-0.6B, 1.7B and 4B weights, and all fast kernels give the same bytes as each other on each Graviton. The native test suites pass on Graviton2 to Graviton5, with the Q4 and Qwen3.5 suites. The real Qwen3.5-2B weights reproduce the golden token ids of the Hugging Face reference on the same machines. Not tested, among others: the ECS deployment, real pre-AVX2 x86 hardware, cgroup v1 hosts, machines with more than two NUMA nodes, and benchmark repeatability across days. The dated records and the full not-tested list: [docs/VERIFICATION.md](docs/VERIFICATION.md).
