@@ -26,6 +26,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
+      - name: No built binaries or large files in the tree
+        run: sh scripts/check_tree.sh
       - name: Install toolchain
         run: |
           sudo apt-get update
