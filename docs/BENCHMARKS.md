@@ -91,7 +91,7 @@ Measured on 2026-11-30 on c6g / c7g / c8g / c9g `.16xlarge` (64 vCPU), commit 87
 
 What the comparison does not equalise:
 
-- Formats. llama.cpp's Q4_K_M stores some tensors at higher precision than 4 bits, and the unsloth Q4_0 file holds a q6_K embedding and some q4_1 tensors, so neither file is the same format as this engine's Q4_K or Q4_0. Output quality of the GGUF files was not measured; the quality of this engine's files is in [MODELS.md](MODELS.md#quality).
+- Formats. llama.cpp's Q4_K_M stores some tensors at higher precision than 4 bits, and the unsloth Q4_0 file holds a q6_K embedding and some q4_1 tensors, so neither file is the same format as this engine's Q4_K or Q4_0. Output quality of the GGUF files was not measured (the scripts for it, against llama.cpp on the same file, are described in [TESTING.md](TESTING.md#quality-against-llamacpp)); the quality of this engine's files is in [MODELS.md](MODELS.md#quality).
 - Memory placement on Graviton5. The instance has two NUMA nodes, and this engine interleaves its weight copy across them. In round 17 llama.cpp ran without `numactl --interleave=all`; round 18 repeats the Graviton5 sweep with it ([below](#graviton5-with-llamacpp-interleaved)), and the summary table uses round 18 for Graviton5.
 - Graviton2 on Qwen3-4B is partial: the sweep reached its time limit, and its figures are medians of 2 or 3 rounds.
 
