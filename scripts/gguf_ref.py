@@ -7,7 +7,7 @@
 A file whose tensor types change from layer to layer (a Q4_K_M file) has no
 .asmbin form to compare with, so this is its check: the weights are taken
 from the file the way the loader takes them (scripts/gguf_to_asmbin.py:
-Q8_0 and Q4_K as they are, Q6_K by the loader's requantization to Q8_0),
+Q8_0 and Q4_K as they are, the other types by the loader's conversion to Q8_0),
 turned into float32, and run through the reference forward pass of
 eval_quant.py. The engine's logits for the same token ids (--dump-all-logits)
 must agree: the largest difference of any logit, relative to the spread of
@@ -15,9 +15,9 @@ that position's logits, at most --tol, and the same most likely token at
 every position where the reference's lead over its second choice is larger
 than the differences found. Prints both, and the KL divergence.
 
-With --also-file the same forward pass runs on the file's own Q6_K values
-(not requantized) as well, and the report says how far the requantization
-moves the logits.
+With --also-file the same forward pass runs on the file's own values of the
+converted tensors (not requantized) as well, and the report says how far
+the conversion moves the logits.
 """
 import argparse
 import os
@@ -37,7 +37,7 @@ NAMES = {"input_layernorm": "attn_norm", "self_attn.q_proj": "attn_q", "self_att
 
 
 class GgufRef(eval_quant.Bf16Ref):
-    """Bf16Ref on the weights the engine computes with for a GGUF file (file_values: the file's own Q6_K)."""
+    """Bf16Ref on the weights the engine computes with for a GGUF file (file_values: the file's own values of converted tensors)."""
 
     def __init__(self, path, file_values=False):
         self.g = ga.GGUF(path)
@@ -58,12 +58,8 @@ class GgufRef(eval_quant.Bf16Ref):
         step = max(1, (1 << 22) // K)
         for r in range(r0, r1, step):
             e = min(r1, r + step)
-            if self.file_values and t == ga.T_Q6_K:
-                rs = ga.SRC_ROW[t](K)
-                o = self.g.data + off + r * rs
-                v, d = ga.q6k_ints(np.asarray(self.g.m[o:o + (e - r) * rs]).reshape(e - r, K // 256, 210))
-                d = d.astype("<u2").view("<f2").astype(np.float32).repeat(256, axis=1)
-                out[r - r0:e - r0] = v.astype(np.float32) * d
+            if self.file_values and t not in (ga.T_Q8_0, ga.T_Q4_K):
+                out[r - r0:e - r0] = ga.file_weights(self.g, name, M, K, r, e)
             else:
                 rows, wt = ga.rows_for(self.g, name, M, K, r, e)
                 out[r - r0:e - r0] = ga.dequant(rows, wt, K)
@@ -122,7 +118,7 @@ def main():
     ok = rel <= a.tol and same_clear == int(clear.sum())
     if a.also_file:
         rel2, same2, _, kl2 = compare(GgufRef(a.gguf, file_values=True).logits(toks), want)
-        print("  requantizing Q6_K to Q8_0 (reference against the file's own values): largest difference %.5f of the "
+        print("  conversion to Q8_0 (reference against the file's own values): largest difference %.5f of the "
               "logit spread, top-1 equal at %d of %d, KL %.6f" % (rel2, same2, n, kl2))
     print("gguf_ref: %s" % ("ok" if ok else "FAIL"))
     return 0 if ok else 1
