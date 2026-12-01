@@ -38,6 +38,9 @@ SRC_ROW = {T_Q8_0: lambda K: K // 32 * 34, T_Q4_K: lambda K: K // 256 * 144, T_Q
 TYPE_NAMES = {0: "F32", 1: "F16", 2: "Q4_0", 8: "Q8_0", 12: "Q4_K", 14: "Q6_K"}
 SCALARS = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 6: "<f", 7: "<?", 10: "<Q", 11: "<q", 12: "<d"}
 TOK_NORMAL, TOK_CONTROL, TOK_USER, TOK_UNUSED = 1, 3, 4, 5
+# texts of the template tokens, in the order of the v3 header fields (the newline tokens in the BPE alphabet)
+SPECIAL_TEXTS = (b"<|endoftext|>", b"<|im_start|>", b"<|im_end|>", b"<think>", b"</think>", b"user", b"assistant",
+                 "\u010a".encode(), "\u010a\u010a".encode())
 
 
 class GGUF:
@@ -249,8 +252,10 @@ def f32_vec(g, name, n):
 
 def convert(g, out_path):
     kv = g.kv
+    if kv.get("general.architecture") == b"qwen35":
+        return convert_q35(g, out_path)
     if kv.get("general.architecture") != b"qwen3":
-        raise SystemExit("not a qwen3 file")
+        raise SystemExit("not a qwen3 or qwen35 file")
     dim, hidden, n_layers = kv["qwen3.embedding_length"], kv["qwen3.feed_forward_length"], kv["qwen3.block_count"]
     n_heads, n_kv = kv["qwen3.attention.head_count"], kv["qwen3.attention.head_count_kv"]
     head_dim = kv["qwen3.attention.key_length"]
@@ -310,6 +315,133 @@ def convert(g, out_path):
                             kv["qwen3.attention.layer_norm_rms_epsilon"], kv["qwen3.rope.freq_base"],
                             151645, 151643, HT_MASK, flags, off_tok, off_embed, off_layers, stride, off_norm,
                             size, q4_mask, b"\0" * 12))
+    print("wrote %s (%d bytes)" % (out_path, size))
+
+
+def specials(g):
+    """Template ids of a Qwen3.5 file, in the order of the v3 header fields, then the sampling limit:
+    the first token with each text; the limit is one past the last token that is not an UNUSED entry."""
+    tokens, types = g.kv["tokenizer.ggml.tokens"], g.kv["tokenizer.ggml.token_type"]
+    ids = []
+    for text in SPECIAL_TEXTS:
+        if text not in tokens:
+            raise SystemExit("token %r is not in the vocabulary" % text)
+        ids.append(tokens.index(text))
+    return ids + [max(i for i, t in enumerate(types) if t != TOK_UNUSED) + 1]
+
+
+def f32_matrix(g, name, M, K):
+    """A small matrix the engine keeps in float32 (ssm_alpha, ssm_beta): F32 as it is, Q8_0 scale * value."""
+    dims, t, _ = g.tensors[name]
+    if dims != [K, M]:
+        raise SystemExit("%s: dims %r, want [%d, %d]" % (name, dims, K, M))
+    if t == T_F32:
+        return g.raw(name, 4 * M * K).tobytes()
+    rows, wt = rows_for(g, name, M, K)
+    return dequant(rows, wt, K).astype("<f4").tobytes()
+
+
+def convert_q35(g, out_path):
+    """Qwen3.5 (general.architecture qwen35) -> .asmbin v3 with a layer table (scripts/ASMBIN_V3.md)."""
+    kv = g.kv
+    dim, hidden, n_layers = kv["qwen35.embedding_length"], kv["qwen35.feed_forward_length"], kv["qwen35.block_count"]
+    n_heads, n_kv = kv["qwen35.attention.head_count"], kv["qwen35.attention.head_count_kv"]
+    head_dim = kv["qwen35.attention.key_length"]
+    interval = kv["qwen35.full_attention_interval"]
+    lin_h, lin_d = kv["qwen35.ssm.group_count"], kv["qwen35.ssm.state_size"]
+    n_lk, conv_k, val = kv["qwen35.ssm.time_step_rank"], kv["qwen35.ssm.conv_kernel"], kv["qwen35.ssm.inner_size"]
+    if val != lin_h * lin_d or n_lk != lin_h or interval < 1:
+        raise SystemExit("unsupported Gated DeltaNet shape")
+    conv = 2 * n_lk * lin_d + val
+    vocab = len(kv["tokenizer.ggml.tokens"])
+    if "output.weight" in g.tensors:
+        raise SystemExit("untied lm_head")
+    qd, kvd = n_heads * head_dim, n_kv * head_dim
+    ids = specials(g)
+
+    with open(out_path, "wb") as f:
+        def pad64():
+            f.write(b"\0" * (-f.tell() % 64))
+            return f.tell()
+
+        def vec(name, n):
+            off = pad64()
+            f.write(f32_vec(g, name, n))
+            return off
+
+        def q8(parts):
+            """parts: (tensor, rows of the tensor, K, row ranges or None) written back to back as one matrix."""
+            off = pad64()
+            for name, M, K, ranges in parts:
+                step = max(4, (1 << 24) // (K + K // 16) // 4 * 4)
+                for a, b in (ranges or [(0, M)]):
+                    for r in range(a, b, step):
+                        rows, wt = rows_for(g, name, M, K, r, min(b, r + step))
+                        if wt:
+                            raise SystemExit("%s: Q4_K in a Qwen3.5 file is not supported" % name)
+                        f.write(rows.tobytes())
+            return off
+
+        f.write(b"\0" * 256)
+        off_table = pad64()
+        f.write(b"\0" * (136 * n_layers))
+        off_tok = pad64()
+        f.write(tokenizer_blob(g, vocab))
+        off_embed = q8([("token_embd.weight", vocab, dim, None)])
+        off_layers = pad64()
+        descs, mask = [], 0
+        for l in range(n_layers):
+            lin = (l + 1) % interval != 0
+            b = "blk.%d." % l
+            s = [0] * 16
+            s[0] = vec(b + "attn_norm.weight", dim)
+            if not lin:
+                s[6] = vec(b + "attn_q_norm.weight", head_dim)
+                s[7] = vec(b + "attn_k_norm.weight", head_dim)
+            else:
+                mask |= 1 << l
+                dims, t, _ = g.tensors[b + "ssm_conv1d.weight"]
+                if t != T_F32 or dims != [conv_k, conv]:
+                    raise SystemExit("%sssm_conv1d.weight: type %s dims %r" % (b, TYPE_NAMES.get(t, t), dims))
+                s[6] = pad64()                  # the file has [channel][tap]; the engine reads [tap][channel]
+                cw = np.frombuffer(g.raw(b + "ssm_conv1d.weight", 4 * conv * conv_k).tobytes(), dtype="<f4")
+                f.write(np.ascontiguousarray(cw.reshape(conv, conv_k).T).tobytes())
+                s[7] = vec(b + "ssm_a", lin_h)
+                s[8] = vec(b + "ssm_dt.bias", lin_h)
+                s[9] = vec(b + "ssm_norm.weight", lin_d)
+                s[10] = pad64()
+                f.write(f32_matrix(g, b + "ssm_beta.weight", lin_h, dim))
+                s[11] = pad64()
+                f.write(f32_matrix(g, b + "ssm_alpha.weight", lin_h, dim))
+            s[1] = vec(b + "post_attention_norm.weight", dim)
+            if not lin:
+                # attn_q has, per head, head_dim rows of q then head_dim rows of the output gate
+                q_rows = [(h * 2 * head_dim, h * 2 * head_dim + head_dim) for h in range(n_heads)]
+                g_rows = [(h * 2 * head_dim + head_dim, (h + 1) * 2 * head_dim) for h in range(n_heads)]
+                s[2] = q8([(b + "attn_q.weight", 2 * qd, dim, q_rows), (b + "attn_k.weight", kvd, dim, None),
+                           (b + "attn_v.weight", kvd, dim, None), (b + "attn_q.weight", 2 * qd, dim, g_rows)])
+                s[3] = q8([(b + "attn_output.weight", dim, qd, None)])
+            else:
+                s[2] = q8([(b + "attn_qkv.weight", conv, dim, None), (b + "attn_gate.weight", val, dim, None)])
+                s[3] = q8([(b + "ssm_out.weight", dim, val, None)])
+            s[4] = q8([(b + "ffn_gate.weight", hidden, dim, None), (b + "ffn_up.weight", hidden, dim, None)])
+            s[5] = q8([(b + "ffn_down.weight", dim, hidden, None)])
+            pad64()
+            descs.append(struct.pack("<II16Q", 1 if lin else 0, 0, *s))
+        off_norm = vec("output_norm.weight", dim)
+        size = pad64()
+        f.seek(off_table)
+        f.write(b"".join(descs))
+        f.seek(0)
+        hdr = struct.pack("<4sIIIIIIIIIffIIIIQQQQQQ16s", MAGIC, 3, dim, hidden, n_layers, n_heads, n_kv, head_dim,
+                          vocab, min(MAX_SEQ_LEN, kv["qwen35.context_length"]),
+                          kv["qwen35.attention.layer_norm_rms_epsilon"], kv["qwen35.rope.freq_base"],
+                          ids[2], ids[0], HT_MASK, 1 | 2 | 4, off_tok, off_embed, off_layers, 0, off_norm, size,
+                          b"\0" * 16)
+        hdr += struct.pack("<QQIIIIIIII", off_table, mask, n_lk, lin_h, lin_d, lin_d, conv_k,
+                           kv["qwen35.rope.dimension_count"], 1 | 2, 0)     # output gate, norms hold 1 + w
+        hdr += struct.pack("<10I", *ids)
+        f.write(hdr + b"\0" * (256 - len(hdr)))
     print("wrote %s (%d bytes)" % (out_path, size))
 
 
