@@ -223,7 +223,7 @@
 .equ MF_GG_Q3_K,            4           //   Q3_K -> Q8_0 rows (requantized in integers)
 .equ MF_GG_Q5_K,            5           //   Q5_K -> float32 -> Q8_0 rows
 .equ MF_GG_Q2_K,            6           //   Q2_K -> float32 -> Q8_0 rows
-.equ MF_GG_Q4K_Q8,          7           //   Q4_K -> float32 -> Q8_0 rows (Qwen3.5 files)
+.equ MF_GG_Q4K_Q8,          7           //   Q4_K -> float32 -> Q8_0 rows (a Qwen3.5 embedding; ffn_gate | ffn_up of two types)
 .equ MF_GG_F32,             8           //   F32 -> Q8_0 rows (the exporter's rule)
 .equ MF_GG_F16,             9           //   F16 -> float32 -> Q8_0 rows
 .equ MF_GG_BF16,            10          //   BF16 -> float32 -> Q8_0 rows
@@ -331,7 +331,7 @@
 
 // Layer table entry (built by model_init for every file version): absolute
 // pointers of the layer's tensors and the two shapes that depend on its type.
-.equ LT_STRIDE,             128
+.equ LT_STRIDE,             256
 .equ LT_TYPE,               0           // LAYER_TYPE_*
 .equ LT_SLOT,               8           // 12 pointers, descriptor slot order
 .equ LT_PROJ_M,             104         // rows of W_proj
@@ -344,3 +344,14 @@
 .equ LT_WT_V,               124         //   v_proj when it is a matrix of its own (slot LT_V_SLOT), else LT_WT_FUSED
 .equ LT_WT_FUSED,           0xFF
 .equ LT_V_SLOT,             8           // slot of a separate v_proj (free in a full-attention layer)
+// W_proj of a Qwen3.5 layer in a GGUF file whose runs have different weight types in the engine
+// (attn_qkv with attn_gate; attn_q with attn_k, attn_v): the first run(s) are W_proj, each further
+// group of one type is a piece, a matrix of its own for its rows of the projection buffer
+.equ LT_NPC,                128         // pieces after W_proj (0: W_proj is the whole projection)
+.equ LT_PC,                 136         // LT_PC_MAX pieces of LT_PC_SIZE bytes:
+.equ LT_PC_PTR,             0           //   the matrix
+.equ LT_PC_ROW,             8           //   u32: its first row in the projection buffer
+.equ LT_PC_M,               12          //   u32: its rows
+.equ LT_PC_WT,              16          //   weight type
+.equ LT_PC_SIZE,            24
+.equ LT_PC_MAX,             3

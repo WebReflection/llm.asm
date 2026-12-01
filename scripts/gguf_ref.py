@@ -4,8 +4,9 @@
   gguf_ref.py --gguf MODEL.gguf --bin build/a64/fast/asm-llm [--run "qemu-aarch64 -cpu max"]
               [-p TEXT | --tokens 1,2,3] [--threads N] [--tol 0.02] [-- ENGINE ARGS]
 
-A file whose tensor types change from layer to layer (a Q4_K_M file) has no
-.asmbin form to compare with, so this is its check: the weights are taken
+A file whose tensor types change from layer to layer (a Q4_K_M file), and a
+Qwen3.5 file with Q4_K matrices, has no .asmbin form to compare with, so
+this is its check: the weights are taken
 from the file the way the loader takes them (scripts/gguf_to_asmbin.py:
 Q8_0 and Q4_K as they are, the other types by the loader's conversion to Q8_0),
 turned into float32, and run through the reference forward pass of
@@ -24,6 +25,17 @@ own exp and a rounding that falls the other way here and there (the two
 generated test files: 3e-5 and 2e-3 of the spread; the test uses --tol 5e-3;
 a real Qwen3-1.7B Q4_K_M file: 1.4e-2 with it as without).
 
+A Qwen3.5 file (general.architecture qwen35) runs through the Qwen3.5
+forward pass of scripts/qwen35/ref_asmbin.py, layer by layer over all
+positions. Its recurrent layers carry one rounding that falls the other way
+on to every later position, and Q4_K products round more often differently
+(two float sums are subtracted), so a longer prompt on a generated file can
+differ by a percent of the spread where a short one agrees to 1e-7: give
+several prompts (--tokens more than once) with a loose --tol for all and
+--tight / --min-tight for how many must agree closely. The reference shows
+the same against itself when its products are computed in float32 instead
+of float64.
+
 With --also-file the same forward pass runs on the file's own values of the
 converted tensors (not requantized) as well, and the report says how far
 the conversion moves the logits.
@@ -36,8 +48,10 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.join(HERE, "qwen35"))
 import eval_quant  # noqa: E402
 import gguf_to_asmbin as ga  # noqa: E402
+import ref_asmbin  # noqa: E402
 
 NAMES = {"input_layernorm": "attn_norm", "self_attn.q_proj": "attn_q", "self_attn.k_proj": "attn_k",
          "self_attn.v_proj": "attn_v", "self_attn.q_norm": "attn_q_norm", "self_attn.k_norm": "attn_k_norm",
@@ -89,6 +103,147 @@ class GgufRef(eval_quant.Bf16Ref):
         return self.matrix("token_embd.weight", r0, min(r1, self.emb_rows))
 
 
+class Q35Ref(ref_asmbin.Model):
+    """The Qwen3.5 forward pass of scripts/qwen35/ref_asmbin.py on the weights the engine computes with for
+    a Qwen3.5 GGUF file, layer by layer over all positions (one matrix in memory at a time). Engine types
+    as the loader decides them: Q8_0 and Q4_K projections as they are, the other types as Q8_0; a Q4_K
+    embedding, and a Q4_K ffn_gate or ffn_up whose partner is not Q4_K, as Q8_0."""
+
+    def __init__(self, path, file_values=False):
+        self.g = g = ga.GGUF(path)
+        kv = g.kv
+        K = lambda k: kv["qwen35." + k]
+        self.dim, self.hid, self.L = K("embedding_length"), K("feed_forward_length"), K("block_count")
+        self.H, self.KV, self.hd = K("attention.head_count"), K("attention.head_count_kv"), K("attention.key_length")
+        self.eps, self.theta = np.float32(K("attention.layer_norm_rms_epsilon")), K("rope.freq_base")
+        self.interval, self.LH, self.LD, self.CK = (K("full_attention_interval"), K("ssm.group_count"),
+                                                    K("ssm.state_size"), K("ssm.conv_kernel"))
+        self.rot = K("rope.dimension_count")
+        self.qd, self.kvd, self.vd = self.H * self.hd, self.KV * self.hd, self.LH * self.LD
+        self.C = 3 * self.vd
+        self.emb_rows = self.vocab = len(kv["tokenizer.ggml.tokens"])
+        self.limit = ga.specials(g)[-1]
+        self.inv_freq = np.exp(-np.log(np.float64(np.float32(self.theta))) * np.arange(0, self.rot, 2) / self.rot)
+        self.act_quant, self.file_values = None, file_values
+
+    def mat(self, name, M, K, to_q8=False, ranges=None):
+        """float32 rows of a matrix: the engine's weights (to_q8: a Q4_K tensor the loader turns into Q8_0)."""
+        t = self.g.tensors[name][1]
+        out = []
+        step = max(1, (1 << 22) // K)
+        for a, b in (ranges or [(0, M)]):
+            for r in range(a, b, step):
+                e = min(b, r + step)
+                if self.file_values and (t not in (ga.T_Q8_0, ga.T_Q4_K) or to_q8):
+                    out.append(ga.file_weights(self.g, name, M, K, r, e))
+                else:
+                    rows, wt = ga.rows_for(self.g, name, M, K, r, e, q4k_to_q8=to_q8)
+                    out.append(ga.dequant(rows, wt, K))
+        return np.concatenate(out, axis=0)
+
+    def vec(self, name, n):
+        return np.frombuffer(ga.f32_vec(self.g, name, n), dtype="<f4").astype(np.float32)
+
+    def mm(self, W, X):
+        """[N, K] inputs through a matrix [M, K] -> [N, M]; the inputs rounded as the engine rounds them."""
+        X = np.asarray(X, dtype=np.float32)
+        if self.act_quant:
+            X = self.act_quant(X)
+        if W.size <= 1 << 24:
+            return (X.astype(np.float64) @ W.astype(np.float64).T).astype(np.float32)
+        return X @ W.T
+
+    def logits(self, tokens):
+        f32, N = np.float32, len(tokens)
+        dim, hid, H, KV, hd, LH, LD = self.dim, self.hid, self.H, self.KV, self.hd, self.LH, self.LD
+        qd, kvd, vd, C = self.qd, self.kvd, self.vd, self.C
+        Q4K = ga.T_Q4_K
+        ttype = lambda n: self.g.tensors[n][1]
+        x = np.concatenate([self.mat("token_embd.weight", self.vocab, dim, True, [(t, t + 1)]) for t in tokens])
+        for l in range(self.L):
+            b = "blk.%d." % l
+            n = self.rms(x, self.vec(b + "attn_norm.weight", dim))
+            if (l + 1) % self.interval == 0:
+                q_rows = [(h * 2 * hd, h * 2 * hd + hd) for h in range(H)]
+                g_rows = [(h * 2 * hd + hd, (h + 1) * 2 * hd) for h in range(H)]
+                P = self.mm(np.concatenate([
+                    self.mat(b + "attn_q.weight", 2 * qd, dim, ranges=q_rows), self.mat(b + "attn_k.weight", kvd, dim),
+                    self.mat(b + "attn_v.weight", kvd, dim), self.mat(b + "attn_q.weight", 2 * qd, dim, ranges=g_rows)]), n)
+                qn, kn = self.vec(b + "attn_q_norm.weight", hd), self.vec(b + "attn_k_norm.weight", hd)
+                half, g = self.rot // 2, H // KV
+                o = np.empty((N, H, hd), f32)
+                Ks, Vs = [], []
+                for pos in range(N):
+                    q = self.rms(P[pos, :qd].reshape(H, hd), qn)
+                    k = self.rms(P[pos, qd:qd + kvd].reshape(KV, hd), kn)
+                    ang = pos * self.inv_freq
+                    c, s = np.cos(ang).astype(f32), np.sin(ang).astype(f32)
+                    for a in (q, k):
+                        x1, x2 = a[:, :half].copy(), a[:, half:self.rot].copy()
+                        a[:, :half] = x1 * c - x2 * s
+                        a[:, half:self.rot] = x2 * c + x1 * s
+                    Ks.append(k)
+                    Vs.append(P[pos, qd + kvd:qd + 2 * kvd].reshape(KV, hd))
+                    Kc, Vc = np.stack(Ks, 1), np.stack(Vs, 1)
+                    for h in range(H):
+                        sc = (Kc[h // g] @ q[h]) * f32(1.0 / np.sqrt(f32(hd)))
+                        pr = np.exp(sc - sc.max())
+                        pr /= pr.sum()
+                        o[pos, h] = pr @ Vc[h // g]
+                o = (o.reshape(N, qd) * self.sigmoid(P[:, qd + 2 * kvd:])).astype(f32)
+                x = x + self.mm(self.mat(b + "attn_output.weight", dim, qd), o)
+            else:
+                P = self.mm(np.concatenate([self.mat(b + "attn_qkv.weight", C, dim),
+                                            self.mat(b + "attn_gate.weight", vd, dim)]), n)
+                conv = np.frombuffer(self.g.raw(b + "ssm_conv1d.weight", 4 * C * self.CK).tobytes(),
+                                     dtype="<f4").reshape(C, self.CK).T        # the file has [channel][tap]
+                nA, dtb, nw = self.vec(b + "ssm_a", LH), self.vec(b + "ssm_dt.bias", LH), self.vec(b + "ssm_norm.weight", LD)
+                Wb = ga.file_weights(self.g, b + "ssm_beta.weight", LH, dim).astype(np.float64)
+                Wa = ga.file_weights(self.g, b + "ssm_alpha.weight", LH, dim).astype(np.float64)
+                S = np.zeros((LH, LD, LD), f32)
+                cs = np.zeros((self.CK - 1, C), f32)
+                on = np.empty((N, vd), f32)
+                l2 = lambda v: v / np.sqrt((v.astype(np.float64) ** 2).sum(-1, keepdims=True) + 1e-6)
+                for pos in range(N):
+                    mixed, z = P[pos, :C], P[pos, C:].reshape(LH, LD)
+                    bb, aa = Wb @ n[pos].astype(np.float64), Wa @ n[pos].astype(np.float64)
+                    win = np.concatenate([cs, mixed[None]], 0)
+                    y = self.silu((win * conv).sum(0))
+                    cs = win[1:]
+                    q, k, v = (y[i * vd:(i + 1) * vd].reshape(LH, LD) for i in range(3))
+                    q = (l2(q) / np.sqrt(LD)).astype(f32)
+                    k = l2(k).astype(f32)
+                    beta = self.sigmoid(bb)
+                    sp = aa + dtb.astype(np.float64)
+                    sp = np.where(sp > 20, sp, np.log1p(np.exp(np.minimum(sp, 20))))
+                    dec = np.exp(nA.astype(np.float64) * sp)
+                    o = np.empty((LH, LD), f32)
+                    for h in range(LH):
+                        Sh = S[h].astype(np.float64) * dec[h]
+                        Sh = Sh + np.outer(k[h], (v[h] - Sh.T @ k[h]) * beta[h])
+                        S[h] = Sh.astype(f32)
+                        o[h] = (Sh.T @ q[h]).astype(f32)
+                    on[pos] = (self.rms(o, nw) * self.silu(z)).reshape(-1)
+                x = x + self.mm(self.mat(b + "ssm_out.weight", dim, vd), on)
+            n = self.rms(x, self.vec(b + "post_attention_norm.weight", dim))
+            tg, tu = ttype(b + "ffn_gate.weight"), ttype(b + "ffn_up.weight")
+            to8 = (tg == Q4K) != (tu == Q4K)
+            gu = self.mm(np.concatenate([self.mat(b + "ffn_gate.weight", hid, dim, to8),
+                                         self.mat(b + "ffn_up.weight", hid, dim, to8)]), n)
+            x = x + self.mm(self.mat(b + "ffn_down.weight", dim, hid), self.silu(gu[:, :hid]) * gu[:, hid:])
+        h = self.rms(x, self.vec("output_norm.weight", dim))
+        out = np.empty((N, self.vocab), dtype=f32)
+        for r in range(0, self.vocab, 16384):
+            e = min(self.vocab, r + 16384)
+            out[:, r:e] = self.mm(self.mat("token_embd.weight", self.vocab, dim, True, [(r, e)]), h)
+        return out
+
+
+def reference(path, file_values=False):
+    arch = ga.GGUF(path).kv["general.architecture"]
+    return (Q35Ref if arch in (b"qwen35", "qwen35") else GgufRef)(path, file_values)
+
+
 def compare(ref, got):
     """-> (largest |difference| / spread of that position, top-1 agreement, positions, mean KL(ref || got))."""
     spread = ref.max(axis=1) - ref.min(axis=1)
@@ -104,7 +259,11 @@ def main():
     ap.add_argument("--bin", required=True)
     ap.add_argument("--run", default="")
     ap.add_argument("-p", default="The capital of France is Paris. The capital of Italy is")
-    ap.add_argument("--tokens")
+    ap.add_argument("--tokens", action="append",
+                    help="token ids of a prompt; may be given several times (each is compared by itself)")
+    ap.add_argument("--tight", type=float, default=0.0,
+                    help="with --min-tight N: at least N of the prompts must agree to this fraction of the spread")
+    ap.add_argument("--min-tight", type=int, default=0)
     ap.add_argument("--threads", type=int, default=os.cpu_count())
     ap.add_argument("--tol", type=float, default=0.02)
     ap.add_argument("--also-file", action="store_true")
@@ -114,25 +273,32 @@ def main():
     a = ap.parse_args()
     eval_quant.RUN_PREFIX = a.run.split()
     np.seterr(over="ignore")
-    ref = GgufRef(a.gguf)
+    ref = reference(a.gguf)
     if a.act_quant:
         ref.act_quant = eval_quant.act_q8
-    toks = [int(x) for x in a.tokens.split(",")] if a.tokens else eval_quant.tokenize(a.bin, a.gguf, a.p)
-    want = ref.logits(toks)
-    got = eval_quant.asm_logits(a.bin, a.gguf, toks, a.threads, ref.emb_rows, a.engine)
-    rel, same, n, kl = compare(want, got)
-    # a position counts for top-1 only where the reference's lead is larger than twice the differences found
-    srt = np.sort(want, axis=1)
-    clear = (srt[:, -1] - srt[:, -2]) > 2 * np.abs(want - got).max(axis=1)
-    same_clear = int((want.argmax(1) == got.argmax(1))[clear].sum())
-    print("%s: %d tokens; engine against the reference: largest difference %.2g of the logit spread, "
-          "top-1 equal at %d of %d positions (%d of %d with a clear lead), KL %.2g"
-          % (os.path.basename(a.gguf), n, rel, same, n, same_clear, int(clear.sum()), kl))
-    ok = rel <= a.tol and same_clear == int(clear.sum())
-    if a.also_file:
-        rel2, same2, _, kl2 = compare(GgufRef(a.gguf, file_values=True).logits(toks), want)
-        print("  conversion to Q8_0 (reference against the file's own values): largest difference %.5f of the "
-              "logit spread, top-1 equal at %d of %d, KL %.6f" % (rel2, same2, n, kl2))
+    prompts = ([[int(x) for x in t.split(",")] for t in a.tokens] if a.tokens
+               else [eval_quant.tokenize(a.bin, a.gguf, a.p)])
+    ok, tight = True, 0
+    for toks in prompts:
+        want = ref.logits(toks)
+        got = eval_quant.asm_logits(a.bin, a.gguf, toks, a.threads, ref.emb_rows, a.engine)
+        rel, same, n, kl = compare(want, got)
+        # a position counts for top-1 only where the reference's lead is larger than twice the differences found
+        srt = np.sort(want, axis=1)
+        clear = (srt[:, -1] - srt[:, -2]) > 2 * np.abs(want - got).max(axis=1)
+        same_clear = int((want.argmax(1) == got.argmax(1))[clear].sum())
+        print("%s: %d tokens; engine against the reference: largest difference %.2g of the logit spread, "
+              "top-1 equal at %d of %d positions (%d of %d with a clear lead), KL %.2g"
+              % (os.path.basename(a.gguf), n, rel, same, n, same_clear, int(clear.sum()), kl))
+        ok = ok and rel <= a.tol and same_clear == int(clear.sum())
+        tight += rel <= a.tight
+        if a.also_file:
+            rel2, same2, _, kl2 = compare(reference(a.gguf, file_values=True).logits(toks), want)
+            print("  conversion to Q8_0 (reference against the file's own values): largest difference %.5f of the "
+                  "logit spread, top-1 equal at %d of %d, KL %.6f" % (rel2, same2, n, kl2))
+    if a.min_tight:
+        print("%d of %d prompts within %g of the spread (%d needed)" % (tight, len(prompts), a.tight, a.min_tight))
+        ok = ok and tight >= a.min_tight
     print("gguf_ref: %s" % ("ok" if ok else "FAIL"))
     return 0 if ok else 1
 

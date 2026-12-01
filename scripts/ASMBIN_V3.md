@@ -90,6 +90,10 @@ Details:
 - Norm `1+w` is baked (flags2 bit 1): kernel multiplies by the stored value directly. The DeltaNet gated norm uses the stored plain `w`.
 - Q8 matmul constraints satisfied: all K in {2048, 6144}, multiples of 32, <= 16384.
 
+## No Q4 form
+
+Every matrix of this layout is Q8_0. The Q4 flags of the header (`flags` values 8, 16 and 32) belong to the other version 3 layout and to version 4, which have a uniform layer stride and the projection mask at offset 112 (version 3) or 120 (version 4, where 112 is the output head's offset); a file with `layer_stride` 0 and a Q4 flag is refused by every engine, and the exporter refuses the Q4 options for a Qwen3.5 checkpoint. Qwen3.5 with 4-bit weights is run from a GGUF file by the ARM64 engine, which keeps the file's Q4_K matrices as Q4_K (`docs/MODELS.md`, "Q4_K in Qwen3.5 files"); `scripts/gguf_to_asmbin.py` refuses to write this layout for such a file. Giving the layout a Q4 form would take a weight type per matrix in the descriptor table, exporter and quantizer support, and Q4 kernels in the x86 Qwen3.5 build, which is the reference the exact ARM64 build is compared with: not done.
+
 ## Q8_0 matrix encoding (identical to Qwen3 files)
 
 Per row (K elements): `K` int8 (symmetric, [-127,127], blocks of 32) followed by `K/32` fp16 scales; scale = amax/127 rounded to fp16 (q computed with the rounded scale).

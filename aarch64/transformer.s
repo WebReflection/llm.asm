@@ -1105,6 +1105,8 @@ transformer_forward:
         ldr     x3, [x27, #LT_PROJ_M]           // M = q_dim + 2*kv_dim (+ q_dim)
         ldr     x4, [x19, #CTX_DIM]             // K = dim
         bl      tp_matmul_q8_0
+        mov     x0, x27
+        bl      proj_pieces                     // rows of another weight type (Qwen3.5 GGUF files)
         // v_proj of another weight type than q | k (a GGUF file can have
         // that): W_proj ends after k and v is a matmul of its own
         ldrb    w0, [x27, #LT_WT_V]
@@ -1386,6 +1388,43 @@ d_twenty:
         .double 20.0
 
 // ----------------------------------------------------------------------------
+// void proj_pieces(x0 layer-table entry): the pieces of the layer's projection
+// that are matrices of their own (LT_NPC, LT_PC): buf_q[row ..] = piece @
+// buf_xb, each with its weight type. Nothing to do for an .asmbin file.
+// ----------------------------------------------------------------------------
+        .type proj_pieces, %function
+proj_pieces:
+        ldr     x9, [x0, #LT_NPC]
+        cbz     x9, 2f
+        stp     x29, x30, [sp, #-48]!
+        mov     x29, sp
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        ADDR    x19, g_ctx
+        add     x20, x0, #LT_PC
+        mov     x21, x9
+1:
+        ldr     x0, [x20, #LT_PC_WT]
+        bl      matmul_set_wq4
+        ldr     x0, [x20, #LT_PC_PTR]
+        ldr     x1, [x19, #CTX_BUF_XB]
+        ldr     x2, [x19, #CTX_BUF_Q]
+        ldr     w9, [x20, #LT_PC_ROW]
+        add     x2, x2, x9, lsl #2
+        ldr     w3, [x20, #LT_PC_M]
+        ldr     x4, [x19, #CTX_DIM]
+        bl      tp_matmul_q8_0
+        add     x20, x20, #LT_PC_SIZE
+        subs    x21, x21, #1
+        b.ne    1b
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
+2:
+        ret
+        .size proj_pieces, . - proj_pieces
+
+// ----------------------------------------------------------------------------
 // void deltanet_layer(x0 layer-table entry, x1 lin_ord)
 // Gated DeltaNet mixer, calling thread only. In: buf_xb = normed input. Out:
 // buf_xb = out_proj result (the residual is added by the caller).
@@ -1406,13 +1445,18 @@ deltanet_layer:
         mov     x20, x0
         mov     x21, x1
 
-        // [qkv | z] = W_proj @ xb  (one fused matmul)
+        // [qkv | z] = W_proj @ xb  (one fused matmul; two when a GGUF file
+        // has attn_qkv and attn_gate in different weight types)
+        ldrb    w0, [x20, #LT_WT_PROJ]
+        bl      matmul_set_wq4
         ldr     x0, [x20, #LT_SLOT + 2*8]
         ldr     x1, [x19, #CTX_BUF_XB]
         ldr     x2, [x19, #CTX_BUF_Q]
         ldr     x3, [x20, #LT_PROJ_M]           // conv_dim + val_dim
         ldr     x4, [x19, #CTX_DIM]
         bl      tp_matmul_q8_0
+        mov     x0, x20
+        bl      proj_pieces
 
         // a[h] = W_a[h] . xb, b[h] = W_b[h] . xb (fp32 weights, fp32 dots)
         // -> misc[0..], misc[128..]
@@ -1493,6 +1537,8 @@ deltanet_layer:
         ldr     x2, [x19, #CTX_VAL_DIM]
         bl      silu_mul_avx2
 
+        ldrb    w0, [x20, #LT_WT_OUT]
+        bl      matmul_set_wq4
         ldr     x0, [x20, #LT_SLOT + 3*8]       // out_proj
         mov     x1, x26
         ldr     x2, [x19, #CTX_BUF_XB]

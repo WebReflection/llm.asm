@@ -29,7 +29,7 @@ A Qwen3 model can be exported with 4-bit layer matrices, and optionally a 4-bit 
 - The embedding / LM head is Q8_0 by default, Q4_0 with `--embed-quant q4_0` (also in a Q4_K file).
 - Qwen3-0.6B, 1.7B and 4B fit both formats. Files with Q4 layers and a Q8_0 embedding: 423,268,544 B (0.6B), 1,133,805,760 B (1.7B), 2,467,764,416 B (4B), the same for Q4_0 and Q4_K.
 - Q4_K is the 4-bit format to use: on Qwen3-1.7B its perplexity is close to Q8_0, and Q4_0 is far from it ([Quality](#quality)). Q4_0 is at most 7% faster at its best thread count on the Gravitons.
-- Q4 is for Qwen3 only: the exporter refuses the Q4 options for a Qwen3.5 checkpoint.
+- The Q4 `.asmbin` formats are for Qwen3 only: the exporter refuses the Q4 options for a Qwen3.5 checkpoint. Qwen3.5 with 4-bit weights runs from a GGUF file ([Q4_K in Qwen3.5 files](#q4_k-in-qwen35-files)).
 
 | Option | Meaning |
 |---|---|
@@ -178,8 +178,8 @@ What the loader does with each matrix type:
 | GGUF type | In the engine | Changed? |
 |---|---|---|
 | Q8_0 | Q8_0 rows | no: the int8 values and fp16 scales are moved |
-| Q4_K | the engine's Q4_K rows (Qwen3) | no: the same 4-bit codes, 6-bit scales and minimums, `d` and `dmin`, in another byte order |
-| Q4_K in a Qwen3.5 file | Q8_0 rows | yes: as Q5_K. The Qwen3.5 layers have no Q4_K kernel |
+| Q4_K | the engine's Q4_K rows, in Qwen3 and Qwen3.5 files | no: the same 4-bit codes, 6-bit scales and minimums, `d` and `dmin`, in another byte order |
+| Q4_K where the engine has no Q4_K form: the embedding of a Qwen3.5 file; `ffn_gate` or `ffn_up` of a Qwen3.5 layer whose partner has another type | Q8_0 rows | yes: as Q5_K. A Qwen3 file with a Q4_K embedding, or with one of the two Q4_K and the other not, is refused |
 | Q6_K, Q3_K | Q8_0 rows | yes: requantized in integers |
 | Q5_K, Q2_K | Q8_0 rows | yes: decoded to float32, then quantized |
 | F32, F16, BF16 | Q8_0 rows | yes: quantized, by the exporter's rule. An F32 matrix gets the bytes `scripts/export_weights.py` writes for the same weights |
@@ -188,13 +188,37 @@ The engine has kernels for Q8_0 and Q4_K only, so a file of another type costs Q
 
 Integer route (Q6_K, Q3_K): a weight is `d * v` with an integer `v` and an fp16 `d` per 256 weights. Q6_K: `v = scale * (q - 32)`, `scale` an int8 per 16 weights, `q` 6 bits. Q3_K: `v = (scale - 32) * q`, `scale` 6 bits per 16 weights, `q` in -4..3. Per 32 weights, with `m` the largest `|v|`: `q8 = sign(v) * floor((2 * |v| * 127 + m) / (2 * m))` and the block's scale is `d * m / 127` computed in float32 and rounded to fp16; a block of zeros stays zeros. Most weights move by a fraction of a step.
 
-Float route (Q5_K, Q2_K, Q4_K of a Qwen3.5 file): a weight is `(d * sc) * q - (dmin * m)`, each product and the subtraction one float32 operation, as llama.cpp dequantizes. Then, as for F32, F16 and BF16 weights, per 32 weights: scale = fp16(max |w| / 127), `q8 = round(w * (1 / scale))` to nearest even with the rounded scale, kept in -127..127; a scale that rounds to zero gives zeros. The error is at most half a step of the block.
+Float route (Q5_K, Q2_K, and Q4_K where it is converted): a weight is `(d * sc) * q - (dmin * m)`, each product and the subtraction one float32 operation, as llama.cpp dequantizes. Then, as for F32, F16 and BF16 weights, per 32 weights: scale = fp16(max |w| / 127), `q8 = round(w * (1 / scale))` to nearest even with the rounded scale, kept in -127..127; a scale that rounds to zero gives zeros. The error is at most half a step of the block.
 
 `ssm_alpha` and `ssm_beta` of a Qwen3.5 file, which the engine keeps in float32, are taken from any of these types as the file's values (not through Q8_0).
 
 `scripts/gguf_to_asmbin.py` is the reference of all of it, and `make test-gguf-quant` compares its decoded weights with the `gguf` Python package's dequantizers: bit for bit for every type.
 
-Only Q8_0, Q4_K and Q6_K were run on real files. Q5_K, Q3_K, Q2_K, F32, F16, BF16, and Q4_K in a Qwen3.5 file, were run on generated files only (random codes and scales, dim 256): a real Q5_K_M, Q4_K_S, Q3_K_M or F16 file has not been loaded, so whether such a file carries a tensor layout, a type or a chat template this loader refuses is not known, nor what the conversion costs in output quality.
+Only Q8_0, Q4_K and Q6_K were run on real files. Q5_K, Q3_K, Q2_K, F32, F16 and BF16 were run on generated files only (random codes and scales, dim 256): a real Q5_K_M, Q4_K_S, Q3_K_M or F16 file has not been loaded, so whether such a file carries a tensor layout, a type or a chat template this loader refuses is not known, nor what the conversion costs in output quality.
+
+### Q4_K in Qwen3.5 files
+
+The Q4_K matrices of a Qwen3.5 file run as Q4_K, with the kernels the Qwen3 layers use (exact and fast build, every Q4 kernel of the selection): `attn_q`, `attn_k`, `attn_v`, `attn_output`, `attn_qkv`, `attn_gate`, `ssm_out`, `ffn_gate` with `ffn_up`, `ffn_down`. Until this they were converted to Q8_0 at load and such a file took a Q8_0 file's memory.
+
+The engine computes a layer's q, k, v and gate rows (full attention), or its qkv and gate rows (Gated DeltaNet), as one matrix product. In a GGUF file these rows come from several tensors, which need not have one type:
+
+| Layer | Rows, in order | In a stock Q4_K_M file |
+|---|---|---|
+| Gated DeltaNet | `attn_qkv`, `attn_gate` | `attn_qkv` is Q5_K (Q8_0 in the engine), `attn_gate` Q4_K: two matrices |
+| full attention | q rows of `attn_q`, `attn_k`, `attn_v`, gate rows of `attn_q` | all Q4_K: one matrix; where `attn_v` is Q6_K: q with k, v, and the gate rows, three matrices |
+
+Rows that follow each other with one type in the engine are one matrix; the layer multiplies each matrix into its part of the projection buffer. A row's result does not depend on which matrix it is in, so a file whose rows all have one type gives the bytes it gave as one matrix.
+
+There is no `.asmbin` for such a file: the version 3 layout of Qwen3.5 holds Q8_0 matrices only ([scripts/ASMBIN_V3.md](../scripts/ASMBIN_V3.md), "No Q4 form"), the exporter does not quantize a Qwen3.5 checkpoint to 4 bits, and `scripts/gguf_to_asmbin.py` refuses the file. So Qwen3.5 with Q4_K weights is GGUF only, on the ARM64 engine only; the x86 engine runs neither GGUF nor Qwen3.5 with Q4. The check is `scripts/gguf_ref.py`, which runs the Qwen3.5 forward pass in numpy on the weights the loader makes. GGUF's Q4_0 type is not read, in a Qwen3.5 file as in a Qwen3 one: the engine's Q4_0 rows have another block layout and no loader conversion exists.
+
+Recorded from `Qwen3.5-2B-Q4_K_M.gguf` (Unsloth's quantization, 1,280,835,840 bytes): 46 metadata keys, 320 tensors, the chat template of the Q8_0 file. `token_embd` Q6_K; `attn_qkv` and `ssm_out` Q5_K and `attn_gate` Q4_K in the 18 Gated DeltaNet layers; `attn_q`, `attn_k` and `attn_output` Q4_K in the six full-attention layers, `attn_v` Q6_K in layers 3, 7, 11 and 23 and Q4_K in 15 and 19; `ffn_gate` and `ffn_up` Q4_K in all layers; `ffn_down` Q6_K in layers 0, 1, 2, 5, 8, 11, 14, 17, 20 to 23 and Q4_K in the others; `ssm_alpha` and `ssm_beta` Q8_0.
+
+Checked with that file under emulation (2026-11-30, fast build, `r2pf512` and `q4r1`, 2 threads):
+
+- "What is the capital of France?" is answered "The capital of France is **Paris**." and the answer goes on about the city (24 tokens asked for).
+- Memory: the peak resident size of the emulator process is 1,553,524 kB, against 1,250,816 kB of file and about 2,000,000 kB for the Q8_0 file of the same model, all of whose matrices are Q8_0 as this file's were in memory before (the earlier engine was not measured on this file). The 24% above the file's size are the tensors that still become Q8_0: the Q6_K embedding (508 million weights, 210 to 272 bytes per 256), the Q5_K `attn_qkv` and `ssm_out` (176 to 272) and the Q6_K `ffn_down` and `attn_v`.
+
+Not done: this file on hardware (speed is not known), the bare-metal image with it, a perplexity measurement, a comparison with llama.cpp on the same file, kernels for the Q5_K and Q6_K tensors that keep the memory above the file's size.
 
 ### Q4_K_M files
 

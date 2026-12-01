@@ -15,8 +15,10 @@ the two.
   Q8_0   the int8 values and fp16 block scales, moved from GGUF's 34-byte
          blocks to the .asmbin row layout: no arithmetic
   Q4_K   the same 4-bit codes, 6-bit scales and mins, d and dmin, repacked
-         into the engine's Q4_K row: no arithmetic (Qwen3). In a Qwen3.5
-         file: to Q8_0 as Q5_K
+         into the engine's Q4_K row: no arithmetic. Where the engine has
+         no Q4_K form it becomes Q8_0 as Q5_K does: the embedding of a
+         Qwen3.5 file (a Qwen3 file with one is refused), and ffn_gate or
+         ffn_up of a Qwen3.5 layer whose partner has another type
   Q6_K, Q3_K
          a weight is d * v with an integer v: requantized to Q8_0 in
          integers by the rule of ints_q8_rows below (the engine has no
@@ -31,7 +33,9 @@ the two.
 
 An .asmbin has one weight type per projection group for all layers, so a
 file that mixes types from layer to layer (a Q4_K_M file) has no .asmbin
-form: the script says so. rows_for() still gives any tensor's engine rows,
+form: the script says so. Neither has a Qwen3.5 file with Q4_K matrices
+(the version 3 layout of Qwen3.5 holds Q8_0 only; the engine runs such a
+file from the GGUF). rows_for() still gives any tensor's engine rows,
 and dequant() the float weights the engine computes with (scripts/gguf_ref.py).
 """
 import struct
@@ -314,7 +318,7 @@ ROWS = {T_Q8_0: q8_rows, T_Q4_K: q4k_rows, T_Q6_K: q6k_rows, T_Q3_K: q3k_rows}
 
 def rows_for(g, name, M, K, r0=0, r1=None, q4k_to_q8=False):
     """Engine rows [r0, r1) of matrix `name` (M rows of K weights) and its engine type (0 Q8_0, 2 Q4_K).
-    q4k_to_q8: Q4_K becomes Q8_0 through float32 (a Qwen3.5 file)."""
+    q4k_to_q8: Q4_K becomes Q8_0 through float32 (where the loader does that in a Qwen3.5 file)."""
     dims, t, _ = g.tensors[name]
     if t not in BLOCK or dims != [K, M] or K % BLOCK[t][1]:
         raise SystemExit("%s: type %s dims %r, want a matrix [%d, %d]" % (name, TYPE_NAMES.get(t, t), dims, K, M))
@@ -487,9 +491,14 @@ def convert_q35(g, out_path):
             return off
 
         def q8(parts):
-            """parts: (tensor, rows of the tensor, K, row ranges or None) written back to back as one matrix."""
+            """parts: (tensor, rows of the tensor, K, row ranges or None) written back to back as one matrix.
+            Q8_0 rows: the engine runs Q4_K matrices of a Qwen3.5 GGUF file as Q4_K, which this format
+            (version 3, Qwen3.5 layout) cannot hold; only a Q4_K embedding becomes Q8_0 there as here."""
             off = pad64()
             for name, M, K, ranges in parts:
+                if g.tensors[name][1] == T_Q4_K and name != "token_embd.weight":
+                    raise SystemExit("%s is Q4_K: a Qwen3.5 file with Q4_K matrices has no .asmbin form "
+                                     "(the engine runs it from the GGUF file; scripts/gguf_ref.py checks it)" % name)
                 step = max(4, (1 << 24) // (K + K // 16) // 4 * 4)
                 for a, b in (ranges or [(0, M)]):
                     for r in range(a, b, step):

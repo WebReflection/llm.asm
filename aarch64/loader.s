@@ -435,6 +435,7 @@ model_load:
         csel    w13, w12, wzr, ne
         strb    w13, [x9, #LT_WT_DOWN]
         strb    w15, [x9, #LT_WT_V]
+        str     xzr, [x9, #LT_NPC]
         add     x9, x9, #LT_STRIDE
         subs    x10, x10, #1
         b.ne    0b

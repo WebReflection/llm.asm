@@ -19,9 +19,11 @@
 //   gg_conv       per format of a run, the function that turns its rows
 //                 into the engine's rows.
 //
-// Matrix types: Q8_0 and Q4_K are moved (no arithmetic); Q6_K, Q3_K, Q5_K,
-// Q2_K, F32, F16 and BF16 (and Q4_K in a Qwen3.5 file) become Q8_0 at load
-// (gg_conv_rows). Vectors are F32. Anything else is refused with one line
+// Matrix types: Q8_0 and Q4_K are moved (no arithmetic), in Qwen3 and
+// Qwen3.5 files; Q6_K, Q3_K, Q5_K, Q2_K, F32, F16 and BF16 become Q8_0 at
+// load (gg_conv_rows), and so does Q4_K where the engine has no Q4_K form: a
+// Qwen3.5 embedding, and ffn_gate or ffn_up of a Qwen3.5 layer whose partner
+// is of another type. Vectors are F32. Anything else is refused with one line
 // naming the tensor and its type. The chat template is not interpreted: the
 // engine has the Qwen template built in, and a file whose
 // tokenizer.chat_template is not a known Qwen one for its architecture (by
@@ -58,7 +60,8 @@
         .equ    PL_V,           136             // a v_proj of another type: offset, MF_*, row bytes, type
         .equ    PL_GRP,         168             // ME_GRP, ME_GMASK of the matrix
         .equ    PL_GMASK,       176
-        .equ    PL_SIZE,        192
+        .equ    PL_RT,          192             // PLAN_RUN: the engine's weight type of each run
+        .equ    PL_SIZE,        224
         // gg_item kinds (ld_add_citem)
         .equ    GI_CONV,        1               // F32 [channel][tap] -> [tap][channel]; parameter: taps
         .equ    GI_FROWS,       2               // rows of any matrix type -> F32; parameter: MF_* | K << 8
@@ -1111,7 +1114,10 @@ gg_tensor:
         ldurb   w22, [x12, #-1]                 // MF_*
         cmp     x22, #MF_GG_Q4_K
         b.ne    112f
-        ADDR    x13, g_ctx                      // Qwen3.5 layers have no Q4_K kernel: to Q8_0
+        mov     x13, #TN_EMB                    // the embedding has no Q4_K kernel: in a Qwen3.5
+        cmp     x19, x13                        // file to Q8_0 (a Qwen3 file: refused by gg_plan)
+        b.ne    112f
+        ADDR    x13, g_ctx
         ldr     x13, [x13, #CTX_VERSION]
         cmp     x13, #ASMBIN_VERSION_V3
         b.ne    112f
@@ -1319,6 +1325,21 @@ gg_tname:
         b.ne    .Lgp_mixed
         .endif
 .endm
+// run \seg as PLAN_SEG takes it, but its weight type goes to PL_RT and the
+// caller decides what runs of different types become
+.macro  PLAN_RUN seg, kind, mreg, kreg
+        add     x0, x23, #\kind
+        mov     x1, #-1
+        mov     x2, \kreg
+        mov     x3, \mreg
+        bl      gg_tensor
+        stp     x0, \mreg, [sp, #PL_RUNS + \seg * 32]
+        stp     x1, x2, [sp, #PL_RUNS + \seg * 32 + 16]
+        cmp     x1, #MF_GG_Q4_K
+        mov     x9, #2
+        csel    x9, x9, xzr, eq
+        str     x9, [sp, #PL_RT + \seg * 8]
+.endm
 // a matrix of x21 rows of x25 weights for layer slot \slot that the engine
 // keeps as floats: F32 as it is, any other type through gg_item (the file's
 // values, not requantized)
@@ -1348,8 +1369,26 @@ gg_tname:
 .endm
 // gate | up and down_proj of the layer (both architectures)
 .macro  PLAN_FFN
-        PLAN_SEG 0, 8, x26, x25                 // gate | up
-        PLAN_SEG 1, 9, x26, x25
+        PLAN_RUN 0, 8, x26, x25                 // gate | up: one matrix, one weight type
+        PLAN_RUN 1, 9, x26, x25
+        ldp     x9, x10, [sp, #PL_RT]
+        str     x9, [sp, #PL_FMT]
+        cmp     x9, x10
+        b.eq    201f
+        ldr     x9, [x19, #CTX_VERSION]         // Q4_K with another type: refused in a Qwen3 file;
+        cmp     x9, #ASMBIN_VERSION_V3          // in a Qwen3.5 file the Q4_K one becomes Q8_0 too
+        b.ne    .Lgp_mixed
+        str     xzr, [sp, #PL_FMT]
+        mov     x10, #MF_GG_Q4K_Q8
+        ldr     x9, [sp, #PL_RUNS + 16]
+        cmp     x9, #MF_GG_Q4_K
+        csel    x9, x10, x9, eq
+        str     x9, [sp, #PL_RUNS + 16]
+        ldr     x9, [sp, #PL_RUNS + 48]
+        cmp     x9, #MF_GG_Q4_K
+        csel    x9, x10, x9, eq
+        str     x9, [sp, #PL_RUNS + 48]
+201:
         lsl     x0, x26, #1
         mov     x1, x25
         add     x2, x24, #LT_SLOT + 4 * 8
@@ -1384,6 +1423,7 @@ gg_plan:
         b.eq    .Lgp35
 1:
         str     xzr, [x24, #LT_TYPE]
+        str     xzr, [x24, #LT_NPC]
         add     x9, x27, x28, lsl #1
         str     x9, [x24, #LT_PROJ_M]
         str     x27, [x24, #LT_OUT_K]
@@ -1499,18 +1539,17 @@ gg_plan:
         PLAN_VEC 2, x21, 7                      // attn_k_norm
         // W_proj = q | k | v | gate. attn_q has, per head, head_dim rows of q
         // and then head_dim rows of the output gate: two runs of every other block.
+        // Runs of one weight type that follow each other are one matrix
+        // (gg_add_proj): all four when the file has one type for them.
         ldr     x9, [x19, #CTX_GATE_DIM]
         add     x21, x27, x9
-        PLAN_SEG 0, 4, x21, x25
+        PLAN_RUN 0, 4, x21, x25
         str     x27, [sp, #PL_RUNS + 8]
-        PLAN_SEG 1, 5, x28, x25
-        PLAN_SEG 2, 6, x28, x25
+        PLAN_RUN 1, 5, x28, x25
+        PLAN_RUN 2, 6, x28, x25
         ldr     x9, [x19, #CTX_GATE_DIM]
-        add     x0, x27, x28, lsl #1
-        add     x0, x0, x9
-        str     x0, [x24, #LT_PROJ_M]
         str     x27, [x24, #LT_OUT_K]
-        mov     x3, #3
+        mov     x0, #3
         cbz     x9, 4f
         ldr     x10, [sp, #PL_RUNS]
         ldp     x14, x11, [sp, #PL_RUNS + 16]
@@ -1518,14 +1557,15 @@ gg_plan:
         madd    x10, x12, x11, x10
         stp     x10, x27, [sp, #PL_RUNS + 96]
         stp     x14, x11, [sp, #PL_RUNS + 112]
+        ldr     x13, [sp, #PL_RT]
+        str     x13, [sp, #PL_RT + 24]
         mov     x13, #9                         // runs 0 and 3
         stp     x12, x13, [sp, #PL_GRP]
-        mov     x3, #4
+        mov     x0, #4
 4:
         mov     x1, x25
-        add     x2, x24, #LT_SLOT + 2 * 8
-        bl      gg_add_mat
-        strb    w0, [x24, #LT_WT_PROJ]
+        mov     x2, x24
+        bl      gg_add_proj
         stp     xzr, xzr, [sp, #PL_GRP]
         PLAN_SEG 0, 7, x25, x27                 // attn_output [dim, q_dim]
         mov     x0, x25
@@ -1558,19 +1598,15 @@ gg_plan:
         ldr     x21, [x19, #CTX_LIN_HEADS]
         PLAN_FMAT 19, 10                        // ssm_beta
         PLAN_FMAT 20, 11                        // ssm_alpha
-        ldr     x21, [x19, #CTX_CONV_DIM]       // W_proj = attn_qkv | attn_gate
-        PLAN_SEG 0, 12, x21, x25
+        ldr     x21, [x19, #CTX_CONV_DIM]       // W_proj = attn_qkv | attn_gate: one matrix, or
+        PLAN_RUN 0, 12, x21, x25                // two when their weight types differ
         ldr     x21, [x19, #CTX_VAL_DIM]
-        PLAN_SEG 1, 13, x21, x25
-        ldr     x9, [x19, #CTX_CONV_DIM]
-        add     x0, x9, x21
-        str     x0, [x24, #LT_PROJ_M]
+        PLAN_RUN 1, 13, x21, x25
         str     x21, [x24, #LT_OUT_K]
+        mov     x0, #2
         mov     x1, x25
-        add     x2, x24, #LT_SLOT + 2 * 8
-        mov     x3, #2
-        bl      gg_add_mat
-        strb    w0, [x24, #LT_WT_PROJ]
+        mov     x2, x24
+        bl      gg_add_proj
         PLAN_SEG 0, 14, x25, x21                // ssm_out [dim, value width]
         mov     x0, x25
         mov     x1, x21
@@ -1594,6 +1630,106 @@ gg_plan:
 .Lgp_embq4:
         FAIL    gg_e_embq4
         .size gg_plan, . - gg_plan
+
+// gg_add_proj(x0 runs, x1 K, x2 layer table entry): W_proj of a Qwen3.5 layer
+// from the caller's runs (PL_RUNS, PL_RT, PL_GRP and PL_GMASK at its sp).
+// Runs that follow each other with one weight type in the engine are one
+// matrix. The first is the layer's W_proj (slot 2, LT_PROJ_M, LT_WT_PROJ);
+// each further one is a piece (LT_PC) for its rows of the projection buffer.
+// x19 = the caller's locals, x20 = runs, x21 = K, x22 = entry, x23 = first run
+// of the matrix, x24 = matrices so far, x25 = rows before it, x26 = its type,
+// x27 = the run after it, x28 = its rows.
+gg_add_proj:
+        stp     x29, x30, [sp, #-96]!
+        mov     x29, sp
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        stp     x25, x26, [sp, #64]
+        stp     x27, x28, [sp, #80]
+        sub     sp, sp, #PL_SIZE
+        add     x19, x29, #96
+        mov     x20, x0
+        mov     x21, x1
+        mov     x22, x2
+        mov     x23, #0
+        mov     x24, #0
+        mov     x25, #0
+1:
+        add     x9, x19, x23, lsl #3
+        ldr     x26, [x9, #PL_RT]
+        mov     x27, x23
+        mov     x28, #0
+        mov     x12, #0                         // runs of this matrix
+2:
+        add     x9, x19, x27, lsl #5
+        mov     x13, sp
+        add     x13, x13, x12, lsl #5
+        ldp     x10, x11, [x9, #PL_RUNS]
+        stp     x10, x11, [x13, #PL_RUNS]
+        add     x28, x28, x11
+        ldp     x10, x11, [x9, #PL_RUNS + 16]
+        stp     x10, x11, [x13, #PL_RUNS + 16]
+        add     x12, x12, #1
+        add     x27, x27, #1
+        cmp     x27, x20
+        b.hs    3f
+        add     x9, x19, x27, lsl #3
+        ldr     x10, [x9, #PL_RT]
+        cmp     x10, x26
+        b.eq    2b
+3:
+        str     x26, [sp, #PL_FMT]
+        ldp     x10, x11, [x19, #PL_GRP]        // the runs of every other block among these
+        lsr     x11, x11, x23
+        mov     x13, #1
+        lsl     x13, x13, x12
+        sub     x13, x13, #1
+        ands    x11, x11, x13
+        csel    x10, x10, xzr, ne
+        stp     x10, x11, [sp, #PL_GRP]
+        add     x2, x22, #LT_SLOT + 2 * 8
+        cbz     x24, 4f
+        cmp     x24, #LT_PC_MAX
+        b.hi    8f
+        mov     x9, #LT_PC_SIZE
+        sub     x10, x24, #1
+        madd    x2, x10, x9, x22
+        add     x2, x2, #LT_PC + LT_PC_PTR
+4:
+        mov     x0, x28
+        mov     x1, x21
+        mov     x3, x12
+        bl      gg_add_mat
+        cbnz    x24, 5f
+        str     x28, [x22, #LT_PROJ_M]
+        strb    w0, [x22, #LT_WT_PROJ]
+        b       6f
+5:
+        mov     x9, #LT_PC_SIZE
+        sub     x10, x24, #1
+        madd    x9, x10, x9, x22
+        str     w25, [x9, #LT_PC + LT_PC_ROW]
+        str     w28, [x9, #LT_PC + LT_PC_M]
+        str     x0, [x9, #LT_PC + LT_PC_WT]
+6:
+        add     x25, x25, x28
+        add     x24, x24, #1
+        mov     x23, x27
+        cmp     x23, x20
+        b.lo    1b
+        sub     x24, x24, #1
+        str     x24, [x22, #LT_NPC]
+        add     sp, sp, #PL_SIZE
+        ldp     x27, x28, [sp, #80]
+        ldp     x25, x26, [sp, #64]
+        ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #96
+        ret
+8:
+        FAIL    gg_e_meta
 
 // gg_add_mat(x0 M, x1 K, x2 address of the engine's pointer, x3 runs) -> x0 =
 // the engine's weight type of the matrix. The runs {file offset, rows, format,

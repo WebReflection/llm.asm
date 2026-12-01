@@ -2467,7 +2467,22 @@ own code.
   a full-attention layer's is q | k | v | gate, where q and gate are both
   in attn_q, per head head_dim rows of one and then of the other: runs 0
   and 3 take every other block of `ME_GRP` rows (`ME_GMASK`), which the
-  matrix loop turns into file rows. Items that are not the file's bytes
+  matrix loop turns into file rows. The runs of a Qwen3.5 W_proj need not
+  have one weight type in the engine (`PLAN_RUN`, `gg_add_proj`): runs that
+  follow each other with one type are one matrix, the first of them the
+  layer's W_proj (`LT_PROJ_M` rows, `LT_WT_PROJ`), each further one a
+  piece in the layer table (`LT_NPC`, `LT_PC`: pointer, first row, rows,
+  weight type). The forward pass multiplies W_proj and then each piece
+  into its rows of the projection buffer (`proj_pieces`), setting the
+  weight type before each; a row's result does not depend on the matrix
+  it is in, so the split changes no value. A stock Q4_K_M file needs it:
+  attn_qkv is Q5_K (Q8_0 in the engine) beside a Q4_K attn_gate, and
+  attn_v is Q6_K between Q4_K q, k and gate rows in some layers (three
+  matrices). An `.asmbin` has no pieces. gate | up stay one matrix: when
+  one of the two is Q4_K and the other is not, a Qwen3 file is refused as
+  before and in a Qwen3.5 file the Q4_K one becomes Q8_0 (`MF_GG_Q4K_Q8`),
+  as does a Q4_K embedding of a Qwen3.5 file (a Qwen3 file with one is
+  refused). Items that are not the file's bytes
   (`ld_add_citem`, `gg_item`): ssm_conv1d transposed to tap-major, and
   ssm_alpha / ssm_beta decoded to float32 from whatever type they have.
 - Matrix loop: a run has a format (`SEG_FMT`: `.asmbin` rows or an `MF_GG_*`)
@@ -2490,7 +2505,8 @@ own code.
       `gg_int_q8` per 32 of them: the largest magnitude m,
       `q8 = sign(v) * ((2 |v| 127 + m) / (2 m))` in integers, and the
       scale `fp16(float32(d) * float32(m) / 127)`.
-    - Q5_K, Q2_K, Q4_K of a Qwen3.5 file, F16, BF16: the decoder gives
+    - Q5_K, Q2_K, F16, BF16, and Q4_K where it becomes Q8_0 (a Qwen3.5
+      embedding; ffn_gate or ffn_up beside another type): the decoder gives
       float32 weights (`gg_d_q5k`, `gg_d_q4k`, `gg_d_q2k`: `(d * sc) * q -
       (dmin * m)`, fmul, fmul, fmul, fsub); F32 needs none. Then
       `gg_f32_q8` per 32 weights: the largest magnitude, `/ 127`, to fp16
@@ -2502,7 +2518,9 @@ own code.
     time on hardware was not measured.
 - Weight types per layer: the layer table has a type byte per projection
   group (`LT_WT_PROJ`, `LT_WT_OUT`, `LT_WT_GU`, `LT_WT_DOWN`) that the
-  forward pass sets before each matmul (`SET_WT`); an `.asmbin` fills all
+  forward pass sets before each matmul (`SET_WT`; the Gated DeltaNet
+  layer sets it for its W_proj and out_proj too, so Q4_K matrices of a
+  Qwen3.5 file run with the Q4_K kernels the Qwen3 layers use); an `.asmbin` fills all
   layers alike from its header. Where a GGUF layer's attn_v has another
   type than attn_q and attn_k, `gg_plan` makes two matrices, q | k and v
   (slot `LT_V_SLOT`, type `LT_WT_V`, otherwise `LT_WT_FUSED`), and the
@@ -2527,8 +2545,11 @@ own code.
 the `.asmbin`; the tests require the engine to print the same bytes for
 both (`make test-gguf-a64`: generated files, every kernel, 24 files
 that must be refused; `make test-gguf-real-a64`: a real file). A file whose
-types change by layer has no `.asmbin`; `scripts/gguf_ref.py` runs a numpy
-forward pass on the same converted weights and compares logits. Results
+types change by layer has no `.asmbin`, and neither has a Qwen3.5 file with
+Q4_K matrices (the version 3 layout has no Q4 form; the x86 engine does
+not run it); `scripts/gguf_ref.py` runs a numpy forward pass on the same
+converted weights and compares logits, for Qwen3.5 the forward pass of
+`scripts/qwen35/ref_asmbin.py`. Results
 with the stock Qwen3-0.6B file, a Qwen3-1.7B Q4_K_M file and the stock
 Qwen3.5-2B Q8_0 file:
 docs/MODELS.md, "GGUF".

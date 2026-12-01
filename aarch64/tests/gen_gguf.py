@@ -480,11 +480,18 @@ def main():
     for name, kw in (("synth-q1.gguf", {}), ("synth-q2-f32ab.gguf", dict(ab=T_F32))):
         open(os.path.join(a.out, name), "wb").write(build35(np.random.default_rng(a.seed + 2), template35, **kw))
         files["good"].append(name)
-    # Qwen3.5 with other types, dim 256 (every matrix becomes Q8_0, Q4_K too; ssm_alpha / ssm_beta become
-    # floats of the file's values):
+    # Qwen3.5 with other types, dim 256 (ssm_alpha / ssm_beta become floats of the file's values). Q4_K
+    # matrices run as Q4_K, so a file with them has no .asmbin and goes to the "mixed35" list (the numpy
+    # forward pass of gguf_ref.py); q4 has none and stays in "conv":
     #   q3  as a Q4_K_M file: Q4_K, attn_v / ffn_down / ssm_out of layers 0 and 1 and the embedding Q6_K
+    #       (layer 1: q | k Q4_K, v Q8_0, the gate rows Q4_K: three matrices)
     #   q4  as a Q5_K_M file: Q5_K, the same tensors Q6_K, ssm_alpha / ssm_beta F16
-    #   q5  one type per tensor kind: Q3_K, Q2_K, F16, BF16, F32, Q5_K, Q6_K, Q4_K
+    #   q5  one type per tensor kind: Q3_K, Q2_K, F16, BF16, F32, Q5_K, Q6_K, Q4_K (attn_qkv Q4_K beside
+    #       an attn_gate that becomes Q8_0; a Q4_K embedding, which becomes Q8_0)
+    #   q6  every projection Q4_K, the embedding Q8_0
+    #   q7  the types llama.cpp gives a Qwen3.5 Q4_K_M file and more splits: attn_qkv Q5_K beside a Q4_K
+    #       attn_gate, attn_k Q6_K between Q4_K attn_q and attn_v, ffn_gate and ffn_up of two types (the
+    #       Q4_K one then becomes Q8_0), ssm_out and attn_output Q4_K and Q6_K by layer
     big35 = dict(shape=(256, 512, 4, 2, 1, 128), rot=32)
     proj35 = proj + ("attn_qkv.weight", "attn_gate.weight", "ssm_out.weight")
     more = {emb: T_Q6_K, "blk.0.ffn_down.weight": T_Q6_K, "blk.1.ffn_down.weight": T_Q6_K,
@@ -497,10 +504,17 @@ def main():
                 "attn_output.weight": T_BF16, "ffn_gate.weight": T_F32, "ffn_up.weight": T_Q5_K,
                 "ffn_down.weight": T_Q6_K, "attn_qkv.weight": T_Q4_K, "attn_gate.weight": T_Q2_K,
                 "ssm_out.weight": T_Q3_K, "blk.2.ssm_alpha.weight": T_Q6_K, "blk.2.ssm_beta.weight": T_Q2_K,
-                "blk.0.ssm_alpha.weight": T_BF16, "blk.0.ssm_beta.weight": T_Q5_K, emb: T_Q4_K}))):
+                "blk.0.ssm_alpha.weight": T_BF16, "blk.0.ssm_beta.weight": T_Q5_K, emb: T_Q4_K})),
+            ("synth-q6-q4k.gguf", dict(mtypes={p: T_Q4_K for p in proj35})),
+            ("synth-q7-pieces.gguf", dict(ab=T_Q6_K, mtypes=dict({p: T_Q4_K for p in proj35}, **{
+                emb: T_Q6_K, "attn_qkv.weight": T_Q5_K, "attn_k.weight": T_Q6_K,
+                "blk.0.ffn_gate.weight": T_Q6_K, "blk.1.ffn_up.weight": T_Q5_K, "blk.2.ffn_down.weight": T_Q6_K,
+                "blk.2.ssm_out.weight": T_Q6_K, "blk.3.attn_output.weight": T_Q6_K,
+                "blk.2.attn_gate.weight": T_Q8_0, "blk.2.attn_qkv.weight": T_Q4_K})))):
         open(os.path.join(a.out, name), "wb").write(
             build35(np.random.default_rng(a.seed + 4), template35, **dict(big35, **kw)))
-        files["conv"].append(name)
+        q4k = any(t == T_Q4_K for n, t in kw["mtypes"].items() if n != emb)
+        files.setdefault("mixed35", []).append(name) if q4k else files["conv"].append(name)
     bad35 = {
         "bad35-template": (dict(template=template), "error: the chat template in the GGUF file is not a known Qwen template"),
         "bad35-nokey": (dict(drop_key="qwen35.block_count"), K + "qwen35.block_count is missing or has an unexpected type"),
@@ -535,7 +549,7 @@ def main():
     open(os.path.join(a.out, "bad-cut-data.gguf"), "wb").write(good[:len(good) - 4096])
     files["bad"]["bad-cut-data.gguf"] = "error: a tensor in the model header lies outside the file"
     json.dump(files, open(os.path.join(a.out, "gguf.json"), "w"), indent=1)
-    print("wrote %d files to %s (synth-g1.gguf: %d bytes)" % (2 + len(bad) + 19, a.out, len(good)))
+    print("wrote %d files to %s (synth-g1.gguf: %d bytes)" % (2 + len(bad) + 21, a.out, len(good)))
 
 
 if __name__ == "__main__":
