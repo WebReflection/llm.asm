@@ -3,6 +3,7 @@
 
   gen_gguf.py --out DIR [--seed N]
   gen_gguf.py --out DIR --tokenizer-from REAL.gguf    the small model with a real file's vocabulary
+                                                      (Qwen3.5-shaped if that file is a Qwen3.5 one)
 
 Writes DIR/synth-g1.gguf (random Q8_0 matrices and F32 norm vectors, dim 64,
 2 layers; a made-up byte-level BPE vocabulary of 151936 entries with the Qwen
@@ -215,11 +216,13 @@ def build(rng, template, version=3, arch=b"qwen3", drop_key=None, key_as_string=
 
 
 def build35(rng, template, drop_key=None, extra_key=None, drop_tensor=None, no_gate_rows=False, drop_token=None,
-            interval=2, ab=T_Q8_0, shape=(64, 96, 4, 2, 1, 32), lin_heads=2, rot=16):
+            interval=2, ab=T_Q8_0, shape=(64, 96, 4, 2, 1, 32), lin_heads=2, rot=16, vocab=None):
     """A Qwen3.5-shaped file: layer l is full attention with an output gate when l + 1 is a multiple of
     `interval`, else Gated DeltaNet (lin_heads heads of 128). ab: type of ssm_alpha / ssm_beta."""
     dim, hidden, layers, heads, kv_heads, head_dim = shape
-    tokens, types, merges = vocabulary(rng, q35=True)
+    tokens, types, merges = vocab or vocabulary(rng, q35=True)
+    if len(tokens) != VOCAB35:
+        raise SystemExit("a Qwen3.5 test file needs a vocabulary of %d entries" % VOCAB35)
     if drop_token:
         i = tokens.index(drop_token)
         tokens[i], types[i] = b"[PAD%d]" % i, 5
@@ -300,8 +303,12 @@ def main():
         sys.path.insert(0, os.path.join(HERE, "..", "..", "scripts"))
         import gguf_to_asmbin
         k = gguf_to_asmbin.GGUF(a.tokenizer_from).kv
-        blob, _ = build(np.random.default_rng(a.seed), template,
-                        vocab=(k["tokenizer.ggml.tokens"], k["tokenizer.ggml.token_type"], k["tokenizer.ggml.merges"]))
+        vocab = (k["tokenizer.ggml.tokens"], k["tokenizer.ggml.token_type"], k["tokenizer.ggml.merges"])
+        if k["general.architecture"] == b"qwen35":
+            blob = build35(np.random.default_rng(a.seed),
+                           open(os.path.join(HERE, "qwen35_chat_template.jinja"), "rb").read(), vocab=vocab)
+        else:
+            blob, _ = build(np.random.default_rng(a.seed), template, vocab=vocab)
         open(os.path.join(a.out, "synth-realtok.gguf"), "wb").write(blob)
         print("wrote %s/synth-realtok.gguf (%d bytes)" % (a.out, len(blob)))
         return
