@@ -208,7 +208,20 @@
 .equ    NS_TCP_ACCEPT,  3               // connections accepted
 .equ    NS_TCP_FULL,    4               // SYN with every connection record in use
 .equ    NS_TCP_NOCONN,  5               // segments for no connection (answered with RST)
-.equ    NS_COUNT,       6
+.equ    NS_TCP_SYN,     6               // SYNs for the listening port, repeats included
+.equ    NS_TCP_SYN_AGAIN, 7             // the SYN of a connection still in its handshake, again
+.equ    NS_TCP_SYNACK_AGAIN, 8          // SYN-ACKs sent again by the timer
+.equ    NS_TCP_RESENT,  9               // retransmission timeouts on open connections
+.equ    NS_TCP_GIVEN_UP, 10             // connections ended by a timer (handshake, close, retries)
+.equ    NS_TCP_RST_IN,  11              // resets from peers, in sequence
+.equ    NS_TCP_RST_STRAY, 12            // resets out of sequence (ignored)
+.equ    NS_TCP_REUSED,  13              // SYN took over the record of the same peer's old connection
+.equ    NS_TCP_SYN_OPEN, 14             // SYN on a connection in use (answered with its ACK)
+.equ    NS_TCP_EVICTED, 15              // records taken from a handshake or a lingering close for a new SYN
+.equ    NS_POLL_GAP_MS, 16              // longest time between two looks at the card (ms)
+.equ    NS_POLL_GAPS,   17              // times that was a second or more
+.equ    NS_RX_BURST,    18              // most frames found waiting at one look (32 = the limit)
+.equ    NS_COUNT,       19
 // NSTAT n: count one. Clobbers x16, x17.
 .macro  NSTAT n
         adrp    x16, g_net_stat + 8 * \n

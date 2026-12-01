@@ -215,7 +215,24 @@ net_poll:
         stp     x29, x30, [sp, #-32]!
         mov     x29, sp
         str     x19, [sp, #16]
-        mov     w19, #32
+        // how long since the last look: a stall of this loop (the engine, the
+        // console, anything that waits) shows here and nowhere else
+        bl      plat_clock_ns
+        LDG     x9, g_poll_at
+        STG     x0, g_poll_at
+        cbz     x9, 0f
+        sub     x9, x0, x9
+        ldr     x10, =1000000
+        udiv    x9, x9, x10
+        ADRL    x11, g_net_stat
+        ldr     x10, [x11, #8 * NS_POLL_GAP_MS]
+        cmp     x9, x10
+        b.ls    0f
+        str     x9, [x11, #8 * NS_POLL_GAP_MS]
+0:      cmp     x9, #1000
+        b.lo    0f
+        NSTAT   NS_POLL_GAPS
+0:      mov     w19, #32
 1:      ADRL    x0, g_net_rx
         bl      nic_rx
         cbz     x0, 2f
@@ -224,7 +241,14 @@ net_poll:
         bl      eth_input
         subs    w19, w19, #1
         b.ne    1b
-2:      bl      tcp_timers
+2:      mov     w9, #32
+        sub     w9, w9, w19
+        ADRL    x11, g_net_stat
+        ldr     x10, [x11, #8 * NS_RX_BURST]
+        cmp     x9, x10
+        b.ls    3f
+        str     x9, [x11, #8 * NS_RX_BURST]
+3:      bl      tcp_timers
         bl      dhcp_timer
         ldr     x19, [sp, #16]
         ldp     x29, x30, [sp], #32
@@ -743,6 +767,7 @@ g_net_ip:       .quad 0
 g_net_mask:     .quad 0
 g_net_gw:       .quad 0
 g_ip_id:        .quad 0
+g_poll_at:      .quad 0                         // time of the last net_poll
 g_dhcp_state:   .quad 0
 g_dhcp_xid:     .quad 0
 g_dhcp_offer:   .quad 0

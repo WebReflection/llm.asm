@@ -25,6 +25,9 @@
         .equ    F_ACK,          16
         .equ    RTO_NS,         500000000
         .equ    MAX_BACKOFF,    8
+        .equ    SYN_RETRIES,    4               // SYN-ACK sent again after 0.5, 1, 2, 4 s; given up 8 s later
+        .equ    LATE_SYN,       0x100000        // a SYN this far or less behind T_RCV_NXT is a copy of the first
+        .equ    LINGER_NS,      1000000000      // a closed connection silent this long gives way to a new SYN
         .equ    IP_TCP_HDR,     40              // segment size = g_nic_mtu (nic.s) less this
 
         .text
@@ -232,8 +235,11 @@ tcp_kill:
         orr     w9, w9, #TF_DEAD
         str     w9, [x19, #T_FLAGS]
         str     xzr, [x19, #T_RTO_AT]
+        ldr     w10, [x19, #T_STATE]            // still in its handshake: the application
+        cmp     w10, #TS_SYN_RCVD               // never saw it and will not let go of it
+        b.eq    0f
         tbz     w9, #5, 1f
-        str     wzr, [x19, #T_STATE]
+0:      str     wzr, [x19, #T_STATE]
 1:      ret
 
 // ----------------------------------------------------------------------------
@@ -313,17 +319,71 @@ tcp_input:
         LDG     w10, g_tcp_port
         cmp     w9, w10
         b.ne    .Lti_refuse
+        NSTAT   NS_TCP_SYN
         ADRL    x19, g_tcbs
         mov     x9, #0
 3:      ldr     w12, [x19, #T_STATE]
-        cbz     w12, 4f
+        cbz     w12, .Lti_new
         add     x19, x19, #T_SIZE
         add     x9, x9, #1
         cmp     x9, #TCP_MAX_CONN
         b.lo    3b
+        // Every record is in use. One that the application is not working on
+        // gives way: the oldest handshake whose SYN-ACK has gone unanswered
+        // once already (a SYN nobody followed up), then the answered connection
+        // whose close has waited
+        // longest, if the peer has acknowledged everything or been silent for
+        // LINGER_NS. That one is reset.
+        bl      plat_clock_ns
+        str     x0, [x29, #104]
+        mov     x13, #0                         // candidate
+        mov     x14, #-1                        // its T_SEEN_AT
+        ADRL    x19, g_tcbs
+        mov     x9, #0
+31:     ldr     w12, [x19, #T_STATE]
+        cmp     w12, #TS_SYN_RCVD
+        b.ne    32f
+        ldr     w10, [x19, #T_BACKOFF]          // not one whose first SYN-ACK is still
+        cbz     w10, 32f                        // on its way (RTO_NS)
+        ldr     x10, [x19, #T_SEEN_AT]
+        cmp     x10, x14
+        b.hs    32f
+        mov     x14, x10
+        mov     x13, x19
+32:     add     x19, x19, #T_SIZE
+        add     x9, x9, #1
+        cmp     x9, #TCP_MAX_CONN
+        b.lo    31b
+        cbnz    x13, 36f
+        ADRL    x19, g_tcbs
+        mov     x9, #0
+33:     ldr     w12, [x19, #T_FLAGS]
+        tbz     w12, #5, 35f                    // the application still has it
+        ldr     x10, [x19, #T_SEEN_AT]
+        tbnz    w12, #6, 34f                    // everything acknowledged
+        ldr     x11, [x29, #104]
+        sub     x11, x11, x10
+        ldr     x15, =LINGER_NS
+        cmp     x11, x15
+        b.lo    35f
+34:     cmp     x10, x14
+        b.hs    35f
+        mov     x14, x10
+        mov     x13, x19
+35:     add     x19, x19, #T_SIZE
+        add     x9, x9, #1
+        cmp     x9, #TCP_MAX_CONN
+        b.lo    33b
+        cbnz    x13, 36f
         NSTAT   NS_TCP_FULL
         b       .Lti_ret                        // table full: the client will retry
-4:      NSTAT   NS_TCP_ACCEPT
+36:     NSTAT   NS_TCP_EVICTED
+        mov     x19, x13
+        mov     x0, x19
+        bl      tcp_reset                       // (says nothing for a handshake)
+        str     wzr, [x19, #T_STATE]
+.Lti_new:                                       // x19 = the record this SYN gets
+        NSTAT   NS_TCP_ACCEPT
         ldp     x13, x14, [x19, #T_RX]          // keep the buffers
         ldr     x15, [x19, #T_TX]
         stp     xzr, xzr, [x19, #0]
@@ -444,21 +504,57 @@ tcp_input:
         tbz     w25, #2, 1f                     // RST
         ldr     w9, [x19, #T_RCV_NXT]           // only if it is in sequence
         cmp     w26, w9
-        b.ne    .Lti_ret
+        b.eq    0f
+        NSTAT   NS_TCP_RST_STRAY
+        b       .Lti_ret
+0:      NSTAT   NS_TCP_RST_IN
         bl      tcp_kill
         b       .Lti_ret
-1:      bl      plat_clock_ns
+1:      tbz     w25, #1, 10f
+        // ---- SYN from a peer and port we have a record for ----
+        NSTAT   NS_TCP_SYN
+        ldr     w9, [x19, #T_RCV_NXT]
+        sub     w9, w9, w26                     // how far behind what we expect
+        ldr     w10, [x19, #T_STATE]
+        cmp     w10, #TS_SYN_RCVD
+        b.ne    12f
+        cmp     w9, #1
+        b.ne    11f
+        NSTAT   NS_TCP_SYN_AGAIN                // the same SYN: answer again
+        bl      plat_clock_ns
+        str     x0, [x19, #T_SEEN_AT]
+        b       .Lti_synack
+11:     LDG     x9, g_power_at                  // another one: the peer started over,
+        cbnz    x9, .Lti_ret                    // and so do we
+        NSTAT   NS_TCP_REUSED
+        b       .Lti_new
+12:     sub     w9, w9, #1
+        ldr     w11, =LATE_SYN
+        cmp     w9, w11
+        b.lo    13f                             // a late copy of the SYN that opened this one
+        ldr     w12, [x19, #T_FLAGS]
+        tbz     w12, #5, 13f                    // the application is still working on it
+        // The peer has forgotten the connection we answered and are closing
+        // (its last segments were lost, or it reset and that was lost) and
+        // uses the port again: the record goes to the new connection.
+        LDG     x9, g_power_at
+        cbnz    x9, .Lti_ret
+        NSTAT   NS_TCP_REUSED
+        b       .Lti_new
+13:     ldr     w12, [x19, #T_FLAGS]
+        tbnz    w12, #4, .Lti_ret               // dead, about to be let go: the client's retry
+        NSTAT   NS_TCP_SYN_OPEN                 // in use: say where the old connection stands;
+        b       .Lti_ack                        // a peer that forgot it answers with RST
+10:     bl      plat_clock_ns
         str     x0, [x19, #T_SEEN_AT]
         ldr     w9, [x19, #T_STATE]
         cmp     w9, #TS_SYN_RCVD
         b.ne    .Lti_open
-        tbz     w25, #1, 2f                     // SYN again: answer again
-        b       .Lti_synack
-2:      tbz     w25, #4, .Lti_ret
+        tbz     w25, #4, .Lti_ret
         ldr     w9, [x19, #T_SND_UNA]
         add     w9, w9, #1
         cmp     w27, w9
-        b.ne    .Lti_ret
+        b.ne    .Lti_refuse                     // acknowledges a SYN-ACK we never sent: RST
         str     w9, [x19, #T_SND_UNA]           // our SYN is acknowledged
         mov     w9, #TS_OPEN
         str     w9, [x19, #T_STATE]
@@ -591,6 +687,7 @@ tcp_timers:
         ldr     x10, =5000000000                // closed by us, peer silent for 5 s
         cmp     x9, x10
         b.lo    3f
+        NSTAT   NS_TCP_GIVEN_UP
         mov     x0, x19
         bl      tcp_reset
         b       .Ltt_next
@@ -603,11 +700,19 @@ tcp_timers:
         str     w9, [x19, #T_BACKOFF]
         cmp     w9, #MAX_BACKOFF
         b.ls    4f
+        NSTAT   NS_TCP_GIVEN_UP
         mov     x0, x19
         bl      tcp_reset
         b       .Ltt_next
 4:      cmp     w22, #TS_SYN_RCVD
         b.ne    5f
+        cmp     w9, #SYN_RETRIES
+        b.ls    41f
+        NSTAT   NS_TCP_GIVEN_UP
+        mov     x0, x19
+        bl      tcp_reset
+        b       .Ltt_next
+41:     NSTAT   NS_TCP_SYNACK_AGAIN
         mov     x0, x19
         mov     w1, #(F_SYN | F_ACK)
         mov     x3, #0
@@ -616,6 +721,7 @@ tcp_timers:
         bl      tcp_arm
         b       .Ltt_next
 5:      // go back to the first unacknowledged byte
+        NSTAT   NS_TCP_RESENT
         str     wzr, [x19, #T_SENT]
         tbnz    w23, #6, 6f
         and     w23, w23, #~TF_FIN_SENT

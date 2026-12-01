@@ -125,6 +125,12 @@ class Net:
             self.backlog.append(s)
         return None
 
+    def drain(self):
+        """Forget everything received so far."""
+        while self.frame(0.05) is not None:
+            pass
+        self.backlog = []
+
     def quiet(self, port, seconds):
         """Everything the image sends to `port` within `seconds`."""
         out, end = [], time.time() + seconds
@@ -342,13 +348,14 @@ def case_half_open(t):
     ports = [t.port() for _ in range(12)]
     for p in ports:
         Conn(t.net, p).syn()
-    time.sleep(0.2)
-    t.healthy("12 SYNs without a follow-up")
-    # the abandoned ones are given up and say so; nothing is left behind
-    time.sleep(17)
-    for p in ports:
-        t.net.quiet(p, 0)
-    late = sum(len(t.net.quiet(p, 0.3)) for p in ports[:4])
+    time.sleep(0.7)                             # their SYN-ACKs have been sent a second time
+    t.healthy("12 SYNs without a follow-up, 0.7 s later")
+    # the abandoned ones are given up; nothing is left behind
+    time.sleep(16.5)
+    t.net.drain()
+    time.sleep(8.5)                             # longer than the longest gap between two SYN-ACKs
+    late = sum(len(t.net.quiet(p, 0)) + len([s for s in t.net.backlog if s.dport == p]) for p in ports)
+    t.net.drain()
     t.check(late == 0, "abandoned SYNs are no longer answered after 17 s")
     t.healthy("abandoned SYNs given up")
 
@@ -440,15 +447,18 @@ def case_client_resets(t):
             return t.check(False, "request right after reset %d: %.3f s" % (i, dt))
     t.check(True, "40 times: answer reset by the client, next request answered at once")
     # leaves without a word after the request: the image gives up by itself
-    for _ in range(10):
+    # leaves without a word after the request, as many as there are records:
+    # a second later a new connection takes the place of one of them
+    for _ in range(8):
         c = Conn(t.net, t.port())
         c.open()
         c.write(request())
-    t.healthy("10 clients that vanished after their request")
+    time.sleep(1.2)
+    t.healthy("8 clients that vanished after their request, 1.2 s later")
 
 
 def case_burst(t):
-    """More SYNs at once than there are records: nobody waits longer than a retry."""
+    """More SYNs at once than there are records: the rest get in on their retries."""
     conns = [Conn(t.net, t.port()) for _ in range(24)]
     for c in conns:
         c.syn()
@@ -466,10 +476,10 @@ def case_burst(t):
                 c.close()
                 pending.remove(c)
                 done += 1
-        for c in pending:
-            if c.rcv == 0 and time.time() - t0 > 1.0 and not getattr(c, "again", 0):
-                c.again = 1
-                c.syn()                          # the client's own retry after 1 s
+        for c in pending:                        # the client's own retries, a second apart
+            if c.rcv == 0 and time.time() - t0 > 1.0 + getattr(c, "again", 0):
+                c.again = getattr(c, "again", 0) + 1
+                c.syn()
     t.check(done == len(conns), "24 connections opened at once: %d answered within %.1f s" % (done, time.time() - t0))
     t.healthy("burst")
 

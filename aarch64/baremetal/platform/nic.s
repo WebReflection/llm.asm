@@ -167,8 +167,22 @@ s_ns2:          .asciz "tcp_bad_checksum"
 s_ns3:          .asciz "tcp_accepted"
 s_ns4:          .asciz "tcp_table_full"
 s_ns5:          .asciz "tcp_no_connection"
+s_ns6:          .asciz "tcp_syn"
+s_ns7:          .asciz "tcp_syn_again"
+s_ns8:          .asciz "tcp_synack_again"
+s_ns9:          .asciz "tcp_resent"
+s_ns10:         .asciz "tcp_given_up"
+s_ns11:         .asciz "tcp_reset_by_peer"
+s_ns12:         .asciz "tcp_reset_out_of_sequence"
+s_ns13:         .asciz "tcp_port_reused"
+s_ns14:         .asciz "tcp_syn_on_open"
+s_ns15:         .asciz "tcp_evicted"
+s_ns16:         .asciz "poll_gap_max_ms"
+s_ns17:         .asciz "poll_gaps_over_1s"
+s_ns18:         .asciz "rx_burst_max"
         .balign 8
-net_stat_names: .quad s_ns0, s_ns1, s_ns2, s_ns3, s_ns4, s_ns5
+net_stat_names: .quad s_ns0, s_ns1, s_ns2, s_ns3, s_ns4, s_ns5, s_ns6, s_ns7, s_ns8, s_ns9
+                .quad s_ns10, s_ns11, s_ns12, s_ns13, s_ns14, s_ns15, s_ns16, s_ns17, s_ns18
 
         .bss
         .balign 8
