@@ -102,6 +102,14 @@ and run on the M5 (same output hash as the native build), and the arm64
 for all three models were pulled and run on the EPYC (same output hashes;
 the server images answered a chat completion).
 
+Images for redistribution are built with `scripts/dist/build-push.sh`, which
+adds the licence files (`/licenses`), labels and attestations to the targets
+below: [docs/DISTRIBUTION.md](../docs/DISTRIBUTION.md). Further build
+arguments it uses: `MODEL_ARCH` (`qwen3`, or `qwen35` for the x86 engine of
+a Qwen3.5 model), `KEV_HEAD` (server image of a Kev model), and the build
+context `licenses`. A directory with one stock `.gguf` file is accepted as
+weights for a linux/arm64 image. None of these additions has been built.
+
 ## Build
 
 One platform, loaded into the local image store:

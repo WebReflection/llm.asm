@@ -1,0 +1,616 @@
+# Distribution
+
+How the appliance is meant to reach users, and the tooling for it in
+`scripts/dist/`. **Nothing here has been run against a registry or a
+cloud.** The scripts were run with `--dry-run`, and with stand-ins for
+`docker`, `crane`, `cosign`, `gh`, `aws`, `az` and `gcloud`; what that
+covers is listed under [Tested and not tested](#tested-and-not-tested).
+
+The project name, the owner account and the registries are **not decided**.
+No script or tracked file holds one: they come from the environment or from
+`scripts/dist/config.local.sh`, which git ignores, as in the test rigs of
+`scripts/baremetal/`. The examples below write `OWNER`, `PROJECT` and so on
+for them. (The README and `docker/README.md` still name the repository the
+images are pushed to by hand today; they change when the name is decided.)
+
+Two forms ship:
+
+- **Container images**: the engine behind the Go server (`server`), or the
+  engine alone (`eval`), with the weights inside. One image per model row
+  and kind, for linux/amd64 and linux/arm64 where both engines can read the
+  model file.
+- **A raw disk image**: the no-OS ARM64 UEFI image with the engine and one
+  model on a FAT partition. It is attached to a GitHub Release and turned
+  into an AMI, an Azure gallery image and a Google Compute Engine image.
+
+Contents: [Settings](#settings) · [Model matrix](#model-matrix) ·
+[Registries](#registries-one-canonical-two-mirrors) · [Tags](#tags) ·
+[Signing](#signing-and-attestations) · [Verifying](#what-a-user-runs-to-verify) ·
+[Per cloud](#using-the-containers-on-each-cloud) · [Raw image](#the-raw-image) ·
+[Licences](#licences-of-what-is-shipped) · [Secrets and size](#what-is-in-an-image-and-what-is-not) ·
+[The bearer token](#the-bearer-token) · [Scripts](#scripts) ·
+[Tested and not tested](#tested-and-not-tested) · [Decisions](#decisions-for-the-owner)
+
+## Settings
+
+| Variable | Meaning | Default |
+|---|---|---|
+| `PROJECT` | project name: image names, file names, cloud resource names | none, required |
+| `OWNER` | account or organisation on the canonical registry | none, required |
+| `REGISTRY` | canonical registry host | `ghcr.io` |
+| `IMAGE_NAME` | repository name on the registry | `$PROJECT` |
+| `SOURCE_URL` | source repository; also fixes the signer a user verifies | `https://github.com/$OWNER/$PROJECT` |
+| `VERSION` | engine version, `MAJOR.MINOR.PATCH`, no `v` | the tag `v*` on `HEAD` |
+| `MIRRORS` | mirror repositories, space separated | empty |
+| `COPYRIGHT_NOTICE` | copyright line of this project's own code in the notices | none, required |
+| `LABEL_NS` | prefix of the model labels | `io.github.$OWNER.$PROJECT` |
+| `WEIGHTS` | the model file of the row being built | none |
+| `COSIGN_KEY`, `COSIGN_PUBKEY` | signing with a key instead of keyless | empty |
+
+The cloud wrappers add `AWS_PROFILE`, `AWS_REGION`, `BUCKET`,
+`PUBLISH_REGIONS`; `SUBSCRIPTION`, `LOCATION`, `RG`, `GALLERY`,
+`PUBLISHER_EMAIL`, `EULA_URL`; `GCP_PROJECT`, `GCP_LOCATION`. Each script's
+header lists its own. Every script takes `--dry-run` as its first argument
+and then prints the commands that would change something.
+
+## Model matrix
+
+`scripts/dist/models.tsv` is the list the scripts read. A row is one model
+file: a model, a weight type and where the file comes from. `ship` in that
+file is `yes` for the rows whose container images exist and were run today,
+`hold` for rows that need a decision or a first real run, `no` for rows
+that cannot be built.
+
+Three kinds of file:
+
+- **export**: this project's own `.asmbin`, made by
+  `scripts/export_weights.py` from the Hugging Face checkpoint. Both
+  engines read it.
+- **gguf**: a stock GGUF file of another publisher, shipped as it is. Only
+  the ARM64 engine reads GGUF, so these rows are linux/arm64 only.
+- **kev**: an export with a Kev adapter merged in, plus the head file.
+  Server image only: the `eval` image and the raw image have no
+  `/v1/systemone`.
+
+"Q4_K_M" in the request for this plan and "Q4_K" here are not the same
+file. A Q4_K_M file is llama.cpp's mix (Q4_K with some Q6_K tensors) and
+exists only as GGUF: ARM64 only, and the Q6_K tensors run as Q8_0. The
+project's own 4-bit export is Q4_K (`--quant q4_k`), an `.asmbin` both
+engines read. Both are listed; which of them ships is open.
+
+What was verified is taken from [VERIFICATION.md](VERIFICATION.md),
+[MODELS.md](MODELS.md) and [BAREMETAL.md](BAREMETAL.md), not re-run.
+"Published" means the image pushed by hand under today's tags.
+
+| Row | File | Platforms | Container images | Raw image | Engine with these real weights |
+|---|---|---|---|---|---|
+| `qwen3-0.6b-q8_0` | export, 643 MB | amd64, arm64 | published; arm64 run on an Apple M5, amd64 on an EPYC, output hashes of the native binaries | booted on AWS c7g.xlarge and c7g.16xlarge, Azure Standard_D2pls_v5, Google c4a-standard-4; answer equal to the Linux binary's | Graviton2-5, M5, EPYC |
+| `qwen3-1.7b-q8_0` | export, 1.8 GB | amd64, arm64 | published; run as above (the arm64 and amd64 server images answered a chat completion) | not booted | Graviton2-5, M5, EPYC |
+| `qwen3-4b-q8_0` | export, 4.3 GB | amd64, arm64 | published; run as above | none: BAREMETAL.md says the file does not fit FAT32, though the v2 export (4,284,422,336 B) is under 4 GiB; not tried | Graviton2-5, M5, EPYC |
+| `qwen3-0.6b-q4_k` | export, 423 MB | amd64, arm64 | never built | booted on c7g.xlarge, answer equal to the Linux binary's | Graviton2-5 (ARM). x86 Q4 kernels: development host only |
+| `qwen3-1.7b-q4_k` | export, 1.1 GB | amd64, arm64 | never built | not booted | Graviton2-5, M5; perplexity measured ([MODELS.md](MODELS.md#quality)). x86: development host only |
+| `qwen3-4b-q4_k` | export, 2.5 GB | amd64, arm64 | never built | not booted; over GitHub's 2 GiB per asset, uploaded in parts | Graviton2-5. x86: development host only |
+| `qwen3-0.6b-q4_k_m` | gguf | arm64 | never built | no run recorded | no run recorded |
+| `qwen3-1.7b-q4_k_m` | gguf (Unsloth), 1.1 GB | arm64 | never built | the stock file booted on c7g.xlarge, answer equal to the Linux binary's, 40.6 tokens/s | under emulation only (logits against a numpy reference); the Linux binary has not loaded a GGUF natively |
+| `qwen3-4b-q4_k_m` | gguf | arm64 | never built | no run recorded | no run recorded |
+| `qwen3.5-2b-q8_0` | export, 2.0 GB | amd64, arm64 | never built (the amd64 image needs the Qwen3.5 build of the x86 engine, see below) | not booted with real weights (synthetic Qwen3.5 models under QEMU only) | Graviton2-5, M5, EPYC: golden token ids of the Hugging Face reference; not re-run since the pre-tokenizer became the default |
+| `qwen3.5-2b-q4_k_m` | gguf (Unsloth) | arm64 | never built | no run recorded | no run recorded. A Qwen3.5 file's Q4_K tensors become Q8_0 at load; that path ran on generated files only. Smaller download, Q8_0 memory and speed |
+| `kev-0.8b-q8_0` | kev export, 814 MB + 2 MB head | amd64, arm64 | never built | none (no `/v1/systemone` in the image) | development host only: x86-64 natively, ARM64 under qemu. Not on ARM or server hardware |
+| `kev-4b-q8_0` | - | - | cannot be built | none | Kev-4B and Qwen3.5-4B are "not examined" in MODELS.md |
+
+Reading it:
+
+- Only the three Qwen3 Q8_0 rows are in the state "built, pushed, pulled
+  and run on hardware", and only the 0.6B Q8_0 raw image has run on all
+  three clouds.
+- The stock GGUF rows assume Unsloth's repositories. `unsloth/Qwen3-1.7B-GGUF`
+  and `unsloth/Qwen3.5-2B-GGUF` were looked at; the 0.6B and 4B names in
+  `models.tsv` follow the pattern and were not checked. Qwen's own
+  `Qwen/Qwen3-0.6B-GGUF` holds a Q8_0 file only.
+- Kev-4B waits for two things the documents do not have: support for
+  Qwen3.5-4B in the engines, and a run on hardware.
+- Revisions: `models.tsv` pins the Hugging Face commit for Qwen3-0.6B and
+  1.7B (the ones `scripts/ci_fetch_model.sh` uses) and the base revision
+  Kev-0.8B was trained on. Every other row says `unpinned`: its revision
+  and checksum must be recorded before it ships.
+
+The Dockerfile was extended for the rows that were impossible before
+(none of this was built, there is no Docker daemon on the development
+host):
+
+- `--build-arg MODEL_ARCH=qwen35` builds the Qwen3.5 x86 engine for the
+  amd64 image (`make inference MODEL_ARCH=qwen35` itself was run and
+  builds);
+- the weights directory may hold one stock `.gguf` instead of an `.asmbin`
+  (`docker/export_weights.sh`, run by hand on the three cases);
+- a Kev head `NAME.asmbin.kev` beside the `.asmbin` goes to
+  `/model/model.asmbin.kev`, and `--build-arg KEV_HEAD=` sets the server's
+  `KEV_HEAD`;
+- `--build-context licenses=DIR` puts the licence files into `/licenses`.
+
+## Registries: one canonical, two mirrors
+
+| | Role | Why |
+|---|---|---|
+| GitHub Container Registry (`ghcr.io`) | canonical: images are built into it and signed there first | beside the source and the release workflow; the workflow's own token can push; storage and bandwidth for the Container registry are free at present [1] |
+| Amazon ECR Public (`public.ecr.aws`) | mirror | pulls from inside AWS without Docker Hub's limits; 50 GB of storage per month free, anonymous pulls up to 500 GB per month, 5 TB with an AWS account [2] |
+| Docker Hub (`docker.io`) | mirror | the default registry of most tools; Cloud Run takes it directly [5]. Its pull limits and storage terms were not checked here |
+
+A mirror holds **the same digest**, not a rebuild. `scripts/dist/mirror.sh`
+copies the manifest list from the canonical repository by digest, under the
+same version tag, and fails unless the mirror then reports the canonical
+digest.
+
+Which tool copies: `crane copy` by default.
+
+- It copies a manifest list with every platform image and the buildx
+  attestation manifests byte for byte, so the digest cannot change; it
+  needs no Docker daemon and is one static binary; `crane digest` gives the
+  check.
+- `COPY_TOOL=skopeo` (`skopeo copy --all --preserve-digests`) does the same
+  where skopeo is already installed.
+- `COPY_TOOL=imagetools` (`docker buildx imagetools create -t DST SRC@DIGEST`)
+  needs nothing beyond Docker. It is meant for assembling lists, so the
+  script's digest check matters most there.
+
+None of the three was run (`crane` and `skopeo` are not installed on the
+development host and the Go module proxy is not reachable from it).
+
+Signatures are not copied. `sign.sh` runs after `mirror.sh` and signs the
+digest in every repository, so each registry holds the signature beside the
+image and `cosign verify` works against any of them.
+
+Sizes to plan with: an image is its weights plus about 8 MB. The published
+Qwen3 Q8_0 images are 615 MB, 1.8 GB and 4.3 GB per platform. Both
+platforms and both kinds of a row hold the same model file, so a registry
+should store that layer once; whether the layer digest is in fact the same
+across platforms, kinds and rebuilds was not checked. The largest layer
+(4.3 GB) is under ECR Public's 10,000 MiB per layer [2] and under Cloud
+Run's 9.9 GB for images from Docker Hub or a remote repository [5].
+
+## Tags
+
+One repository, `REGISTRY/OWNER/IMAGE_NAME`, as today. A tag names the
+kind, the row and the engine version:
+
+| Tag | Example | Moves? |
+|---|---|---|
+| `KIND-ROW-vVERSION` | `server-qwen3-0.6b-q8_0-v0.1.0` | never. `build-push.sh` and `mirror.sh` refuse to write over one |
+| `KIND-ROW` | `server-qwen3-0.6b-q8_0` | follows the newest release of that row |
+| `KIND-MODEL` | `server-qwen3-0.6b` | follows the newest release of the model's Q8_0 row. These are today's tags (`server-qwen3-0.6b`, `eval-qwen3-1.7b`), so existing commands keep working |
+
+- `ROW` is model, then weight type: `qwen3-1.7b-q4_k`, `qwen3.5-2b-q8_0`.
+- A decision model is a row like any other, named by the model:
+  `server-kev-0.8b-q8_0-v0.1.0`, moving tags `server-kev-0.8b-q8_0` and
+  `server-kev-0.8b`. There is no `eval-kev-*` image.
+- There is no `latest`: an image without a model in its tag does not exist.
+- The moving tags are set by `promote.sh` only after the digest verifies.
+- A version is the engine's. New weights for an old engine version (a
+  re-export, another upstream revision) need a new version; the version
+  tag is not reused.
+- Production pins `@sha256:...`; the version tag is for people.
+
+Open: one repository per kind or per model would give each its own pull
+count and its own page on Docker Hub and the ECR Public gallery. The
+single repository was kept because today's tags live in one.
+
+## Signing and attestations
+
+**Keyless in CI (the plan).** `.github/workflows/release.yml` signs with
+cosign and the OIDC identity of its own run: Fulcio issues a short-lived
+certificate that names the workflow file and the ref, the signature goes to
+the public transparency log, and there is no key to keep. A user verifies
+"signed by the release workflow of `SOURCE_URL` at a tag `v*`". Cost: the
+signer's identity is the repository path, so renaming or moving the
+repository changes what users must type, and the log entry is public.
+
+**A key instead.** `COSIGN_KEY` (a file or a KMS URI) makes `sign.sh` and
+`raw-image.sh` sign with it; users verify with `COSIGN_PUBKEY`. This works
+from a workstation and survives a repository move, and somebody must hold,
+rotate and publish the key. `sign.sh` refuses keyless signing outside a
+GitHub Actions run unless `KEYLESS_INTERACTIVE=1`, because the certificate
+would then name a person's account.
+
+What gets signed and attached:
+
+| | By | Where |
+|---|---|---|
+| Signature over the image index digest | `cosign sign`, in every repository | registry |
+| Model attestation: row, model, weight type, sha256 and size of the weights, upstream and its revision, licences, version, commit | `cosign attest --type SOURCE_URL/attestations/model/v1` | registry |
+| Provenance (`--provenance=mode=max`) and SBOM (`--sbom=true`) | buildx, at build time | inside the image index; not signed by themselves, covered by the signature over the index |
+| The same facts as OCI labels (`org.opencontainers.image.source`, `.revision`, `.version`, `.licenses`, `LABEL_NS.model.name`, `.quant`, `.sha256`, `.bytes`, `.format`, `.upstream`) | `build-push.sh` | image config |
+| Raw image: `.sha256`, `.sigstore.json` (cosign bundle), `.json` | `raw-image.sh` | GitHub Release |
+
+The SBOM of a `FROM scratch` image with an assembly binary will be nearly
+empty; what a scanner can find is the Go build information inside
+`/server`. `mode=max` provenance records the build arguments and the build
+definition. None of the arguments is a secret, but the first real
+attestation should be read before anything is made public
+(`docker buildx imagetools inspect IMAGE --format '{{ json .Provenance }}'`).
+
+## What a user runs to verify
+
+    cosign verify REGISTRY/OWNER/IMAGE_NAME:server-qwen3-0.6b \
+      --certificate-identity-regexp '^https://github\.com/OWNER/PROJECT/\.github/workflows/release\.yml@refs/tags/v' \
+      --certificate-oidc-issuer https://token.actions.githubusercontent.com
+
+or, from a checkout, the same plus the model attestation and the list of
+buildx attestations:
+
+    PROJECT=... OWNER=... sh scripts/dist/verify.sh REGISTRY/OWNER/IMAGE_NAME:server-qwen3-0.6b
+    PROJECT=... OWNER=... sh scripts/dist/verify.sh --raw PROJECT-qwen3-0.6b-q8_0-v0.1.0-arm64.img
+
+`--raw` checks the file against the `.sha256` beside it and, if the
+`.sigstore.json` bundle is there, its signature. The weights inside an
+image can be checked against the attested sha256:
+
+    docker create --name m IMAGE && docker cp m:/model/model.asmbin - | tar -xO | sha256sum
+
+(that last line was not run here).
+
+## Using the containers on each cloud
+
+| Service | Pulls from | Note |
+|---|---|---|
+| AWS ECS, EKS | any registry the node or task can reach: GHCR, ECR Public, Docker Hub | ECR Public keeps the pull inside AWS. A private ECR repository is not required |
+| AWS Lambda | a private ECR repository in the function's own region only [3] | and a Lambda image needs the Lambda runtime interface; the server image is a plain HTTP server. Not a target |
+| Google Cloud Run | Artifact Registry or Docker Hub directly; other registries through an Artifact Registry remote repository [5] | Google's page also says public GHCR images deploy directly and are cached for up to an hour; that is recent, check it before relying on it |
+| Google GKE | any registry | |
+| Azure AKS, Container Apps | public registries, GHCR among them | not checked here |
+
+So: GHCR alone serves Azure and Kubernetes anywhere; the ECR Public mirror
+is for AWS; the Docker Hub mirror is for Cloud Run and for tools that
+assume Docker Hub. A user who needs Lambda-style or private-registry
+deployment copies the image by digest into their own registry
+(`crane copy`), and the signature still verifies against the canonical
+one.
+
+## The raw image
+
+The canonical artifact is the raw disk image file, one per row with a
+`raw` form:
+
+    PROJECT-ROW-vVERSION-arm64.img            GPT, one FAT32 EFI system partition
+    PROJECT-ROW-vVERSION-arm64.img.sha256     sha256sum format
+    PROJECT-ROW-vVERSION-arm64.img.sigstore.json   cosign bundle (if signed)
+    PROJECT-ROW-vVERSION-arm64.img.json       what is inside: model, sha256 sums, commit
+
+On the partition: `\EFI\BOOT\BOOTAA64.EFI`, `\LLM.CFG`, `\MODEL.BIN`,
+`\LICENSES\`. `raw-image.sh` builds it with `aarch64/baremetal/mkimage.sh`
+and attaches it to the GitHub Release `vVERSION` (a release that does not
+exist is created as a draft). Every cloud image is made from that file, so
+what runs on a cloud is what was checksummed and signed. The file is not
+reproducible bit for bit: `mkfs.fat` picks a volume id and writes
+timestamps.
+
+GitHub allows a release asset just under 2 GiB, any number of them up to
+1000, with no limit on the total or on bandwidth [4]. The Qwen3 0.6B and
+1.7B and the Qwen3.5-2B images fit; a larger one is uploaded in parts
+(`split`), put together again with `cat`.
+
+Then, per cloud, a wrapper that refuses to run without `PUBLISH=yes` and
+first prints what it would create:
+
+| | AWS | Azure | Google Cloud |
+|---|---|---|---|
+| Wrapper | `publish-aws.sh` | `publish-azure.sh` | `publish-gcp.sh` |
+| Public form | a public AMI per region | an image version in a Compute Gallery shared as a community gallery | an image in a family, in a project, with `roles/compute.imageUser` for `allAuthenticatedUsers` |
+| How the file gets in | S3, then `aws ec2 import-snapshot` (RAW), then `register-image` with the rig's parameters | `azure/vhd.py` (fixed VHD), page blob, `az sig image-version create` | `gcp/pack.py` (`disk.raw` in a tar.gz), Cloud Storage, `gcloud compute images create` |
+| Recurring cost | EBS snapshot storage per GB-month, in every region that has a copy | gallery image versions are charged as snapshot storage, per replica and per region [7] | custom image storage per GB-month |
+| One-time cost | S3 upload, inter-region copy | blob storage during the upload | Cloud Storage during the upload |
+| Who pays for use | whoever launches | whoever deploys | whoever creates instances |
+
+What the clouds' documents say, checked on 2026-12-01:
+
+- **AWS.** An AMI is regional: to offer it in another region it is copied
+  there and shared there. An AMI with encrypted volumes cannot be public.
+  "Block public access for AMIs" is on by default for new accounts and for
+  accounts without public AMIs, per region, and must be turned off in each
+  region before an AMI there can be made public [6]. `publish-aws.sh`
+  checks every region first and stops if sharing is blocked; it does not
+  change that account setting.
+- **Azure.** A community gallery is public to every Azure user, and its
+  prefix, support address, publisher URL and legal agreement URL are shown
+  to them. Microsoft gives no support for community images. The gallery,
+  the definition and the version must be created in the same region for
+  sharing. Limits per subscription and region: 100 galleries, 1000
+  definitions; 100 replicas per version [7].
+- **Google Cloud.** A custom image is shared with everyone by granting
+  `allAuthenticatedUsers` the Compute Image User role on it; an instance
+  can then be created from the family in the image's project, which gives
+  the newest image that is not deprecated [8].
+
+To be checked before the first publication, because no document was found
+or read for it here:
+
+- prices per GB-month (EBS snapshots, gallery versions, Google images) and
+  any quota on public AMIs per region;
+- that `import-snapshot` takes this RAW file as it is, and the `vmimport`
+  role it needs; whether a public AMI needs its snapshot shared too for
+  others to copy it;
+- Azure: that an image version made straight from a VHD in a storage
+  account may be deleted from that account afterwards, as the script does;
+  the right `--features` for the NVMe-only v6 sizes and for security type
+  Standard (the test rig patches the managed disk for NVMe; the gallery
+  path has no equivalent yet);
+- Google: the storage location to use (`us` is the script's default; the
+  rig used a region), and organisation policies that forbid
+  `allAuthenticatedUsers`;
+- names: a Google image name has no dots or underscores, so the scripts
+  write `qwen3-0-6b-q8-0-v0-1-0`; an Azure image version must be three
+  numbers, so a version with a suffix cannot be published there.
+
+The test rigs (`scripts/baremetal/`, `azure/`, `gcp/`) are not the
+publication path. They build an image with a random token and `trace=1`
+in `LLM.CFG` for one test run. `publish-*.sh` reuse their pieces (`vhd.py`,
+`pack.py`, the `register-image` and `images create` parameters) on the
+released file instead.
+
+## Licences of what is shipped
+
+Mechanism: [`licenses/`](../licenses/README.md) holds the licence texts and
+one notice fragment per work. `scripts/dist/licenses.sh ROW FORM OUTDIR`
+writes, for one artifact, `NOTICE.TXT` (what is inside, whose it is, what
+was changed) and the licence texts it refers to. `build-push.sh` passes
+that directory to the build as `/licenses`; `raw-image.sh` passes it to
+`mkimage.sh` as `\LICENSES`. The notice is generated at build time because
+it names the row, the upstream revision and the project's own copyright
+line, none of which is fixed yet.
+
+| Work | Licence | Notice | Read where |
+|---|---|---|---|
+| llm.asm upstream (x86 engine, format, exporter) | MIT | "Copyright (c) 2026 Alexey Fateev (alesha-pro)" | `LICENSE` of this repository |
+| ARM64 engine, bare-metal platform, server | MIT | `COPYRIGHT_NOTICE`, to be decided | - |
+| Go runtime and standard library in `/server` | BSD-3-Clause | "Copyright 2009 The Go Authors." | `LICENSE` of the Go distribution |
+| Qwen3-0.6B, 1.7B, 4B | Apache-2.0 | "Copyright 2024 Alibaba Cloud"; no NOTICE file | `LICENSE` of each Hugging Face repository |
+| Qwen3.5-2B, Qwen3.5-0.8B-Base | Apache-2.0 | "Copyright 2026 Alibaba Cloud"; no NOTICE file | `LICENSE` of each Hugging Face repository |
+| Unsloth GGUF conversions | card: `license: apache-2.0`, linking to Qwen's LICENSE | none stated | the cards of `unsloth/Qwen3-1.7B-GGUF` and `unsloth/Qwen3.5-2B-GGUF` |
+| Kev adapter and head | Apache-2.0 | "Copyright 2026 Jared Palmer"; no NOTICE file | `LICENSE` of `jaredpalmer/kev` on GitHub |
+
+An exported `.asmbin` is a modified form of the weights, so the notice
+carries a statement of the changes (Apache-2.0, section 4(b)): quantized,
+rewritten in the `.asmbin` layout; for Kev also "adapter merged into the
+base weights". A stock GGUF is shipped unmodified and the notice says whose
+file it is.
+
+Unclear, to be decided by the owner before any weights ship:
+
+1. **This project's own copyright line.** The repository's `LICENSE` names
+   only the upstream author. `licenses.sh` refuses to run without
+   `COPYRIGHT_NOTICE`.
+2. **The licence texts were not compared byte for byte.** The Qwen and Kev
+   `LICENSE` files were read through a summarising fetch that reported
+   "Apache License 2.0 with the copyright line filled in". The text in
+   `licenses/Apache-2.0.txt` is Debian's copy of the licence. Somebody
+   should diff them once.
+3. **Unsloth's conversions carry no licence of their own.** The cards
+   state Apache-2.0 for the model and say nothing about the conversion,
+   and the repositories have no licence file. Shipping the file with the
+   Qwen notice and a line naming Unsloth as the publisher is the script's
+   choice; whether that is enough, or whether the project should ship only
+   its own conversions, is the owner's call. The GGUF repositories also
+   hold an `imatrix_unsloth.dat`; the data behind it is not described.
+4. **Kev's training data.** The card lists thirteen public datasets
+   (reviews, news, banking intents, consumer complaints and others) and
+   says the licence of each source is recorded in suite manifests. Those
+   manifests are not in the released checkpoint and were not read, and the
+   terms of the listed datasets were not read either. The
+   weights are offered under Apache-2.0 by their author; what the data
+   terms mean for redistribution of a merged model is unstated. The card
+   also says: no use for consequential decisions about people without
+   human review. The notice says the manifests were not reviewed.
+5. **The Hugging Face repository `jaredpalmer/kev-0.8b` has no licence
+   file**, only `license: apache-2.0` in its card; the text and the
+   copyright line come from the GitHub repository.
+6. **Upstream pull request #64 (the Q4 format and x86 kernels)** was not
+   merged upstream when its code was taken. It was offered to an MIT
+   project; its author has not stated a licence beyond that.
+7. **Trademarks.** "Qwen" and "Kev" appear in model names and tags. Using
+   a model's name to say what is inside is ordinary; a project name or
+   image title that leans on them is a question for the owner.
+8. **Usage terms beyond the licence.** The Qwen cards were not read for
+   acceptable-use text; Apache-2.0 has none.
+
+## What is in an image, and what is not
+
+Container images, read from the `Dockerfile` (no image was built here):
+
+- The final stages are `FROM scratch` and receive only `/asm-llm`,
+  `/model/model.asmbin`, for a Kev row `/model/model.asmbin.kev`, in the
+  server image `/server`, and `/licenses`. No shell, no package lists, no
+  Go cache, no sources: those stay in the `tools`, `weights`, `engine` and
+  `frontend` stages, which are not pushed.
+- The main build context is an allow list (`.dockerignore`: `Makefile`,
+  the engine sources, `server/`, the exporter, `docker/export_weights.sh`).
+  `scripts/baremetal/` and with it every `config.local.sh`, `.state/` and
+  `out/` is outside it; `config.local.sh` and `.env` are excluded by name
+  as well. The weights and the licences come in as named contexts that
+  hold exactly those files.
+- No build argument is a secret. The optional download in the weights
+  stage is anonymous. A Hugging Face token must not be added as a build
+  argument (arguments end up in the image history and in the provenance);
+  it would have to be a BuildKit secret mount.
+- The server binary is built with `-trimpath -ldflags="-s -w"`. Built that
+  way on the development host it is 7.4 MB and holds no path of the build
+  machine; the bare-metal EFI binary and the x86 Qwen3.5 engine hold none
+  either (`strings`, searched for home directories, account names and
+  token patterns).
+- Size: the weights, plus the engine (about 45 KB), the server and about
+  25 KB of licence files.
+
+To confirm on the first real build:
+
+    make image-server-multi ... OCI_OUT=build/server.oci.tar    # or build-push.sh with OCI_OUT=
+    crane export IMAGE - | tar -tv                               # every file of the final image
+    docker history --no-trunc IMAGE                              # no token in any ARG or ENV
+
+Raw image:
+
+- `raw-image.sh` writes `LLM.CFG` with `mode`, `model`, `port`, `name` and
+  nothing else: no `trace`, **no `token`**. A token goes in only with
+  `BAKE_TOKEN=yes TOKEN_FILE=file`, the image's `.json` then says
+  `"token_baked":true`, and the upload step refuses it.
+- `publish-*.sh` read `LLM.CFG` out of the image and refuse to make an
+  image with a `token=` line public.
+- The test rigs always bake a random token and `trace=1`, keep the token
+  in `.state/token` (ignored by git) and, on AWS, upload the `LLM.CFG` to
+  the rig's bucket. An AMI, VHD or image made by a rig must never be
+  shared.
+- Consequence: **a released raw image has no authentication.** Whoever
+  reaches port 8080 can use `/v1/chat/completions`. The power-off and
+  reboot routes answer 403 without a token. [SECURITY.md](SECURITY.md)
+  already requires a private network with only the load balancer admitted;
+  for a public image that is the only protection until one of the options
+  below exists.
+
+## The bearer token
+
+Containers: `API_KEY`, or `API_KEY_FILE` with a mounted file
+([server/README.md](../server/README.md#bearer-token)). Per platform that
+is the platform's own secret mechanism (an ECS task `secrets` entry from
+Secrets Manager or Parameter Store, a Kubernetes Secret as a volume or
+variable, a Cloud Run or Container Apps secret). The ECS template in
+`deploy/aws/` sets none. The image itself never contains one.
+
+Raw image: it reads `LLM.CFG` from its own boot volume and nothing else.
+It has no client for a metadata service, no user-data support, and no
+second configuration source. So today:
+
+| Option | Works today? | What it means |
+|---|---|---|
+| Public image, no token, network rules only | yes | the image as released; anyone inside the allowed network can use it |
+| Private copy with a token | yes | download the released file, verify it, `set-config.sh my.img --token-file FILE`, import it into your own account (`VISIBILITY=private PUBLISH=yes publish-*.sh`, or the cloud's own import). The token is in the image: whoever can read the image or its snapshot has it, and a new token is a new image |
+| Build your own image | yes | `BAKE_TOKEN=yes TOKEN_FILE=file raw-image.sh ROW`; the same properties |
+
+Missing, in the order that seems cheapest (none is written, and the
+metadata details below are from memory, not checked):
+
+1. **Token from the instance metadata service at boot.** All three clouds
+   answer plain HTTP on a link-local address (AWS user data, Azure
+   `userData`, a Google instance attribute), which fits an image without
+   TLS. It needs an HTTP client in the image (today it only accepts
+   connections), a new `LLM.CFG` value such as `token=@metadata`, and the
+   rule already in place that a token that failed to arrive closes the API
+   rather than opening it. User data is not a secret store: anyone allowed
+   to describe the instance can read it.
+2. **`LLM.CFG` from a second small volume** attached at launch (a FAT
+   volume with only that file), read through UEFI before the image leaves
+   boot services. No network code, but a disk to create per deployment.
+3. **A secret manager** would need TLS and request signing inside the
+   image. Out of reach for now; the load balancer or a sidecar VM would
+   have to do it.
+
+Until then the honest description of the public cloud images is: an
+unauthenticated endpoint for a private subnet.
+
+## Scripts
+
+All in `scripts/dist/`; each has its usage in its header.
+
+| Script | Does |
+|---|---|
+| `config.sh` | sourced by the others: settings, `--dry-run`, the model rows |
+| `models.tsv` | the model rows |
+| `licenses.sh ROW FORM DIR` | notice and licence texts for one artifact |
+| `fetch-weights.sh ROW` | the model file from pinned sources (today: Qwen3-0.6B and 1.7B Q8_0 through `scripts/ci_fetch_model.sh`; a GGUF row with a pinned commit and sha256) |
+| `build-push.sh ROW KIND` | wraps `make image-KIND-multi`: licences, labels, provenance and SBOM, pushes the version tag, records the digest |
+| `mirror.sh ROW KIND` | copies that digest to every mirror and checks it |
+| `sign.sh ROW KIND` | cosign signature and model attestation, in every repository |
+| `verify.sh IMAGE`, `verify.sh --raw FILE` | what a user runs |
+| `promote.sh ROW KIND` | moves the moving tags to the verified digest |
+| `raw-image.sh ROW` | builds the raw image (`STEPS="build sign upload"`) |
+| `set-config.sh IMG ...` | edits `LLM.CFG` inside a private copy |
+| `publish-aws.sh`, `publish-azure.sh`, `publish-gcp.sh` | the raw image as a cloud image; nothing without `PUBLISH=yes` |
+
+One row by hand, in order:
+
+    export PROJECT=... OWNER=... COPYRIGHT_NOTICE='Copyright (c) ...' VERSION=0.1.0
+    export MIRRORS="public.ecr.aws/ALIAS/NAME docker.io/ACCOUNT/NAME"
+    export WEIGHTS=models/qwen3-0.6b-q8_0.asmbin
+    sh scripts/dist/build-push.sh qwen3-0.6b-q8_0 server
+    sh scripts/dist/mirror.sh     qwen3-0.6b-q8_0 server
+    sh scripts/dist/sign.sh       qwen3-0.6b-q8_0 server      # COSIGN_KEY=... outside CI
+    sh scripts/dist/promote.sh    qwen3-0.6b-q8_0 server      # verifies first
+    STEPS="build sign upload" sh scripts/dist/raw-image.sh qwen3-0.6b-q8_0
+    PUBLISH=yes sh scripts/dist/publish-aws.sh qwen3-0.6b-q8_0
+
+`.github/workflows/release.yml` does the container part (build matrix,
+push, mirror, sign with OIDC, verify, promote on a tag). It starts only
+from the Actions tab or from a tag `v*`, and every job is skipped unless
+the repository variables `DIST_PROJECT`, `DIST_OWNER`, `DIST_REGISTRY` and
+`DIST_COPYRIGHT_NOTICE` are set, so a fork does nothing. It builds only
+rows `fetch-weights.sh` can fetch from pinned sources. The raw image and
+the cloud images are not in the workflow: building them in CI needs the
+cross toolchain and, for publication, cloud credentials the owner has not
+decided to give a workflow.
+
+## Tested and not tested
+
+Run on the development host (x86-64), 2026-12-01:
+
+| | How |
+|---|---|
+| `licenses.sh` | every kind of row; refusals (no copyright line, unknown row, a form the row lacks) |
+| `docker/export_weights.sh` | by hand: one `.gguf`; an `.asmbin` with a `.kev`; two model files (refused) |
+| `make inference MODEL_ARCH=qwen35` | builds `build/asm-llm-qwen35` (the command the Dockerfile now runs for amd64 Qwen3.5 images) |
+| `mkimage.sh` with `LICENSES_DIR` | image of the model-free engine: `sgdisk -v` clean, `mdir` shows `\LICENSES` with the three files |
+| `build-push.sh` | `--dry-run`; and for real through `make` with a stand-in `docker` that records its arguments: labels with spaces arrive as single arguments, the digest is read from the metadata file |
+| `mirror.sh`, `sign.sh`, `promote.sh`, `verify.sh` | `--dry-run`; with stand-ins for `crane`, `cosign`, `docker`: a tag with another digest is refused, keyless outside CI is refused, tags are not moved when verification fails; the attestation printer on a made-up cosign answer |
+| `raw-image.sh` | `--dry-run`; a real build with a 5 kB stand-in model file (image, checksum, manifest), stand-ins for `cosign` and `gh`; a token-baked build is refused by the upload step |
+| `set-config.sh` | on that image: token from a file, keys replaced and added, token removed, token on the command line refused |
+| `publish-*.sh` | without `PUBLISH=yes`: plan printed, exit status 2, no call made; `--dry-run`; `PUBLISH=yes` with stand-ins for `aws`, `az`, `gcloud` (`vhd.py` and `pack.py` really ran on the small image); blocked public sharing stops before anything is created; an image with a token is refused |
+| `release.yml` | parsed as YAML; the matrix step run by hand on four inputs; every `run` block checked with `bash -n` |
+| `scripts/check_tree.sh`, `shellcheck` | pass; shellcheck's remaining notes are style |
+
+Not run, anywhere:
+
+- any `docker build` with the changed `Dockerfile` (no Docker daemon on
+  the host): the `licenses` context, `MODEL_ARCH`, `KEV_HEAD`, a GGUF as
+  weights, `--provenance` and `--sbom` together with `--metadata-file`;
+- `crane`, `skopeo`, `cosign`, `actionlint`: not installed, and their
+  flags in the scripts are from their documentation as remembered. In
+  particular `cosign attest --type <URI>` with a custom predicate, the
+  bundle format of `cosign sign-blob`, and the output format `verify.sh`
+  parses need a first real run;
+- the workflow on GitHub; the action versions in it are tags, not commit
+  ids;
+- any registry, any release upload, any cloud call;
+- a container of any row other than the three published Qwen3 Q8_0 ones.
+
+## Decisions for the owner
+
+1. **Name and account**: `PROJECT`, `OWNER`, the repository that becomes
+   `SOURCE_URL`. The signer identity users verify is derived from it.
+2. **Registries**: GHCR canonical as proposed? Which mirrors, under which
+   ECR Public alias and Docker Hub account? One repository, or one per
+   kind or model?
+3. **Signing identity**: keyless through the release workflow, or a key
+   (who holds it, where its public half is published)?
+4. **Which rows ship**: only the three verified Q8_0 rows at first? Q4 as
+   the project's Q4_K exports (both platforms) or as stock Q4_K_M GGUF
+   files (arm64 only), or both? Qwen3.5-2B and Kev-0.8B after a first
+   container build and a run on hardware?
+5. **Licence questions** 1 to 8 [above](#licences-of-what-is-shipped), the
+   copyright line first.
+6. **Cloud images**: which regions on each cloud, which Google project and
+   Azure subscription hold them, the public contact address and legal
+   agreement URL Azure shows, and whether the AWS account's block on
+   public AMIs is to be lifted.
+7. **The token for public raw images**: ship them unauthenticated with the
+   warning, or hold the public cloud images until the image can read a
+   token at boot?
+8. **Versioning**: the first version number, and whether a re-export of
+   weights bumps the patch version.
+
+## Sources
+
+Read on 2026-12-01.
+
+1. GitHub, billing for GitHub Packages: https://docs.github.com/en/billing/concepts/product-billing/github-packages
+2. Amazon ECR pricing: https://aws.amazon.com/ecr/pricing/ and ECR Public service quotas: https://docs.aws.amazon.com/AmazonECR/latest/public/public-service-quotas.html
+3. AWS Lambda, container images: https://docs.aws.amazon.com/lambda/latest/dg/images-create.html
+4. GitHub, about releases: https://docs.github.com/en/repositories/releasing-projects-on-github/about-releases
+5. Cloud Run, deploying container images: https://docs.cloud.google.com/run/docs/deploying
+6. Amazon EC2, public AMIs and block public access: https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/sharingamis-intro.html and https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/block-public-access-to-amis.html
+7. Azure Compute Gallery and community galleries: https://learn.microsoft.com/azure/virtual-machines/azure-compute-gallery and https://learn.microsoft.com/azure/virtual-machines/share-gallery-community
+8. Compute Engine, access to custom images: https://docs.cloud.google.com/compute/docs/images/managing-access-custom-images and https://docs.cloud.google.com/compute/docs/instances/create-vm-from-shared-image
