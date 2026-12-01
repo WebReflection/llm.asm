@@ -7,12 +7,15 @@ package main
 //
 // Prompt, with the model's chat template and thinking off:
 //
-//   <|im_start|>system\n{decideSystem}<|im_end|>\n        unless the request has its own
-//   ... earlier messages ...
+//   ... earlier messages, if the request has any ...
 //   <|im_start|>user\n{input}                              shared by every question
-//   \n\nQuestion: {prompt}\nAnswer with exactly one of: {options}.<|im_end|>\n
+//   \n\n{prompt} Answer with exactly one word: a, b or c.<|im_end|>\n
 //   <|im_start|>assistant\n<think>\n\n</think>\n\n         per question
 //   {option}                                               scored, never generated
+//
+// ("one of these" in place of "one word" when an option has a blank in it.)
+// No system message is added: on Qwen3-0.6B an instruction there changed no
+// answer of the prompts tried and cost its tokens in every request.
 //
 // Several questions share the passes over everything up to the end of the
 // input. With one question the whole prompt is the shared part, so options
@@ -35,10 +38,36 @@ const (
 	maxDecideQuestions = 64
 	maxDecideOptions   = 64
 	maxOptionBytes     = 256
-
-	decideSystem = "You are a careful classifier. Read the input, then answer the question about it " +
-		"with exactly one of the listed options and nothing else."
 )
+
+// questionText is what a question adds to the user turn after the input.
+func questionText(q decideQuestion) string {
+	var b strings.Builder
+	b.WriteString("\n\n")
+	if q.Prompt != "" {
+		b.WriteString(q.Prompt)
+		b.WriteString(" ")
+	}
+	b.WriteString("Answer with exactly one word: ")
+	for _, o := range q.Options {
+		if strings.ContainsAny(o, " \t\n") {
+			b.Reset()
+			b.WriteString("\n\n")
+			if q.Prompt != "" {
+				b.WriteString(q.Prompt)
+				b.WriteString(" ")
+			}
+			b.WriteString("Answer with exactly one of these: ")
+			break
+		}
+	}
+	n := len(q.Options)
+	b.WriteString(strings.Join(q.Options[:n-1], ", "))
+	b.WriteString(" or ")
+	b.WriteString(q.Options[n-1])
+	b.WriteString(".")
+	return b.String()
+}
 
 type decideQuestion struct {
 	ID      string   `json:"id"`
@@ -78,14 +107,6 @@ func (s *Server) parseDecide(req *decideRequest) (*parsedDecide, *apiError) {
 			return nil, e
 		}
 	}
-	hasSystem := false
-	for _, m := range msgs {
-		hasSystem = hasSystem || m.Role == "system"
-	}
-	if !hasSystem {
-		msgs = append([]Message{{Role: "system", Content: decideSystem}}, msgs...)
-	}
-
 	if len(req.Questions) == 0 || len(req.Questions) > maxDecideQuestions {
 		return nil, badRequest("questions", "invalid_value", "questions must hold 1 to %d questions", maxDecideQuestions)
 	}
@@ -139,17 +160,7 @@ func (s *Server) parseDecide(req *decideRequest) (*parsedDecide, *apiError) {
 	}
 	p := &parsedDecide{questions: qs, score: ScoreRequest{Prefix: prefix}}
 	for _, q := range qs {
-		var b strings.Builder
-		b.WriteString("\n\n")
-		if q.Prompt != "" {
-			b.WriteString("Question: ")
-			b.WriteString(q.Prompt)
-			b.WriteString("\n")
-		}
-		b.WriteString("Answer with exactly one of: ")
-		b.WriteString(strings.Join(q.Options, ", "))
-		b.WriteString(".")
-		own := []Segment{{Kind: segText, Text: []byte(b.String())},
+		own := []Segment{{Kind: segText, Text: []byte(questionText(q))},
 			{Kind: segTokens, Tokens: append([]uint32{ids.ImEnd, ids.NL}, generationPrompt(ids, false)...)}}
 		g := ScoreGroup{Own: own}
 		for _, o := range q.Options {

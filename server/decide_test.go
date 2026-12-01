@@ -126,7 +126,7 @@ func TestDecidePrompt(t *testing.T) {
 		t.Fatalf("%d %v", resp.StatusCode, m)
 	}
 	r := f.lastScore
-	want := "<s>system\n" + decideSystem + "<e>\n<s>user\nBuy now!!!\n\nQuestion: Is this spam?\nAnswer with exactly one of: yes, no." + tail
+	want := "<s>user\nBuy now!!!\n\nIs this spam? Answer with exactly one word: yes or no." + tail
 	if got := segString(r.Prefix); got != want {
 		t.Fatalf("prefix\n%q\nwant\n%q", got, want)
 	}
@@ -143,18 +143,20 @@ func TestDecidePrompt(t *testing.T) {
 		{"role":"assistant","content":"<think>x</think>\n\nOk."},{"role":"user","content":"The ticket text"}],
 		"questions":[{"prompt":"Urgent?","type":"bool"},
 		             {"id":"team","prompt":"Which team?","options":["billing","support","sales"]},
-		             {"id":"bare","options":["Positive","Negative"]}]}`)
+		             {"id":"bare","options":["Positive","Negative"]},
+		             {"id":"phrases","prompt":"What next?","options":["send a refund","ask for details","close"]}]}`)
 	r = f.lastScore
 	want = "<s>system\nRules.<e>\n<s>user\nEarlier<e>\n<s>assistant\nOk.<e>\n<s>user\nThe ticket text"
 	if got := segString(r.Prefix); got != want {
 		t.Fatalf("prefix\n%q\nwant\n%q", got, want)
 	}
 	owns := []string{
-		"\n\nQuestion: Urgent?\nAnswer with exactly one of: yes, no." + tail,
-		"\n\nQuestion: Which team?\nAnswer with exactly one of: billing, support, sales." + tail,
-		"\n\nAnswer with exactly one of: Positive, Negative." + tail,
+		"\n\nUrgent? Answer with exactly one word: yes or no." + tail,
+		"\n\nWhich team? Answer with exactly one word: billing, support or sales." + tail,
+		"\n\nAnswer with exactly one word: Positive or Negative." + tail,
+		"\n\nWhat next? Answer with exactly one of these: send a refund, ask for details or close." + tail,
 	}
-	if len(r.Groups) != 3 {
+	if len(r.Groups) != 4 {
 		t.Fatalf("groups %+v", r.Groups)
 	}
 	for i, g := range r.Groups {
