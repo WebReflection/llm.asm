@@ -293,7 +293,9 @@ def main():
         ok = ok and rel <= a.tol and same_clear == int(clear.sum())
         tight += rel <= a.tight
         if a.also_file:
-            rel2, same2, _, kl2 = compare(reference(a.gguf, file_values=True).logits(toks), want)
+            fref = reference(a.gguf, file_values=True)
+            fref.act_quant = getattr(ref, "act_quant", None)       # the same rounding of matmul inputs
+            rel2, same2, _, kl2 = compare(fref.logits(toks), want)
             print("  conversion to Q8_0 (reference against the file's own values): largest difference %.5f of the "
                   "logit spread, top-1 equal at %d of %d, KL %.6f" % (rel2, same2, n, kl2))
     if a.min_tight:

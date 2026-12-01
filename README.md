@@ -77,7 +77,7 @@ Graviton5 has two NUMA nodes. Its row is against llama.cpp under `numactl --inte
 | Qwen3-8B and larger | - | not supported: untied LM head |
 | Qwen3.5-4B | - | not examined |
 
-The ARM64 engine also loads a stock GGUF file as it is (`-m model.gguf`): Qwen3 and Qwen3.5 files with Q8_0 weights, Qwen3 and Qwen3.5 Q4_K_M files (Q4_K tensors run as they are), and files of other K types or float weights (Q6_K, Q5_K, Q3_K, Q2_K, F32, F16, BF16: turned into Q8_0 at load; only Q6_K was run on a real file). Shapes, file sizes, format versions, export commands, GGUF support, load-time limits and memory use: [docs/MODELS.md](docs/MODELS.md).
+The ARM64 engine also loads a stock GGUF file as it is (`-m model.gguf`): Qwen3 and Qwen3.5 files with Q8_0 weights, Qwen3 and Qwen3.5 Q4_K_M files (Q4_K tensors run as they are), and files of other K types or float weights (Q6_K, Q5_K, Q3_K, Q2_K, F32, F16, BF16: turned into Q8_0 at load; Q5_K, Q6_K and BF16 were run on real files). Shapes, file sizes, format versions, export commands, GGUF support, load-time limits and memory use: [docs/MODELS.md](docs/MODELS.md).
 
 ## What is in the repository
 

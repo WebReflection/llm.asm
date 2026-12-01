@@ -324,6 +324,25 @@ On this sample the fast build is as far from the exact build as either is from l
 
 Not run: the comparison on any Graviton or other ARM machine; the default list of nine files (only the Q8_0 file of Qwen3-0.6B with 1024 tokens, and the Qwen3.5-2B Q8_0 and Qwen3-1.7B Q4_K_M files with 32 each); a real Q4_K_S, Q5_K_M, Q6_K or BF16 file in this engine at all; `userdata.sh` on Amazon Linux (its `dnf` package names, the llama.cpp build with that compiler, the download of the text from Hugging Face, which the development host cannot reach: the text came from a copy with the same SHA-256); `1-run.sh` against AWS; the time and cost estimate.
 
+## Pre-tokenizer by architecture, Q4_K in Qwen3.5 files, more real GGUF files
+
+2026-11-30 and 2026-12-01, x86-64 host (2 CPUs, shared), A64 binaries under `qemu-aarch64 -cpu max`. Three commits on d3ddbbb's line: 78eeefc (the pre-tokenizer), c7302c3 (Q4_K in Qwen3.5 files), d3ddbbb (the third Qwen3 chat template). The suites ran at d3ddbbb unless a row says otherwise; the x86 recordings were made by that commit's x86 engines over the synthetic models of an earlier checkout (`gen_synth_model.py` is unchanged), and compared with the recordings made before this work.
+
+| | Result |
+|---|---|
+| `test-pretok-x86`, `test-pretok-a64` (generated vocabulary in which every piece is a token; also at 78eeefc) | no difference from the reference tokenizer: Qwen3 108 chunks, Qwen3.5 108 chunks as GGUF and 93 as `.asmbin`; 31 of 93 cases tell the two expressions apart |
+| The same two targets with the real vocabularies, at 78eeefc (`PRETOK_GGUF35`, `PRETOK_JSON35` = the `tokenizer.json` of Qwen/Qwen3.5-0.8B-Base; `PRETOK_GGUF` = a small model with the Qwen3-0.6B vocabulary) | no difference: Qwen3.5 119 chunks (x86 Qwen3.5 build, ARM64 exact and fast), Qwen3 108 chunks ([MODELS.md](MODELS.md#tokenizer)) |
+| x86 recordings of the Qwen3.5 matrix (384 files) and of the Qwen3 matrix (905 files) against those made before this work, timing lines masked | none differs. One prompt of the matrix has a combining mark; the synthetic vocabulary has no merge across the cut that moved, so its ids stay |
+| `test-q35-e2e-a64` (173 cases; also on the code of 78eeefc), `test-e2e-a64` (390 cases) | byte-identical with the x86 recordings |
+| `check-a64-clang`, `test-gguf-quant` (18 checks), `test-q4-v4-a64` (39 checks, on the earlier checkout's models), `test-compat` (120 checks) | pass |
+| `test-worker-x86`, `test-worker-a64` (default fast build) | pass |
+| `make baremetal-a64`, `test-baremetal-load-a64` (its six models, the synthetic ones of the earlier checkout), and the same test on `synth-q7-pieces.gguf`, a Qwen3.5-shaped file whose W_proj is split two and three ways | pass: the image gives the Linux binary's bytes with the table's kernel and three forced kernel pairs |
+| `test-gguf-a64`, run as eight parts of the same script | pass, 302 engine checks: 210 on the five good files, 24 on the eight files of converted types, 4 on the two mixed Qwen3 files, 12 on the four Qwen3.5 files with Q4_K matrices (exact build, fast build, fast build with `il16sdot` and `q4il`), 4 on the two files with Unsloth's chat templates, 48 refusals |
+| `Qwen3.5-2B-Q4_K_M.gguf` at c7302c3: three prompts, exact build on one, `scripts/gguf_ref.py --act-quant` on 12 positions, memory | answers as expected ("Hello there!" with the ids of the Hugging Face reference); logits within 0.97% of the spread, same most likely token at all 12, KL 0.0005; 1,553,088 to 1,553,880 kB resident for a file of 1,250,816 kB ([MODELS.md](MODELS.md#q4_k-in-qwen35-files)) |
+| `Qwen3-0.6B` Q4_K_M, Q4_K_S, Q5_K_M, Q6_K and BF16 files: the same procedure | all five were refused for their chat template before d3ddbbb; with it each loads, answers the three prompts, and agrees with the reference within 1.6% to 1.9% (bound 2%; the stock Q8_0 file gives 2.0%), same most likely token at all 12 positions; memory and what the conversions move: [MODELS.md](MODELS.md#real-files) |
+
+Not run on this work: `test-fast-e2e-a64`, `test-q35-fast-a64`, `test-fast-a64`, `test-kernels-a64`, `test-rt-a64`, `test-q35-rt-a64`, `test-q35-ref`, `test-q35-worker-*`, `test-score-cross`, `test-server*`, `test-q4-a64` beyond `test-q4-v4-a64`, `test-rss-a64`, `test-numa-a64`, `test-tune-a64`, `test-repack-e2e-a64`, `test-bigfile`, `test-cpus-a64`, `test-v3-cross`, `test-export`, `test-gguf-real-a64`, every bare-metal target but the load step. Nothing on hardware. No real Q3_K, Q2_K or F16 file. The x86 engine reads neither GGUF nor Qwen3.5 with Q4_K, so the Q4_K path of the Qwen3.5 layers has no byte-exact reference: the numpy forward pass is its check.
+
 ## Not tested
 
 Deployment and platforms:

@@ -194,7 +194,7 @@ Float route (Q5_K, Q2_K, and Q4_K where it is converted): a weight is `(d * sc) 
 
 `scripts/gguf_to_asmbin.py` is the reference of all of it, and `make test-gguf-quant` compares its decoded weights with the `gguf` Python package's dequantizers: bit for bit for every type.
 
-Only Q8_0, Q4_K and Q6_K were run on real files. Q5_K, Q3_K, Q2_K, F32, F16 and BF16 were run on generated files only (random codes and scales, dim 256): a real Q5_K_M, Q4_K_S, Q3_K_M or F16 file has not been loaded, so whether such a file carries a tensor layout, a type or a chat template this loader refuses is not known, nor what the conversion costs in output quality.
+Q8_0, Q4_K, Q5_K, Q6_K and BF16 were run on real files ([Real files](#real-files)). Q3_K, Q2_K, F16 and F32 matrices were run on generated files only (random codes and scales, dim 256): a real Q3_K_M, Q2_K or F16 file has not been loaded.
 
 ### Q4_K in Qwen3.5 files
 
@@ -215,8 +215,12 @@ Recorded from `Qwen3.5-2B-Q4_K_M.gguf` (Unsloth's quantization, 1,280,835,840 by
 
 Checked with that file under emulation (2026-11-30, fast build, `r2pf512` and `q4r1`, 2 threads):
 
-- "What is the capital of France?" is answered "The capital of France is **Paris**." and the answer goes on about the city (24 tokens asked for).
-- Memory: the peak resident size of the emulator process is 1,553,524 kB, against 1,250,816 kB of file and about 2,000,000 kB for the Q8_0 file of the same model, all of whose matrices are Q8_0 as this file's were in memory before (the earlier engine was not measured on this file). The 24% above the file's size are the tensors that still become Q8_0: the Q6_K embedding (508 million weights, 210 to 272 bytes per 256), the Q5_K `attn_qkv` and `ssm_out` (176 to 272) and the Q6_K `ffn_down` and `attn_v`.
+- "What is the capital of France?" is answered "The capital of France is **Paris**." and the answer goes on about the city (24 tokens asked for). "Say hi in 5 words." gives "Hello there!" and the end token: the three ids of the Hugging Face float32 reference in `scripts/qwen35/golden_2b.json`. "Write a Python function that adds two numbers." starts a fenced `def add_numbers(a: int, b: int) -> int:` with a docstring (32 tokens asked for).
+- The exact build gives the fast build's first eight tokens on the first prompt.
+- `scripts/gguf_ref.py --act-quant`, 12 token positions ("The capital of France is Paris. The capital of Italy is"): the engine's logits differ from the numpy reference on the loader's weights by at most 0.97% of the spread of a position's logits, the most likely token is the same at all 12, KL 0.0005. The bound used for the Qwen3-1.7B Q4_K_M file is 2%; that file gave 1.4%.
+- Memory: the peak resident size of the emulator process is 1,553,088 to 1,553,880 kB over the four runs, against 1,250,816 kB of file and about 2,000,000 kB for the Q8_0 file of the same model, all of whose matrices are Q8_0 as this file's were in memory before (the earlier engine was not measured on this file). The 24% above the file's size are the tensors that still become Q8_0: the Q6_K embedding (508 million weights, 210 to 272 bytes per 256), the Q5_K `attn_qkv` and `ssm_out` (176 to 272) and the Q6_K `ffn_down` and `attn_v`.
+
+Generated files (`make test-gguf-a64`): four Qwen3.5-shaped files with Q4_K matrices against the same reference, exact build, fast build and fast build with the interleaved kernels; prompts of one to three tokens agree to 1e-5 of the logit spread or better, all five prompts within 5%. One of them, with W_proj split two and three ways, also runs on the bare-metal image with the Linux binary's bytes.
 
 Not done: this file on hardware (speed is not known), the bare-metal image with it, a perplexity measurement, a comparison with llama.cpp on the same file, kernels for the Q5_K and Q6_K tensors that keep the memory above the file's size.
 
@@ -238,7 +242,26 @@ Checked with that file under emulation (2026-11-30, fast build, `r2pf512` and `q
 
 On hardware (2026-11-30, c7g.xlarge, bare-metal image at commit ae525e5, [BAREMETAL.md](BAREMETAL.md#load-step)): the stock `Qwen3-0.6B-Q8_0.gguf` and `Qwen3-1.7B-Q4_K_M.gguf` each boot as the image's model file, and the served completion equals the Linux binary's answer on the same file; 103.8 and 40.6 tokens/s; the Q4_K_M file is 1197 MiB in memory against 1056 MiB on disk, because its Q6_K tensors become 8-bit.
 
-Not done: real files of the types converted at load other than Q6_K (see [tensor types](#tensor-types)), kernels for 5-, 6-, 3- or 2-bit weights, the legacy and IQ formats, perplexity of a Q4_K_M file, a comparison with llama.cpp on the same file, a Qwen3.5 GGUF on hardware, GGUF on other instance types or under the Linux binary's native suites, GGUF versions 1 and 2, big-endian files. `tokenizer.ggml.pre` is not read: the pre-tokenizer's expression follows `general.architecture` ([Tokenizer](#tokenizer)).
+Not done: real Q3_K, Q2_K and F16 files (see [tensor types](#tensor-types)), kernels for 5-, 6-, 3- or 2-bit weights, the legacy and IQ formats, perplexity of a Q4_K_M file, a comparison with llama.cpp on the same file, a Qwen3.5 GGUF on hardware, GGUF on other instance types or under the Linux binary's native suites, GGUF versions 1 and 2, big-endian files. `tokenizer.ggml.pre` is not read: the pre-tokenizer's expression follows `general.architecture` ([Tokenizer](#tokenizer)).
+
+### Real files
+
+Stock files of the types the loader converts or mixes, each loaded as published (Unsloth's quantizations; 2026-12-01, under emulation, fast build with `r2pf512` and `q4r1`, 2 threads). Every file answers three prompts ("What is the capital of France?", "Say hi in 5 words.", "Write a Python function that adds two numbers.") with the expected kind of text, the exact build gives the fast build's first eight tokens on the first prompt, and `scripts/gguf_ref.py --act-quant` compares the engine's logits at 12 positions with the numpy forward pass on the weights the loader makes. The bound is the one used for the Qwen3-1.7B Q4_K_M file: 2% of the spread of a position's logits, and the same most likely token wherever the reference's lead is clear.
+
+| File | Bytes | Tensor types in the file | Peak resident size of the emulator, kB | Largest logit difference; same top token; KL |
+|---|---:|---|---:|---|
+| `Qwen3-0.6B-Q4_K_M.gguf` | 396,705,472 | embedding Q6_K; `attn_q`, `attn_k`, `attn_output`, `ffn_gate`, `ffn_up` Q4_K; `attn_v` and `ffn_down` Q6_K in layers 0, 1, 2, 5, 8, 11, 14, 17, 20, 23 to 27, Q4_K in the others | 461,128 to 466,524 | 1.7%; 12 of 12; 0.0009 |
+| `Qwen3-0.6B-Q4_K_S.gguf` | 383,270,592 | embedding Q6_K; Q4_K, but `attn_v` Q5_K in layers 0 to 3 and `ffn_down` Q5_K in layers 0 to 2 | 439,028 to 444,716 | 1.8%; 12 of 12; 0.0011 |
+| `Qwen3-0.6B-Q5_K_M.gguf` | 444,415,680 | embedding Q6_K; Q5_K, but `attn_v` and `ffn_down` Q6_K in the fourteen layers of the Q4_K_M file | 647,312 to 652,940 | 1.7%; 12 of 12; 0.0012 |
+| `Qwen3-0.6B-Q6_K.gguf` | 495,107,776 | every matrix Q6_K | 647,372 to 652,844 | 1.6%; 12 of 12; 0.0013 |
+| `Qwen3-0.6B-BF16.gguf` | 1,198,182,848 | every matrix BF16 | 647,508 to 652,900 | 1.9%; 12 of 12; 0.0009 |
+| `Qwen3.5-2B-Q4_K_M.gguf` | 1,280,835,840 | [above](#q4_k-in-qwen35-files) | 1,553,088 to 1,553,880 | 0.97%; 12 of 12; 0.0005 |
+
+- Memory: a file whose matrices all become Q8_0 (Q5_K_M, Q6_K, BF16) takes what the Q8_0 file of the model takes (639,446,688 bytes on disk), whatever its own size: more than the file for Q5_K_M and Q6_K, about half of it for BF16. The Q4_K_M and Q4_K_S files take 19% and 17% more than their size, for the Q6_K and Q5_K tensors among the Q4_K ones; the figures include the emulator itself, the tokenizer tables and the KV cache of a short prompt.
+- One refusal was found: all five Qwen3-0.6B files carry a chat template (4905 bytes) that the loader did not know, and were refused with `error: the chat template in the GGUF file is not a known Qwen template`. It is the template of Unsloth's Qwen3-1.7B file with two changes: an assistant message may come without content (a tool call), where the older text fails; and an assistant turn's reasoning text that is only white space is left out where the older text printed an empty think block, which matters only for an assistant message that follows the last user message and is not itself the last. Rendered with jinja2, the three known Qwen3 templates give the same text in 78 renderings (13 conversations of user, system and assistant turns, with and without the generation prompt, thinking on, off and unset); the engine and the server render neither tool calls nor earlier reasoning text. The template's hash is now in the loader's list.
+- No tensor layout or type was refused. No output was compared with llama.cpp, and no perplexity was measured.
+- The differences from the reference are at the level this model shows without any conversion: the stock `Qwen3-0.6B-Q8_0.gguf`, whose values are moved as they are, differs by 2.0% at the worst of the same 12 positions (same most likely token at 11, and at all 10 with a clear lead; KL 0.0016). So the bound is nearly reached on a 0.6B model whatever the file's types; it measures the engine's arithmetic against numpy's (rounding of matmul inputs that falls the other way, summation order), not the loader.
+- What the conversion to Q8_0 moves, on the same 12 positions (`--also-file`: the reference on the Q8_0 rows against the reference on the file's own values, matmul inputs rounded alike): Q5_K_M 9.1% of the spread, same most likely token at 12, KL 0.019; Q6_K 7.0%, 11 of 12, KL 0.004; BF16 8.8%, 11 of 12, KL 0.006. A small sample of one model: it says that the conversion is not free on Qwen3-0.6B (for the Qwen3-1.7B Q4_K_M file's Q6_K tensors the same measure gave 1.9% and KL 0.0004, with matmul inputs not rounded), not how the types rank.
 
 ## Format versions
 
